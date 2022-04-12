@@ -102,6 +102,7 @@ private:
     HMODULE m_hD3D;
     DIRECT3DCREATE9FUNCTION m_pfnDirect3DCreate9;
     DIRECT3DCREATE9EXFUNCTION m_pfnDirect3DCreate9Ex;
+    PFN_Direct3DCreate9On12Ex m_pfnDirect3DCreate9On12Ex;
     ULONG m_cD3DRefs;
 
     HRESULT m_hrSwRastModuleLoad;
@@ -361,6 +362,15 @@ CD3DModuleLoaderInternal::LoadD3DModule(
         Assert(m_pfnDirect3DCreate9);
     }
 
+    if (SUCCEEDED(hr))
+    {
+        //
+        // Get creation function address
+        //
+
+        m_pfnDirect3DCreate9On12Ex = (PFN_Direct3DCreate9On12Ex)GetProcAddress(m_hD3D, "Direct3DCreate9On12Ex");
+    }
+
     Assert(m_hrD3DModuleLoad != WGXERR_NOTINITIALIZED);
     RRETURN(hr);
 }
@@ -413,9 +423,27 @@ CD3DModuleLoaderInternal::CreateD3DObjects(
         }
     }
 
-    if (m_pfnDirect3DCreate9Ex)
+    if (m_pfnDirect3DCreate9Ex || m_pfnDirect3DCreate9On12Ex)
     {
-        hr = m_pfnDirect3DCreate9Ex(D3D_SDK_VERSION, &pID3DEx);
+        if (m_pfnDirect3DCreate9On12Ex)
+        {
+            //
+            // Create the D3D9 root objects using D3D9on12
+            //
+
+            D3D9ON12_ARGS d3d9On12Args = {};
+            d3d9On12Args.Enable9On12 = TRUE;
+
+            hr = m_pfnDirect3DCreate9On12Ex(D3D_SDK_VERSION, &d3d9On12Args, 1, &pID3DEx);
+        }
+        else
+        {
+            //
+            // Use the D3D9 implementation of Direct3DCreate9Ex
+            //
+
+            hr = m_pfnDirect3DCreate9Ex(D3D_SDK_VERSION, &pID3DEx);
+        }
 
         //
         // D3DERR_NOTAVAILABLE means either the SDK version was mismatched or
@@ -436,7 +464,7 @@ CD3DModuleLoaderInternal::CreateD3DObjects(
         if (pID3DEx != NULL)
         {
             IGNORE_HR(pID3DEx->QueryInterface(IID_IDirect3D9, reinterpret_cast<void**>(&pID3D)));
-        }        
+        }
     }
 
     //

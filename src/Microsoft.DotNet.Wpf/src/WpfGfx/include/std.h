@@ -356,6 +356,8 @@ RtlAssert(
 #include "dwrite.h"
 #pragma warning(pop)
 
+#include <d3d9on12.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
