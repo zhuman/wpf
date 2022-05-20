@@ -82,6 +82,7 @@ typedef struct
     MILCMD Type;
     HMIL_RESOURCE Handle;
     UINT64 hEvent;
+    UINT64 FenceValue;
 } MILCMD_D3DIMAGE_PRESENT;
 
 typedef struct

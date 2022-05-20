@@ -57,6 +57,7 @@ namespace System.Windows.Media.Composition
         [FieldOffset(0)] internal MILCMD Type;
         [FieldOffset(4)] internal DUCE.ResourceHandle Handle;
         [FieldOffset(8)] internal UInt64 hEvent;
+        [FieldOffset(16)] internal UInt64 FenceValue;
         };
         [StructLayout(LayoutKind.Explicit, Pack=1)]
         internal struct MILCMD_BITMAP_INVALIDATE

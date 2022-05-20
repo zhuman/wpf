@@ -21,7 +21,9 @@ namespace System.Windows.Interop
     /// </summary>
     public enum D3DResourceType
     {
-        IDirect3DSurface9
+        IDirect3DSurface9,
+        Direct3D11On12Texture,
+        SurfaceAndFenceHandles
     }
 
     public class D3DImage : ImageSource, IAppDomainShutdownListener
