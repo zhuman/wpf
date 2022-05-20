@@ -755,6 +755,12 @@ public:
         return m_resourceManager.IsInAUseContext();
     }
 
+    void GetUnderlyingDevice9on12(_COM_Outptr_ IDirect3DDevice9On12** ppDevice)
+    {
+        *ppDevice = m_pD3DDeviceOn12;
+        m_pD3DDeviceOn12->AddRef();
+    }
+
 #if DBG==1
     static void DbgTraceDeviceCreationFailure(UINT uAdapter, __in PCSTR szMessage, HRESULT hrError);
     const IDirect3DDevice9* DbgGetID3DDevice9() const { return m_pD3DDevice; }
@@ -945,6 +951,7 @@ private:
     // D3D objects
     IDirect3DDevice9 *m_pD3DDevice;
     IDirect3DDevice9Ex *m_pD3DDeviceEx;
+    IDirect3DDevice9On12 *m_pD3DDeviceOn12;
 
     TargetFormatTestStatus m_RenderTargetTestStatusX8R8G8B8;
     TargetFormatTestStatus m_RenderTargetTestStatusA8R8G8B8;

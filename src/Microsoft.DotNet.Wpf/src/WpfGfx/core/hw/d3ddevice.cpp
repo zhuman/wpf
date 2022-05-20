@@ -426,6 +426,7 @@ CD3DDeviceLevel1::Init(
     m_pD3DDevice->AddRef();
 
     IGNORE_HR(m_pD3DDevice->QueryInterface(IID_IDirect3DDevice9Ex, (void**)&m_pD3DDeviceEx));
+    IGNORE_HR(m_pD3DDevice->QueryInterface(IID_PPV_ARGS(&m_pD3DDeviceOn12)));
 
     m_ManagedPool = IsExtendedDevice() ? D3DPOOL_MANAGED_INTERNAL : D3DPOOL_MANAGED;
 

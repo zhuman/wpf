@@ -6,6 +6,8 @@
 //+-----------------------------------------------------------------------------
 //
 
+struct ID3DUserProvidedSharedSurface;
+
 //
 //      DeviceBitmap used by D3DImage 
 //
@@ -62,12 +64,14 @@ public:
 protected:
     enum FrontBufferUpdateMethod
     {
+        // The front and back buffers exist on the same D3D12 device and the copy can be synchronized with fences
+        SharedSurfaceOn12,
         // Front buffer's handle will be opened on the back buffer's device and StretchRect'd
-        SharedSurface,
-        // Back buffer will be BitBlt to front buffer 
-        BitBlt,
+        SharedSurfaceOn9Only,
         // Back buffer will be copied to front buffer through software
-        Software
+        Software,
+        // The surface has no supported update method
+        NoneSupported
     };
     
     CInteropDeviceBitmap(
@@ -78,16 +82,14 @@ protected:
         __in_range(0, SURFACE_RECT_MAX) UINT uHeight,
         MilPixelFormat::Enum fmtPixel,
         FrontBufferUpdateMethod oUpdateMethod,
-        UINT uAdapter,
-        __in IDirect3DSurface9 *pUserSurface
+        LUID adapterLuid,
+        __in std::shared_ptr<ID3DUserProvidedSharedSurface> userSurface
         );
 
 private:
     
     static FrontBufferUpdateMethod GetUpdateMethod(
-        __in IDirect3DDevice9 *pID3DDevice,
-        __in_opt const IDirect3DDevice9Ex *pID3DDeviceEx,
-        __in IDirect3DSurface9 *pID3DSurface
+        const ID3DUserProvidedSharedSurface* userSurface
         );
     
     HRESULT UpdateFrontBuffer();
@@ -104,9 +106,9 @@ private:
     // below can be accessed from either thread.
     //
     mutable CCriticalSection m_cs;
-    
+
     // Will be NULL after Detach() or NotifyAdapterStatus(m_uAdapter, false)
-    IDirect3DSurface9 *m_pIUserSurface;
+    std::shared_ptr<ID3DUserProvidedSharedSurface> m_userSurface;
 
     FrontBufferAvailableCallbackPtr m_pfnAvailable;
     UINT m_uVersion;
@@ -122,8 +124,7 @@ private:
     CMilRectU m_rgUserDirtyRects[c_maxBitmapDirtyListSize];
     UINT m_cUserDirtyRects;  
 
-    LUID m_luidDevice;
-    UINT m_uAdapter;
+    LUID m_adapterLuid;
 
     FrontBufferUpdateMethod m_oUpdateMethod;
     

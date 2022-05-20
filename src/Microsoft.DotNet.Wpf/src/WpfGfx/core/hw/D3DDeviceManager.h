@@ -84,6 +84,8 @@ public:
         UINT uAdapter
         );
 
+    HRESULT GetAdapterIdFromLuid(LUID adapterLuid, _Out_ INT* adapterId);
+
 private:
 
     struct D3DDeviceCreationParameters : public D3DDEVICE_CREATION_PARAMETERS

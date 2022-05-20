@@ -707,6 +707,7 @@ CHwDeviceBitmapColorSource::UpdateSurfaceSharedHandle(
 
     const D3DSURFACE_DESC &desc = m_pVidMemOnlyTexture->D3DSurface0Desc();
 
+    // Open the shared destination texture handle on the source's device
     IFC(pID3DSrcDevice->CreateTexture(
         desc.Width,
         desc.Height,
@@ -747,6 +748,43 @@ Cleanup:
     ReleaseInterface(pID3DSrcDevice);
 
     RRETURN(hr);
+}
+
+HRESULT
+CHwDeviceBitmapColorSource::UpdateSurfaceSharedHandleD3D9on12(
+    UINT cDirtyRects,
+    __in_ecount(cDirtyRects) const CMilRectU* prgDirtyRects,
+    __in_ecount(1) ID3DUserProvidedSharedSurface* pISrcSurface
+    )
+{
+    using namespace Microsoft::WRL;
+
+    HRESULT hr = S_OK;
+
+    Assert(m_hSharedHandle);
+
+    if (pISrcSurface->IsOnD3D12())
+    {
+        ComPtr<IDirect3DSurface9> pIDestSurface;
+
+        // The source device is also 9on12, so we can use fences to synchronize rather than needing to synchronize on the CPU
+        RETURN_IF_FAILED(m_pVidMemOnlyTexture->GetID3DSurfaceLevel(0, &pIDestSurface));
+
+        RETURN_IF_FAILED(pISrcSurface->CopyDirtyRegions(cDirtyRects, prgDirtyRects, pIDestSurface.Get()));
+    }
+    else
+    {
+        // Attempt to fallback to legacy D3D9 surface sharing, if this is a D3D9 surface
+        ComPtr<IDirect3DSurface9> pISrcSurface9;
+        if (FAILED(pISrcSurface->GetUserSurfaceNoRef()->QueryInterface(IID_PPV_ARGS(&pISrcSurface9))))
+        {
+            RRETURN(WGXERR_D3DI_INVALIDSURFACEDEVICE);
+        }
+
+        RETURN_IF_FAILED(UpdateSurfaceSharedHandle(cDirtyRects, prgDirtyRects, pISrcSurface9.Get()));
+    }
+
+    return S_OK;
 }
 
 //+-----------------------------------------------------------------------------

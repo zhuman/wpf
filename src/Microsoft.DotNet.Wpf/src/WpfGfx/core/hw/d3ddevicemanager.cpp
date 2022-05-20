@@ -26,6 +26,8 @@
 
 #include "precomp.hpp"
 
+using namespace Microsoft::WRL;
+
 #define ENABLE_NON_LDDM_DWM 1
 
 ExternTag(tagD3DStats);
@@ -742,6 +744,32 @@ CD3DDeviceManager::DoesWindowedHwDeviceExist(
 
 Cleanup:
     return succeeded;
+}
+
+HRESULT CD3DDeviceManager::GetAdapterIdFromLuid(LUID adapterLuid, _Out_ INT* adapterId)
+{
+    if (!m_pID3D)
+    {
+        RRETURN(E_ILLEGAL_METHOD_CALL);
+    }
+
+    ComPtr<IDirect3D9Ex> pID3D9Ex;
+    RETURN_IF_FAILED(m_pID3D->QueryInterface(IID_PPV_ARGS(&pID3D9Ex)));
+
+    for (UINT adapterIndex = 0; adapterIndex < pID3D9Ex->GetAdapterCount(); ++adapterIndex)
+    {
+        LUID otherLuid;
+        RETURN_IF_FAILED(pID3D9Ex->GetAdapterLUID(adapterIndex, &otherLuid));
+
+        if (otherLuid.HighPart == adapterLuid.HighPart &&
+            otherLuid.LowPart == adapterLuid.LowPart)
+        {
+            *adapterId = adapterIndex;
+            return S_OK;
+        }
+    }
+
+    RRETURN(WGXERR_NO_HARDWARE_DEVICE);
 }
 
 

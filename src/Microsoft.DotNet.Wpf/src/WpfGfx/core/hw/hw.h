@@ -95,6 +95,7 @@
 #include "hwhwndrt.h"
 
 #include "d3ddevicemanager.h"
+#include "D3D12CopyManager.h"
 
 #include "hwinit.h"
 #include "hwsw3dfallback.h"

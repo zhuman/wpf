@@ -50,6 +50,7 @@
     </ResourceCompile>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="D3D12CopyManager.cpp" />
     <ClCompile Include="precomp.cpp">
       <PrecompiledHeader>Create</PrecompiledHeader>
     </ClCompile>
@@ -130,6 +131,9 @@
   </ItemGroup>
   <ItemGroup>
     <AdditionalLinkerInputs Include="$(IntermediateOutputPath)hw.res" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="D3D12CopyManager.h" />
   </ItemGroup>
   <Import Project="ShaderAssemblies.targets" />
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

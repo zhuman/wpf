@@ -191,48 +191,26 @@ Cleanup:
 //        3) D3DCAPS2_CANSHARERESOURCE. This should always be true for 9Ex but
 //           we'll double check to be sure.
 //
-//      Requirements for bit blitting
-//        1) GetDC must work (which means lockable w/ pixel format support)
-//        2) D3DDEVCAPS2_CAN_STRETCHRECT_FROM_TEXTURES as that's how we'll copy 
-//           to a texture once we're on the destination device
-//
-//      BitBlt is much slower than software copy on Vista WDDM so we'll only
-//      allow it on pre-Vista OSes.
-//
 //------------------------------------------------------------------------------
 
 /* static */ CInteropDeviceBitmap::FrontBufferUpdateMethod 
 CInteropDeviceBitmap::GetUpdateMethod(
-    __in IDirect3DDevice9 *pID3DDevice,
-    __in_opt const IDirect3DDevice9Ex *pID3DDeviceEx,
-    __in IDirect3DSurface9 *pID3DSurface
-    )
+    const ID3DUserProvidedSharedSurface* userSurface)
 {   
-    HRESULT hr = S_OK;
-    FrontBufferUpdateMethod method = Software;
-
-    D3DCAPS9 caps;
-    IFC(pID3DDevice->GetDeviceCaps(&caps));
-
-    if ((caps.DevCaps2 & D3DDEVCAPS2_CAN_STRETCHRECT_FROM_TEXTURES) == D3DDEVCAPS2_CAN_STRETCHRECT_FROM_TEXTURES)
+    if (userSurface->IsOnD3D12())
     {
-        if (pID3DDeviceEx && (caps.Caps2 & D3DCAPS2_CANSHARERESOURCE) == D3DCAPS2_CANSHARERESOURCE)
-        {
-            method = SharedSurface;
-        }
-        else if (!WPFUtils::OSVersionHelper::IsWindowsVistaOrGreater())
-        {
-            HDC hdc;
-            IFC(pID3DSurface->GetDC(&hdc));
-            IFC(pID3DSurface->ReleaseDC(hdc));
-
-            // Failure of GetDC or ReleaseDC will skip this assignment
-            method = BitBlt;
-        }
+        return SharedSurfaceOn12;
+    }
+    else if (userSurface->IsLegacyD3D9SharingSupported())
+    {
+        return SharedSurfaceOn9Only;
+    }
+    else if (userSurface->IsSoftwareFallbackSupported())
+    {
+        return Software;
     }
 
-Cleanup:
-    return method;
+    return NoneSupported;
 }
 
 //+-----------------------------------------------------------------------------
@@ -260,97 +238,44 @@ CInteropDeviceBitmap::Create(
 {
     HRESULT hr = S_OK;
 
-    IDirect3DSurface9 *pID3DUserSurface = NULL;
-    IDirect3DDevice9 *pID3DUserDevice = NULL;
-    IDirect3DDevice9Ex *pID3DUserDeviceEx = NULL;
+    // Wrap the surface in an object that understands its D3D interface
+    auto userSurface = CD3D12CopyManager::TryWrapUserSurface(pIUserSurface);
+    if (!userSurface)
+    {
+        RRETURN(E_NOINTERFACE);
+    }
+
+    RETURN_IF_FAILED(userSurface->CheckForInteropBitmapConstraints());
+
+    SIZE surfaceSize = {};
+    RETURN_IF_FAILED(userSurface->GetSize(surfaceSize));
+
     CD3DDeviceManager *pDeviceManager = CD3DDeviceManager::Get();
-    D3DSURFACE_DESC desc;
     CInteropDeviceBitmap *pInteropDeviceBitmap = NULL;
-        
-    IFC(pIUserSurface->QueryInterface(
-        __uuidof(IDirect3DSurface9), 
-        reinterpret_cast<void **>(&pID3DUserSurface)
-        ));
-    IFC(pID3DUserSurface->GetDesc(&desc));
 
-    // Ensuring that the surface isn't bigger than SURFACE_RECT_MAX will allow us to cast unsigned 
-    // bounds rects to signed bound rects safely 
-    C_ASSERT(SURFACE_RECT_MAX <= INT_MAX);
-    if (desc.Width > SURFACE_RECT_MAX || desc.Height > SURFACE_RECT_MAX)
-    {
-        IFC(WGXERR_D3DI_INVALIDSURFACESIZE);
-    }
-
-    if (desc.Format != D3DFMT_A8R8G8B8 && desc.Format != D3DFMT_X8R8G8B8)
-    {
-        IFC(WGXERR_UNSUPPORTEDPIXELFORMAT);
-    }
-    
-    if (   (desc.Usage & D3DUSAGE_DEPTHSTENCIL) == D3DUSAGE_DEPTHSTENCIL
-        || (desc.Usage & D3DUSAGE_RENDERTARGET) != D3DUSAGE_RENDERTARGET)
-    {
-        IFC(WGXERR_D3DI_INVALIDSURFACEUSAGE);
-    }
-    
-    if (desc.Pool != D3DPOOL_DEFAULT)
-    {
-        IFC(WGXERR_D3DI_INVALIDSURFACEPOOL);
-    }
-
-    // Since we've QI'd to surface, this should always be true
-    Assert(desc.Type == D3DRTYPE_SURFACE);
-
-    IFC(pID3DUserSurface->GetDevice(&pID3DUserDevice));
-
-    // Check to see if the user's device is dead. On 9Ex, TestCooperativeLevel always returns
-    // S_OK so we must call CheckDeviceState instead
-    if (SUCCEEDED(pID3DUserDevice->QueryInterface(
-        __uuidof(IDirect3DDevice9Ex),
-        reinterpret_cast<void **>(&pID3DUserDeviceEx)
-        )))
-    {    
-        if (FAILED(pID3DUserDeviceEx->CheckDeviceState(/* hWindow = */ NULL)))
-        {
-            IFC(WGXERR_D3DI_INVALIDSURFACEDEVICE);
-        }
-    }
-    else
-    {
-        if (FAILED(pID3DUserDevice->TestCooperativeLevel()))
-        {
-            IFC(WGXERR_D3DI_INVALIDSURFACEDEVICE);
-        }
-    }
-
-    FrontBufferUpdateMethod method = 
-        CInteropDeviceBitmap::GetUpdateMethod(pID3DUserDevice, pID3DUserDeviceEx, pID3DUserSurface);
+    FrontBufferUpdateMethod method = CInteropDeviceBitmap::GetUpdateMethod(userSurface.get());
 
     //
-    // MSAA is only allowed in shared surface mode because it's the only way it will be fast. GetDC
+    // MSAA is only allowed in D3D9 shared surface mode because it's the only way it will be fast. GetDC
     // will not work with MSAA. GetRenderTargetData does not work on MSAA surfaces but our front 
     // buffer will not be multisampled as it is a RT texture. So we only need to worry about this
     // when reading the back buffer to software.
     //
     if (   (desc.MultiSampleType != D3DMULTISAMPLE_NONE || desc.MultiSampleQuality != 0) 
-        && method != SharedSurface)
+        && method != SharedSurfaceOn9Only)
     {
         IFC(WGXERR_D3DI_INVALIDANTIALIASINGSETTINGS);
     }
 
     //
-    //     Adapter numbers aren't always equivalent across device objects
+    //     Adapter numbers in D3D9 aren't always equivalent across device objects
     //      We want to create our front buffer on the same video card as the user's back buffer to
     //      guarantee that sharing and bitblt work. The only way to do this consistently on XDDM
-    //      and WDDM is to use the adapter id number. Unfortunately, if the user created his device
+    //      and WDDM is to use the adapter LUID number. Unfortunately, if the user created his device
     //      a long time ago and the adapter order has since changed then his "adapter #x" might 
     //      not map to our "adapter #x." 
     //
-    //      However, this is unlikely and sharing and bitblt will continue to work as long as it's 
-    //      the same video card. I think this could only really be a problem for the multi video 
-    //      card situation but then we'll copy through software anyway.
-    //
-    D3DDEVICE_CREATION_PARAMETERS oCreationParams;
-    IFC(pID3DUserDevice->GetCreationParameters(&oCreationParams));
+    LUID adapterLuid = userSurface->GetAdapterLuid();
 
     pInteropDeviceBitmap = new CInteropDeviceBitmap(
         uVersion,
@@ -360,8 +285,8 @@ CInteropDeviceBitmap::Create(
         desc.Height,
         D3DFormatToPixelFormat(desc.Format, /* fPremultiplied = */ TRUE),
         method,
-        oCreationParams.AdapterOrdinal,
-        pID3DUserSurface
+        adapterLuid,
+        userSurface
         );
     IFCOOM(pInteropDeviceBitmap);
     pInteropDeviceBitmap->AddRef();
@@ -375,10 +300,6 @@ CInteropDeviceBitmap::Create(
 
 Cleanup:
     ReleaseInterface(pInteropDeviceBitmap);
-    ReleaseInterface(pID3DUserDevice);
-    ReleaseInterface(pID3DUserDeviceEx);
-    // CInteropDeviceBitmap's ctor took a ref and we QI'd, so Release once
-    ReleaseInterface(pID3DUserSurface);
 
     CD3DDeviceManager::Release();
  
@@ -405,19 +326,16 @@ CInteropDeviceBitmap::CInteropDeviceBitmap(
     __in_range(0, SURFACE_RECT_MAX) UINT uHeight,
     MilPixelFormat::Enum fmtPixel,
     FrontBufferUpdateMethod oUpdateMethod,
-    UINT uAdapter,
-    __in IDirect3DSurface9 *pUserSurface
+    LUID adapterLuid,
+    __in std::shared_ptr<ID3DUserProvidedSharedSurface> userSurface
     )
     : 
     CDeviceBitmap(uWidth, uHeight, fmtPixel),
-    m_pIUserSurface(pUserSurface), m_cUserDirtyRects(0), m_uVersion(uVersion),
+    m_userSurface(userSurface), m_cUserDirtyRects(0), m_uVersion(uVersion),
     m_pfnAvailable(pfnAvailable), m_fIsSoftwareFallbackEnabled(isSoftwareFallbackEnabled), 
     m_oUpdateMethod(oUpdateMethod), m_fIsHwRenderingDisabled(false),
-    m_uAdapter(uAdapter), m_pISoftwareBitmap(NULL)
+    m_adapterLuid(adapterLuid), m_pISoftwareBitmap(NULL)
 {
-    m_pIUserSurface->AddRef();
-
-    ZeroMemory(&m_luidDevice, sizeof(m_luidDevice));
 }
 
 //+-----------------------------------------------------------------------------
@@ -439,7 +357,7 @@ CInteropDeviceBitmap::~CInteropDeviceBitmap()
     CD3DDeviceManager::Release();
 
     ReleaseInterface(m_pISoftwareBitmap);
-    ReleaseInterface(m_pIUserSurface); 
+    m_userSurface.reset(); 
     m_cs.DeInit();
 }
 
@@ -465,7 +383,7 @@ CInteropDeviceBitmap::Detach()
     // NotifyAdapterStatus, we don't delete our realizations because we still
     // need to display the front buffer
     //
-    ReleaseInterface(m_pIUserSurface);
+    m_userSurface.reset();
 
     //
     // We won't remove ourselves from listening to the device manager until 
@@ -511,7 +429,11 @@ CInteropDeviceBitmap::NotifyAdapterStatus(UINT uAdapter, bool fIsValid)
 void 
 CInteropDeviceBitmap::NotifyAdapterStatusInternal(UINT uAdapter, bool fIsValid)
 {
-    if (uAdapter == m_uAdapter)
+    auto deviceManager = CD3DDeviceManager::Get();
+    INT adapterId = 0;
+
+    if (SUCCEEDED(deviceManager->GetAdapterIdFromLuid(m_adapterLuid, &adapterId)) &&
+        uAdapter == adapterId)
     {
         if (!fIsValid)
         {
@@ -525,7 +447,7 @@ CInteropDeviceBitmap::NotifyAdapterStatusInternal(UINT uAdapter, bool fIsValid)
             }
             else
             {
-                ReleaseInterface(m_pIUserSurface);
+                m_userSurface.reset();
             }
 
             //
@@ -551,6 +473,8 @@ CInteropDeviceBitmap::NotifyAdapterStatusInternal(UINT uAdapter, bool fIsValid)
             (*m_pfnAvailable)(fIsValid, m_uVersion);
         }
     }
+
+    CD3DDeviceManager::Release();
 }
 
 //+-----------------------------------------------------------------------------
@@ -645,7 +569,7 @@ CInteropDeviceBitmap::Present()
     // The user may have ignored our rendering disabled notification and continued 
     // to render so let's silently fail until we get a valid surface again.
     //
-    if (!m_fIsHwRenderingDisabled && m_pIUserSurface)
+    if (!m_fIsHwRenderingDisabled && m_userSurface)
     {
         if (!m_poDeviceBitmapInfo)
         {
@@ -683,7 +607,7 @@ Cleanup:
         hr = S_OK;
     }
 
-    if (m_pIUserSurface && m_fIsHwRenderingDisabled && m_fIsSoftwareFallbackEnabled)
+    if (m_userSurface && m_fIsHwRenderingDisabled && m_fIsSoftwareFallbackEnabled)
     {
         // If software fallback is enabled and the front buffer is unavailable, we try to fall back to
         // software no matter what.
@@ -724,6 +648,7 @@ CInteropDeviceBitmap::CreateFrontBuffer()
     CHwDeviceBitmapColorSource *pDBCS = NULL;
     const CMilRectU rcBounds(0, 0, m_nWidth, m_nHeight, XYWH_Parameters);
     bool fSucceeded = false;
+    INT adapterId = 0;
     
     Assert(!m_poDeviceBitmapInfo);
 
@@ -733,7 +658,8 @@ CInteropDeviceBitmap::CreateFrontBuffer()
     // D3DImage and silently fail. Later, when we end up creating our device, we'll get
     // the Notify, send true to the D3DImage, and the user will set a new back buffer
     //
-    if (pDeviceManager->DoesWindowedHwDeviceExist(m_uAdapter))
+    if (SUCCEEDED(pDeviceManager->GetAdapterIdFromLuid(m_adapterLuid, &adapterId)) &&
+        pDeviceManager->DoesWindowedHwDeviceExist(adapterId))
     {
         IFC(GetDisplayFromUserDevice(&pDisplay));
 
@@ -760,21 +686,13 @@ CInteropDeviceBitmap::CreateFrontBuffer()
 
             switch (m_oUpdateMethod)
             {
-                case SharedSurface:
+                case SharedSurfaceOn12:
+                case SharedSurfaceOn9Only:
                     IFC(pCache->CreateSharedColorSource(
                         m_PixelFormat,
                         rcBounds,
                         pDBCS,
                         &hSharedHandle
-                        ));
-                    break;
-
-                case BitBlt:
-                    IFC(pCache->CreateBitBltColorSource(
-                        m_PixelFormat,
-                        rcBounds,
-                        false,          // fIsDependent
-                        pDBCS
                         ));
                     break;
 
@@ -812,7 +730,7 @@ Cleanup:
     ReleaseInterfaceNoNULL(pDBCS);
     CD3DDeviceManager::Release();
 
-    NotifyAdapterStatusInternal(m_uAdapter, fSucceeded);
+    NotifyAdapterStatusInternal(adapterId, fSucceeded);
     
     RRETURN(hr);
 }
@@ -834,7 +752,7 @@ CInteropDeviceBitmap::GetDisplayFromUserDevice(
     __deref_out const CDisplay **ppDisplay
     )
 { 
-    Assert(m_pIUserSurface);
+    Assert(m_userSurface);
 
     HRESULT hr = S_OK;
     IDirect3DDevice9 *pID3DUserDevice = NULL;

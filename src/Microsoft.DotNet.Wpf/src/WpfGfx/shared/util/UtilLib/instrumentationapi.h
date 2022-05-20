@@ -960,5 +960,18 @@
 #define IFCOOMSUB4(obj)         IFCOOMSUB(4, obj)
 #define IFCOOMSUB5(obj)         IFCOOMSUB(5, obj)
 
+#define RETURN_IF_FAILED(hr) \
+    do { \
+        /* Use a local HRESULT in case hr is not a variable */ \
+        const HRESULT __hr = (hr); \
+        MILCHECK_RETURNVALUE(__hr, S_OK, S_OK, S_OK); \
+        if (FAILED(hr)) return __hr; \
+    } while (UNCONDITIONAL_EXPR(0))
 
-
+#define FAIL_FAST_IF_FAILED(hr) \
+    do { \
+        /* Use a local HRESULT in case hr is not a variable */ \
+        const HRESULT __hr = (hr); \
+        MILCHECK_RETURNVALUE(__hr, S_OK, S_OK, S_OK); \
+        if (FAILED(hr)) RaiseFailFastException(nullptr, nullptr, FAIL_FAST_GENERATE_EXCEPTION_ADDRESS); \
+    } while (UNCONDITIONAL_EXPR(0))
