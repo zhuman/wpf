@@ -4,6 +4,7 @@
 
 #include "precomp.hpp"
 #include "D3D12DeviceManager.h"
+#include "D3D12GeometryCache.h"
 #include "D3D12RenderTargetBase.h"
 #include "D3D12BitmapRenderTarget.h"
 
@@ -11,6 +12,42 @@ using Microsoft::WRL::ComPtr;
 
 namespace
 {
+    inline uint32_t FloatBits(float v)
+    {
+        if (v == 0.0f) v = 0.0f;
+        uint32_t bits = 0;
+        memcpy(&bits, &v, sizeof(bits));
+        return bits;
+    }
+
+    inline uint64_t HashU32(uint64_t h, uint32_t v)
+    {
+        const BYTE *p = reinterpret_cast<const BYTE *>(&v);
+        for (size_t i = 0; i < sizeof(v); ++i)
+        {
+            h ^= static_cast<uint64_t>(p[i]);
+            h *= 1099511628211ULL;
+        }
+        return h;
+    }
+
+    inline bool ComputeRealizationTolerance(const D2D1_MATRIX_3X2_F &m, FLOAT &outTol)
+    {
+        FLOAT sx = sqrtf(m._11 * m._11 + m._12 * m._12);
+        FLOAT sy = sqrtf(m._21 * m._21 + m._22 * m._22);
+        FLOAT maxScale = (sx > sy) ? sx : sy;
+        if (!std::isfinite(maxScale) || maxScale < 0.05f || maxScale > 64.0f)
+        {
+            return false;
+        }
+        FLOAT desired = D2D1_DEFAULT_FLATTENING_TOLERANCE / maxScale;
+        int exp = 0;
+        frexpf(desired, &exp);
+        outTol = ldexpf(0.5f, exp);
+        if (outTol < 1e-4f) outTol = 1e-4f;
+        return true;
+    }
+
     inline float Clamp01(float v)
     {
         if (!(v > 0.0f)) return 0.0f;
@@ -45,29 +82,6 @@ namespace
         return D2D1::Point2F(
             dev.X * pDeviceToWorld->m11 + dev.Y * pDeviceToWorld->m21 + pDeviceToWorld->dx,
             dev.X * pDeviceToWorld->m12 + dev.Y * pDeviceToWorld->m22 + pDeviceToWorld->dy);
-    }
-
-    D2D1_CAP_STYLE ToD2DCapStyle(MilPenCap::Enum cap)
-    {
-        switch (cap)
-        {
-        case MilPenCap::Square:   return D2D1_CAP_STYLE_SQUARE;
-        case MilPenCap::Round:    return D2D1_CAP_STYLE_ROUND;
-        case MilPenCap::Triangle: return D2D1_CAP_STYLE_TRIANGLE;
-        case MilPenCap::Flat:
-        default:                  return D2D1_CAP_STYLE_FLAT;
-        }
-    }
-
-    D2D1_LINE_JOIN ToD2DLineJoin(MilLineJoin::Enum join)
-    {
-        switch (join)
-        {
-        case MilLineJoin::Bevel: return D2D1_LINE_JOIN_BEVEL;
-        case MilLineJoin::Round: return D2D1_LINE_JOIN_ROUND;
-        case MilLineJoin::Miter:
-        default:                 return D2D1_LINE_JOIN_MITER;
-        }
     }
 
     D2D1_EXTEND_MODE ToD2DGradientExtendMode(MilGradientWrapMode::Enum wrap)
@@ -173,7 +187,10 @@ CD3D12RenderTargetBase::CD3D12RenderTargetBase(DisplayId associatedDisplay)
     , m_fHasAlpha(true)
     , m_fClearTypeHint(false)
     , m_fInDraw(false)
-    , m_layerDepth(0)
+    , m_fStateValid(false)
+    , m_lastAAMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE)
+    , m_lastBlendMode(D2D1_PRIMITIVE_BLEND_SOURCE_OVER)
+    , m_lastTextAAMode(D2D1_TEXT_ANTIALIAS_MODE_DEFAULT)
     , m_dpiX(96.0f)
     , m_dpiY(96.0f)
 {
@@ -287,6 +304,7 @@ HRESULT CD3D12RenderTargetBase::EnsureRenderTargetSurface(
         return hr;
     }
 
+    m_spD2DContext.As(&m_spD2DContext1);
     m_spD2DContext->SetTarget(m_spTargetBitmap.Get());
     m_spD2DContext->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 1), &m_spReusableSolidBrush);
     m_spD2DContext->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 1), &m_spReusableStrokeSolidBrush);
@@ -297,9 +315,30 @@ HRESULT CD3D12RenderTargetBase::EnsureRenderTargetSurface(
     m_fmtTarget = fmtTarget;
     m_fHasAlpha = fAllowAlpha;
     m_fInDraw = false;
-    m_layerDepth = 0;
+    m_fStateValid = false;
+    m_layerStackIsClip.clear();
 
     return S_OK;
+}
+
+void CD3D12RenderTargetBase::PopTopLayerEntry()
+{
+    if (!m_layerStackIsClip.empty())
+    {
+        bool isClip = m_layerStackIsClip.back();
+        m_layerStackIsClip.pop_back();
+        if (m_spD2DContext)
+        {
+            if (isClip)
+            {
+                m_spD2DContext->PopAxisAlignedClip();
+            }
+            else
+            {
+                m_spD2DContext->PopLayer();
+            }
+        }
+    }
 }
 
 void CD3D12RenderTargetBase::ReleaseRenderTargetSurface()
@@ -308,10 +347,9 @@ void CD3D12RenderTargetBase::ReleaseRenderTargetSurface()
     {
         if (m_fInDraw)
         {
-            while (m_layerDepth > 0)
+            while (!m_layerStackIsClip.empty())
             {
-                m_spD2DContext->PopLayer();
-                --m_layerDepth;
+                PopTopLayerEntry();
             }
             m_spD2DContext->EndDraw();
             m_fInDraw = false;
@@ -319,13 +357,19 @@ void CD3D12RenderTargetBase::ReleaseRenderTargetSurface()
         m_spD2DContext->SetTarget(nullptr);
     }
 
+    m_fillRealizationCache.clear();
+    m_strokeRealizationCache.clear();
+    m_gradientCache.clear();
+    m_fontFaceCache.clear();
     m_bitmapCache.clear();
     m_spReusableStrokeSolidBrush.Reset();
     m_spReusableSolidBrush.Reset();
     m_spTargetBitmap.Reset();
+    m_spD2DContext1.Reset();
     m_spD2DContext.Reset();
     m_spRenderTargetTex.Reset();
-    m_layerDepth = 0;
+    m_layerStackIsClip.clear();
+    m_fStateValid = false;
     m_fInDraw = false;
 }
 
@@ -340,6 +384,7 @@ HRESULT CD3D12RenderTargetBase::EnsureBeginDraw()
     {
         m_spD2DContext->BeginDraw();
         m_fInDraw = true;
+        m_fStateValid = false;
     }
 
     return S_OK;
@@ -352,14 +397,14 @@ HRESULT CD3D12RenderTargetBase::FlushD2D()
         return S_OK;
     }
 
-    while (m_layerDepth > 0)
+    while (!m_layerStackIsClip.empty())
     {
-        m_spD2DContext->PopLayer();
-        --m_layerDepth;
+        PopTopLayerEntry();
     }
 
     HRESULT hr = m_spD2DContext->EndDraw();
     m_fInDraw = false;
+    m_fStateValid = false;
 
     if (hr == D2DERR_RECREATE_TARGET)
     {
@@ -396,26 +441,35 @@ void CD3D12RenderTargetBase::PopContextClip(bool fPushed)
 
 void CD3D12RenderTargetBase::ApplyRenderState(const CContextState *pContextState)
 {
-    if (!pContextState || !pContextState->RenderState)
+    D2D1_ANTIALIAS_MODE aaMode = D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
+    D2D1_PRIMITIVE_BLEND blend = D2D1_PRIMITIVE_BLEND_SOURCE_OVER;
+
+    if (pContextState && pContextState->RenderState)
     {
-        m_spD2DContext->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        m_spD2DContext->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
-        return;
-    }
-
-    const CRenderState *rs = pContextState->RenderState;
-
-    D2D1_ANTIALIAS_MODE aaMode =
-        (rs->AntiAliasMode == MilAntiAliasMode::None)
+        const CRenderState *rs = pContextState->RenderState;
+        aaMode = (rs->AntiAliasMode == MilAntiAliasMode::None)
             ? D2D1_ANTIALIAS_MODE_ALIASED
             : D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
-    m_spD2DContext->SetAntialiasMode(aaMode);
-
-    D2D1_PRIMITIVE_BLEND blend =
-        (rs->CompositingMode == MilCompositingMode::SourceCopy)
+        blend = (rs->CompositingMode == MilCompositingMode::SourceCopy)
             ? D2D1_PRIMITIVE_BLEND_COPY
             : D2D1_PRIMITIVE_BLEND_SOURCE_OVER;
-    m_spD2DContext->SetPrimitiveBlend(blend);
+    }
+
+    if (!m_fStateValid || aaMode != m_lastAAMode)
+    {
+        m_spD2DContext->SetAntialiasMode(aaMode);
+        m_lastAAMode = aaMode;
+    }
+    if (!m_fStateValid || blend != m_lastBlendMode)
+    {
+        m_spD2DContext->SetPrimitiveBlend(blend);
+        m_lastBlendMode = blend;
+    }
+    if (!m_fStateValid)
+    {
+        m_lastTextAAMode = static_cast<D2D1_TEXT_ANTIALIAS_MODE>(-1);
+        m_fStateValid = true;
+    }
 }
 
 STDMETHODIMP CD3D12RenderTargetBase::Clear(
@@ -482,127 +536,218 @@ HRESULT CD3D12RenderTargetBase::CreateD2DPathGeometry(
     const D2D1_MATRIX_3X2_F *pDeviceToWorld,
     CSnappingFrame *pSnapping)
 {
-    if (!pShape)
-    {
-        return E_INVALIDARG;
-    }
-
-    ComPtr<ID2D1Factory1> spFactory = CD3D12DeviceManager::GetInstance().GetD2DFactory();
-    if (!spFactory)
-    {
-        return E_UNEXPECTED;
-    }
-
-    HRESULT hr = spFactory->CreatePathGeometry(&spGeometry);
-    if (FAILED(hr))
-    {
-        return hr;
-    }
-
-    ComPtr<ID2D1GeometrySink> spSink;
-    hr = spGeometry->Open(&spSink);
-    if (FAILED(hr))
-    {
-        return hr;
-    }
-
-    spSink->SetFillMode(
-        (pShape->GetFillMode() == MilFillMode::Winding)
-            ? D2D1_FILL_MODE_WINDING
-            : D2D1_FILL_MODE_ALTERNATE);
-
-    UINT figureCount = pShape->GetFigureCount();
-    for (UINT i = 0; i < figureCount; ++i)
-    {
-        const IFigureData &fig = pShape->GetFigure(i);
-        if (fig.IsEmpty())
-        {
-            continue;
-        }
-
-        const MilPoint2F &ptStart = fig.GetStartPoint();
-        spSink->BeginFigure(
-            SnapPointToWorldSpace(ptStart, pWorldToDevice, pDeviceToWorld, pSnapping),
-            fig.IsFillable() ? D2D1_FIGURE_BEGIN_FILLED : D2D1_FIGURE_BEGIN_HOLLOW);
-
-        bool fHasGaps = fig.HasGaps();
-        if (fig.SetToFirstSegment())
-        {
-            do
-            {
-                D2D1_PATH_SEGMENT segFlags = D2D1_PATH_SEGMENT_NONE;
-                if (fHasGaps && fig.IsAtAGap())
-                {
-                    segFlags = static_cast<D2D1_PATH_SEGMENT>(segFlags | D2D1_PATH_SEGMENT_FORCE_UNSTROKED);
-                }
-                if (fig.IsAtASmoothJoin())
-                {
-                    segFlags = static_cast<D2D1_PATH_SEGMENT>(segFlags | D2D1_PATH_SEGMENT_FORCE_ROUND_LINE_JOIN);
-                }
-                spSink->SetSegmentFlags(segFlags);
-
-                BYTE bType = 0;
-                const MilPoint2F *pts = nullptr;
-                fig.GetCurrentSegment(bType, pts);
-
-                if (bType == MilCoreSeg::TypeLine)
-                {
-                    spSink->AddLine(SnapPointToWorldSpace(pts[0], pWorldToDevice, pDeviceToWorld, pSnapping));
-                }
-                else if (bType == MilCoreSeg::TypeBezier)
-                {
-                    spSink->AddBezier(D2D1::BezierSegment(
-                        SnapPointToWorldSpace(pts[0], pWorldToDevice, pDeviceToWorld, pSnapping),
-                        SnapPointToWorldSpace(pts[1], pWorldToDevice, pDeviceToWorld, pSnapping),
-                        SnapPointToWorldSpace(pts[2], pWorldToDevice, pDeviceToWorld, pSnapping)));
-                }
-            }
-            while (fig.SetToNextSegment());
-        }
-
-        spSink->EndFigure(fig.IsClosed() ? D2D1_FIGURE_END_CLOSED : D2D1_FIGURE_END_OPEN);
-    }
-
-    return spSink->Close();
+    return CD3D12GeometryCache::GetInstance().GetOrCreateFromShapeData(
+        pShape,
+        pWorldToDevice,
+        pDeviceToWorld,
+        pSnapping,
+        spGeometry);
 }
 
 HRESULT CD3D12RenderTargetBase::CreateD2DStrokeStyle(
     const CPlainPen *pPen,
     ComPtr<ID2D1StrokeStyle> &spStrokeStyle)
 {
-    if (!pPen)
+    return CD3D12GeometryCache::GetInstance().GetOrCreateStrokeStyle(pPen, spStrokeStyle);
+}
+
+HRESULT CD3D12RenderTargetBase::GetOrCreateFontFace(
+    IDWriteFont *pFont,
+    ComPtr<IDWriteFontFace> &spOutFontFace)
+{
+    if (!pFont)
     {
         return E_INVALIDARG;
     }
 
-    ComPtr<ID2D1Factory1> spFactory = CD3D12DeviceManager::GetInstance().GetD2DFactory();
-    if (!spFactory)
+    for (size_t i = 0; i < m_fontFaceCache.size(); ++i)
     {
-        return E_UNEXPECTED;
-    }
-
-    D2D1_STROKE_STYLE_PROPERTIES props = D2D1::StrokeStyleProperties(
-        ToD2DCapStyle(pPen->GetStartCap()),
-        ToD2DCapStyle(pPen->GetEndCap()),
-        ToD2DCapStyle(pPen->GetDashCap()),
-        ToD2DLineJoin(pPen->GetJoin()),
-        pPen->GetMiterLimit(),
-        D2D1_DASH_STYLE_SOLID,
-        pPen->GetDashOffset());
-
-    UINT dashCount = pPen->GetDashCount();
-    if (dashCount > 0)
-    {
-        props.dashStyle = D2D1_DASH_STYLE_CUSTOM;
-        std::vector<FLOAT> dashes(dashCount);
-        for (UINT i = 0; i < dashCount; ++i)
+        if (m_fontFaceCache[i].pKey == pFont)
         {
-            dashes[i] = pPen->GetDash(i);
+            spOutFontFace = m_fontFaceCache[i].spFontFace;
+            return S_OK;
         }
-        return spFactory->CreateStrokeStyle(props, dashes.data(), dashCount, &spStrokeStyle);
     }
 
-    return spFactory->CreateStrokeStyle(props, nullptr, 0, &spStrokeStyle);
+    HRESULT hr = pFont->CreateFontFace(&spOutFontFace);
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    if (m_fontFaceCache.size() >= 64)
+    {
+        m_fontFaceCache.erase(m_fontFaceCache.begin());
+    }
+    m_fontFaceCache.push_back({ pFont, pFont, spOutFontFace });
+    return S_OK;
+}
+
+HRESULT CD3D12RenderTargetBase::GetOrCreateFilledRealization(
+    ID2D1PathGeometry *pGeom,
+    FLOAT flatteningTolerance,
+    bool fAliased,
+    ComPtr<ID2D1GeometryRealization> &spOutRealization)
+{
+    if (!m_spD2DContext1 || !pGeom)
+    {
+        return E_NOINTERFACE;
+    }
+
+    uint32_t tolBits = FloatBits(flatteningTolerance);
+    for (size_t i = 0; i < m_fillRealizationCache.size(); ++i)
+    {
+        const auto &e = m_fillRealizationCache[i];
+        if (e.pGeomKey == pGeom && e.tolBits == tolBits && e.fAliased == fAliased)
+        {
+            spOutRealization = e.spRealization;
+            return S_OK;
+        }
+    }
+
+    HRESULT hr = m_spD2DContext1->CreateFilledGeometryRealization(
+        pGeom,
+        flatteningTolerance,
+        &spOutRealization);
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    if (m_fillRealizationCache.size() >= 256)
+    {
+        m_fillRealizationCache.erase(m_fillRealizationCache.begin());
+    }
+    m_fillRealizationCache.push_back({ pGeom, tolBits, fAliased, pGeom, spOutRealization });
+    return S_OK;
+}
+
+HRESULT CD3D12RenderTargetBase::GetOrCreateStrokedRealization(
+    ID2D1PathGeometry *pGeom,
+    ID2D1StrokeStyle *pStyle,
+    FLOAT strokeWidth,
+    FLOAT flatteningTolerance,
+    bool fAliased,
+    ComPtr<ID2D1GeometryRealization> &spOutRealization)
+{
+    if (!m_spD2DContext1 || !pGeom)
+    {
+        return E_NOINTERFACE;
+    }
+
+    uint32_t widthBits = FloatBits(strokeWidth);
+    uint32_t tolBits = FloatBits(flatteningTolerance);
+    for (size_t i = 0; i < m_strokeRealizationCache.size(); ++i)
+    {
+        const auto &e = m_strokeRealizationCache[i];
+        if (e.pGeomKey == pGeom &&
+            e.pStyleKey == pStyle &&
+            e.widthBits == widthBits &&
+            e.tolBits == tolBits &&
+            e.fAliased == fAliased)
+        {
+            spOutRealization = e.spRealization;
+            return S_OK;
+        }
+    }
+
+    HRESULT hr = m_spD2DContext1->CreateStrokedGeometryRealization(
+        pGeom,
+        flatteningTolerance,
+        strokeWidth,
+        pStyle,
+        &spOutRealization);
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    if (m_strokeRealizationCache.size() >= 256)
+    {
+        m_strokeRealizationCache.erase(m_strokeRealizationCache.begin());
+    }
+    m_strokeRealizationCache.push_back({ pGeom, pStyle, widthBits, tolBits, fAliased, pGeom, pStyle, spOutRealization });
+    return S_OK;
+}
+
+HRESULT CD3D12RenderTargetBase::GetOrCreateGradientCacheEntry(
+    CMILBrushGradient *pGrad,
+    size_t &outIndex)
+{
+    CGradientColorData *pColorData = pGrad ? pGrad->GetColorData() : nullptr;
+    UINT count = pColorData ? pColorData->GetCount() : 0;
+    if (count == 0)
+    {
+        return S_FALSE;
+    }
+
+    const MilColorF *colors = pColorData->GetColorsPtr();
+    const FLOAT *positions = pColorData->GetPositionsPtr();
+    bool isLinearGamma = (pGrad->GetColorInterpolationMode() == MilColorInterpolationMode::ScRgbLinearInterpolation);
+    D2D1_EXTEND_MODE extendMode = ToD2DGradientExtendMode(pGrad->GetWrapMode());
+
+    thread_local std::vector<D2D1_GRADIENT_STOP> tlsStops;
+    tlsStops.resize(count);
+
+    uint64_t hash = 14695981039346656037ULL;
+    hash = HashU32(hash, isLinearGamma ? 1u : 0u);
+    hash = HashU32(hash, static_cast<uint32_t>(extendMode));
+    hash = HashU32(hash, count);
+
+    for (UINT i = 0; i < count; ++i)
+    {
+        tlsStops[i].position = positions[i];
+        tlsStops[i].color = isLinearGamma
+            ? D2D1::ColorF(Clamp01(colors[i].r), Clamp01(colors[i].g), Clamp01(colors[i].b), Clamp01(colors[i].a))
+            : MilColorFToD2D(colors[i]);
+
+        hash = HashU32(hash, FloatBits(tlsStops[i].position));
+        hash = HashU32(hash, FloatBits(tlsStops[i].color.r));
+        hash = HashU32(hash, FloatBits(tlsStops[i].color.g));
+        hash = HashU32(hash, FloatBits(tlsStops[i].color.b));
+        hash = HashU32(hash, FloatBits(tlsStops[i].color.a));
+    }
+
+    for (size_t i = 0; i < m_gradientCache.size(); ++i)
+    {
+        const auto &e = m_gradientCache[i];
+        if (e.hash == hash &&
+            e.isLinearGamma == isLinearGamma &&
+            e.extendMode == extendMode &&
+            e.stops.size() == count &&
+            memcmp(e.stops.data(), tlsStops.data(), count * sizeof(D2D1_GRADIENT_STOP)) == 0)
+        {
+            outIndex = i;
+            return S_OK;
+        }
+    }
+
+    ComPtr<ID2D1GradientStopCollection> spStops;
+    HRESULT hr = m_spD2DContext->CreateGradientStopCollection(
+        tlsStops.data(),
+        count,
+        isLinearGamma ? D2D1_GAMMA_1_0 : D2D1_GAMMA_2_2,
+        extendMode,
+        &spStops);
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    if (m_gradientCache.size() >= 128)
+    {
+        m_gradientCache.erase(m_gradientCache.begin());
+    }
+
+    GradientCacheEntry entry;
+    entry.hash = hash;
+    entry.isLinearGamma = isLinearGamma;
+    entry.extendMode = extendMode;
+    entry.stops = tlsStops;
+    entry.spStops = spStops;
+    m_gradientCache.push_back(std::move(entry));
+    outIndex = m_gradientCache.size() - 1;
+    return S_OK;
 }
 
 HRESULT CD3D12RenderTargetBase::GetD2DBitmapForSource(
@@ -797,7 +942,8 @@ HRESULT CD3D12RenderTargetBase::CreateD2DBrushFromMILBrush(
     CContextState *pContextState,
     const D2D1_MATRIX_3X2_F &worldToDevice,
     ComPtr<ID2D1Brush> &spOutBrush,
-    bool fUseAltSolidSlot)
+    bool fUseAltSolidSlot,
+    bool fAllowReusableSlot)
 {
     if (!pMilBrush || !m_spD2DContext)
     {
@@ -810,13 +956,17 @@ HRESULT CD3D12RenderTargetBase::CreateD2DBrushFromMILBrush(
     {
         auto *pSolid = static_cast<CMILBrushSolid *>(pMilBrush);
         D2D1_COLOR_F col = MilColorFToD2D(pSolid->m_SolidColor);
-        ComPtr<ID2D1SolidColorBrush> &spSlot = fUseAltSolidSlot ? m_spReusableStrokeSolidBrush : m_spReusableSolidBrush;
-        if (spSlot)
+        if (fAllowReusableSlot)
         {
-            spSlot->SetColor(col);
-            spSlot->SetOpacity(1.0f);
-            spOutBrush = spSlot;
-            return S_OK;
+            ComPtr<ID2D1SolidColorBrush> &spSlot = fUseAltSolidSlot ? m_spReusableStrokeSolidBrush : m_spReusableSolidBrush;
+            if (spSlot)
+            {
+                spSlot->SetColor(col);
+                spSlot->SetOpacity(1.0f);
+                spSlot->SetTransform(D2D1::Matrix3x2F::Identity());
+                spOutBrush = spSlot;
+                return S_OK;
+            }
         }
         ComPtr<ID2D1SolidColorBrush> spSolid;
         HRESULT hr = m_spD2DContext->CreateSolidColorBrush(col, &spSolid);
@@ -831,40 +981,21 @@ HRESULT CD3D12RenderTargetBase::CreateD2DBrushFromMILBrush(
     case BrushGradientRadial:
     {
         auto *pGrad = static_cast<CMILBrushGradient *>(pMilBrush);
-        CGradientColorData *pColorData = pGrad->GetColorData();
-        UINT count = pColorData ? pColorData->GetCount() : 0;
-        if (count == 0)
+        size_t gradIdx = 0;
+        HRESULT hr = GetOrCreateGradientCacheEntry(pGrad, gradIdx);
+        if (hr == S_FALSE)
         {
             ComPtr<ID2D1SolidColorBrush> spEmpty;
-            HRESULT hr = m_spD2DContext->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 0), &spEmpty);
+            hr = m_spD2DContext->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 0), &spEmpty);
             if (SUCCEEDED(hr)) spOutBrush = spEmpty;
             return hr;
         }
-
-        const MilColorF *colors = pColorData->GetColorsPtr();
-        const FLOAT *positions = pColorData->GetPositionsPtr();
-        bool isLinearGamma = (pGrad->GetColorInterpolationMode() == MilColorInterpolationMode::ScRgbLinearInterpolation);
-
-        std::vector<D2D1_GRADIENT_STOP> stops(count);
-        for (UINT i = 0; i < count; ++i)
-        {
-            stops[i].position = positions[i];
-            stops[i].color = isLinearGamma
-                ? D2D1::ColorF(Clamp01(colors[i].r), Clamp01(colors[i].g), Clamp01(colors[i].b), Clamp01(colors[i].a))
-                : MilColorFToD2D(colors[i]);
-        }
-
-        ComPtr<ID2D1GradientStopCollection> spStops;
-        HRESULT hr = m_spD2DContext->CreateGradientStopCollection(
-            stops.data(),
-            count,
-            isLinearGamma ? D2D1_GAMMA_1_0 : D2D1_GAMMA_2_2,
-            ToD2DGradientExtendMode(pGrad->GetWrapMode()),
-            &spStops);
         if (FAILED(hr))
         {
             return hr;
         }
+
+        GradientCacheEntry &entry = m_gradientCache[gradIdx];
 
         MilPoint2F p0 = {}, p1 = {}, p2 = {};
         pGrad->GetEndPoints(&p0, &p1, &p2);
@@ -877,24 +1008,41 @@ HRESULT CD3D12RenderTargetBase::CreateD2DBrushFromMILBrush(
 
         if (pMilBrush->GetType() == BrushGradientLinear)
         {
-            ComPtr<ID2D1LinearGradientBrush> spLin;
-            // If basis is degenerate in the perpendicular axis, fall back to direct start->end
             double det = static_cast<double>(basis._11) * basis._22 - static_cast<double>(basis._12) * basis._21;
-            if (fabs(det) > 1e-9)
+            bool fNonDegenerate = fabs(det) > 1e-9;
+            D2D1_POINT_2F startPt = fNonDegenerate ? D2D1::Point2F(0.0f, 0.0f) : D2D1::Point2F(p0.X, p0.Y);
+            D2D1_POINT_2F endPt   = fNonDegenerate ? D2D1::Point2F(1.0f, 0.0f) : D2D1::Point2F(p1.X, p1.Y);
+            D2D1_MATRIX_3X2_F xform = fNonDegenerate ? basis : D2D1::Matrix3x2F::Identity();
+
+            if (fAllowReusableSlot)
             {
-                hr = m_spD2DContext->CreateLinearGradientBrush(
-                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(0.0f, 0.0f), D2D1::Point2F(1.0f, 0.0f)),
-                    D2D1::BrushProperties(1.0f, basis),
-                    spStops.Get(),
-                    &spLin);
+                ComPtr<ID2D1LinearGradientBrush> &spSlot = fUseAltSolidSlot ? entry.spStrokeLinear : entry.spFillLinear;
+                if (!spSlot)
+                {
+                    hr = m_spD2DContext->CreateLinearGradientBrush(
+                        D2D1::LinearGradientBrushProperties(startPt, endPt),
+                        D2D1::BrushProperties(1.0f, xform),
+                        entry.spStops.Get(),
+                        &spSlot);
+                    if (FAILED(hr)) return hr;
+                }
+                else
+                {
+                    spSlot->SetStartPoint(startPt);
+                    spSlot->SetEndPoint(endPt);
+                    spSlot->SetTransform(xform);
+                    spSlot->SetOpacity(1.0f);
+                }
+                spOutBrush = spSlot;
+                return S_OK;
             }
-            else
-            {
-                hr = m_spD2DContext->CreateLinearGradientBrush(
-                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(p0.X, p0.Y), D2D1::Point2F(p1.X, p1.Y)),
-                    spStops.Get(),
-                    &spLin);
-            }
+
+            ComPtr<ID2D1LinearGradientBrush> spLin;
+            hr = m_spD2DContext->CreateLinearGradientBrush(
+                D2D1::LinearGradientBrushProperties(startPt, endPt),
+                D2D1::BrushProperties(1.0f, xform),
+                entry.spStops.Get(),
+                &spLin);
             if (SUCCEEDED(hr)) spOutBrush = spLin;
             return hr;
         }
@@ -915,11 +1063,36 @@ HRESULT CD3D12RenderTargetBase::CreateD2DBrushFromMILBrush(
                 }
             }
 
+            if (fAllowReusableSlot)
+            {
+                ComPtr<ID2D1RadialGradientBrush> &spSlot = fUseAltSolidSlot ? entry.spStrokeRadial : entry.spFillRadial;
+                if (!spSlot)
+                {
+                    hr = m_spD2DContext->CreateRadialGradientBrush(
+                        D2D1::RadialGradientBrushProperties(D2D1::Point2F(0.0f, 0.0f), originOffset, 1.0f, 1.0f),
+                        D2D1::BrushProperties(1.0f, basis),
+                        entry.spStops.Get(),
+                        &spSlot);
+                    if (FAILED(hr)) return hr;
+                }
+                else
+                {
+                    spSlot->SetCenter(D2D1::Point2F(0.0f, 0.0f));
+                    spSlot->SetGradientOriginOffset(originOffset);
+                    spSlot->SetRadiusX(1.0f);
+                    spSlot->SetRadiusY(1.0f);
+                    spSlot->SetTransform(basis);
+                    spSlot->SetOpacity(1.0f);
+                }
+                spOutBrush = spSlot;
+                return S_OK;
+            }
+
             ComPtr<ID2D1RadialGradientBrush> spRad;
             hr = m_spD2DContext->CreateRadialGradientBrush(
                 D2D1::RadialGradientBrushProperties(D2D1::Point2F(0.0f, 0.0f), originOffset, 1.0f, 1.0f),
                 D2D1::BrushProperties(1.0f, basis),
-                spStops.Get(),
+                entry.spStops.Get(),
                 &spRad);
             if (SUCCEEDED(hr)) spOutBrush = spRad;
             return hr;
@@ -996,7 +1169,8 @@ HRESULT CD3D12RenderTargetBase::RealizeD2DBrush(
     CContextState *pContextState,
     const D2D1_MATRIX_3X2_F &worldToDevice,
     ComPtr<ID2D1Brush> &spOutBrush,
-    bool fUseAltSolidSlot)
+    bool fUseAltSolidSlot,
+    bool fAllowReusableSlot)
 {
     if (!pBrushRealizer)
     {
@@ -1020,7 +1194,7 @@ HRESULT CD3D12RenderTargetBase::RealizeD2DBrush(
         return S_FALSE;
     }
 
-    return CreateD2DBrushFromMILBrush(pMilBrush, pContextState, worldToDevice, spOutBrush, fUseAltSolidSlot);
+    return CreateD2DBrushFromMILBrush(pMilBrush, pContextState, worldToDevice, spOutBrush, fUseAltSolidSlot, fAllowReusableSlot);
 }
 
 HRESULT CD3D12RenderTargetBase::ExtractEffectsFromList(
@@ -1320,13 +1494,38 @@ STDMETHODIMP CD3D12RenderTargetBase::DrawPath(
         hr = CreateD2DPathGeometry(pPath, spGeom, pW2DForSnap, pD2WForSnap, pSnapping);
         if (SUCCEEDED(hr) && spGeom)
         {
+            FLOAT realizationTol = 0.0f;
+            bool fUseRealization = (m_spD2DContext1 != nullptr) &&
+                                   ComputeRealizationTolerance(worldToDevice, realizationTol);
+            bool fAliased = (m_lastAAMode == D2D1_ANTIALIAS_MODE_ALIASED);
+
             if (spFillD2D)
             {
-                drawFill([&]() { m_spD2DContext->FillGeometry(spGeom.Get(), spFillD2D.Get()); });
+                ComPtr<ID2D1GeometryRealization> spFillRealization;
+                if (fUseRealization &&
+                    SUCCEEDED(GetOrCreateFilledRealization(spGeom.Get(), realizationTol, fAliased, spFillRealization)) &&
+                    spFillRealization)
+                {
+                    drawFill([&]() { m_spD2DContext1->DrawGeometryRealization(spFillRealization.Get(), spFillD2D.Get()); });
+                }
+                else
+                {
+                    drawFill([&]() { m_spD2DContext->FillGeometry(spGeom.Get(), spFillD2D.Get()); });
+                }
             }
             if (spStrokeD2D)
             {
-                drawStroke([&]() { m_spD2DContext->DrawGeometry(spGeom.Get(), spStrokeD2D.Get(), pPen->GetWidth(), spStrokeStyle.Get()); });
+                ComPtr<ID2D1GeometryRealization> spStrokeRealization;
+                if (fUseRealization &&
+                    SUCCEEDED(GetOrCreateStrokedRealization(spGeom.Get(), spStrokeStyle.Get(), pPen->GetWidth(), realizationTol, fAliased, spStrokeRealization)) &&
+                    spStrokeRealization)
+                {
+                    drawStroke([&]() { m_spD2DContext1->DrawGeometryRealization(spStrokeRealization.Get(), spStrokeD2D.Get()); });
+                }
+                else
+                {
+                    drawStroke([&]() { m_spD2DContext->DrawGeometry(spGeom.Get(), spStrokeD2D.Get(), pPen->GetWidth(), spStrokeStyle.Get()); });
+                }
             }
         }
     }
@@ -1576,7 +1775,7 @@ STDMETHODIMP CD3D12RenderTargetBase::DrawGlyphs(
     }
 
     ComPtr<IDWriteFontFace> spFontFace;
-    hr = pDWriteFont->CreateFontFace(&spFontFace);
+    hr = GetOrCreateFontFace(pDWriteFont, spFontFace);
     if (FAILED(hr))
     {
         return hr;
@@ -1619,7 +1818,11 @@ STDMETHODIMP CD3D12RenderTargetBase::DrawGlyphs(
 
     bool fClipPushed = PushContextClip(pars.pContextState->AliasedClip);
     ApplyRenderState(pars.pContextState);
-    m_spD2DContext->SetTextAntialiasMode(textAA);
+    if (textAA != m_lastTextAAMode)
+    {
+        m_spD2DContext->SetTextAntialiasMode(textAA);
+        m_lastTextAAMode = textAA;
+    }
 
     const MilPoint2F &origin = pGlyphRun->GetOrigin();
     if (spMask)
@@ -1756,6 +1959,7 @@ STDMETHODIMP CD3D12RenderTargetBase::ComposeEffect(
                         static_cast<FLOAT>(m_uHeight));
                     m_spD2DContext->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
                     m_spD2DContext->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+                    m_fStateValid = false;
                     m_spD2DContext->SetTransform(D2D1::Matrix3x2F::Identity());
                     m_spD2DContext->DrawBitmap(
                         spEffectD2D.Get(),
@@ -1820,6 +2024,62 @@ STDMETHODIMP CD3D12RenderTargetBase::BeginLayer(
         return hr;
     }
 
+    D2D1_MATRIX_3X2_F maskTransform = D2D1::Matrix3x2F::Identity();
+    if (pGeometricMaskToTarget)
+    {
+        maskTransform = MatrixToD2D(*pGeometricMaskToTarget);
+    }
+
+    D2D1_ANTIALIAS_MODE d2dAA =
+        (AntiAliasMode == MilAntiAliasMode::None)
+            ? D2D1_ANTIALIAS_MODE_ALIASED
+            : D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
+
+    // Fast path: pure axis-aligned rectangular clip with no opacity/alpha mask avoids allocating
+    // an offscreen GPU layer surface entirely.
+    if (flAlphaScale >= 1.0f && !pAlphaMask)
+    {
+        bool fCanUseAxisClip = false;
+        D2D1_RECT_F clipRc = D2D1::RectF(
+            LayerBounds.left, LayerBounds.top, LayerBounds.right, LayerBounds.bottom);
+
+        if (!pGeometricMask)
+        {
+            fCanUseAxisClip = true;
+        }
+        else if (pGeometricMask->GetFigureCount() == 1 &&
+                 pGeometricMask->GetFigure(0).IsAxisAlignedRectangle() &&
+                 pGeometricMask->GetFigure(0).IsFillable() &&
+                 fabsf(maskTransform._12) < 1e-5f &&
+                 fabsf(maskTransform._21) < 1e-5f)
+        {
+            MilRectF rcMask = {};
+            pGeometricMask->GetFigure(0).GetAsWellOrderedRectangle(rcMask);
+            FLOAT x0 = rcMask.left   * maskTransform._11 + maskTransform._31;
+            FLOAT x1 = rcMask.right  * maskTransform._11 + maskTransform._31;
+            FLOAT y0 = rcMask.top    * maskTransform._22 + maskTransform._32;
+            FLOAT y1 = rcMask.bottom * maskTransform._22 + maskTransform._32;
+            if (x0 > x1) std::swap(x0, x1);
+            if (y0 > y1) std::swap(y0, y1);
+
+            clipRc.left   = std::max<FLOAT>(clipRc.left,   x0);
+            clipRc.top    = std::max<FLOAT>(clipRc.top,    y0);
+            clipRc.right  = std::min<FLOAT>(clipRc.right,  x1);
+            clipRc.bottom = std::min<FLOAT>(clipRc.bottom, y1);
+            if (clipRc.right < clipRc.left) clipRc.right = clipRc.left;
+            if (clipRc.bottom < clipRc.top) clipRc.bottom = clipRc.top;
+            fCanUseAxisClip = true;
+        }
+
+        if (fCanUseAxisClip)
+        {
+            m_spD2DContext->SetTransform(D2D1::Matrix3x2F::Identity());
+            m_spD2DContext->PushAxisAlignedClip(clipRc, d2dAA);
+            m_layerStackIsClip.push_back(true);
+            return S_OK;
+        }
+    }
+
     ComPtr<ID2D1PathGeometry> spMaskGeom;
     if (pGeometricMask)
     {
@@ -1830,20 +2090,21 @@ STDMETHODIMP CD3D12RenderTargetBase::BeginLayer(
         }
     }
 
-    D2D1_MATRIX_3X2_F maskTransform = D2D1::Matrix3x2F::Identity();
-    if (pGeometricMaskToTarget)
-    {
-        maskTransform = MatrixToD2D(*pGeometricMaskToTarget);
-    }
-
     ComPtr<ID2D1Brush> spOpacityBrush;
     if (pAlphaMask)
     {
-        // Opacity mask brush is already realized in target space or carries its own realization.
+        // Opacity mask brush must be dedicated (never a reusable fill/stroke slot) because D2D
+        // samples it at PopLayer() after arbitrary inner DrawPath calls.
         CMILBrush *pMilBrush = pAlphaMask->GetRealizedBrushNoRef(false);
         if (pMilBrush)
         {
-            CreateD2DBrushFromMILBrush(pMilBrush, nullptr, D2D1::Matrix3x2F::Identity(), spOpacityBrush);
+            CreateD2DBrushFromMILBrush(
+                pMilBrush,
+                nullptr,
+                D2D1::Matrix3x2F::Identity(),
+                spOpacityBrush,
+                /*fUseAltSolidSlot*/ false,
+                /*fAllowReusableSlot*/ false);
         }
     }
 
@@ -1857,7 +2118,7 @@ STDMETHODIMP CD3D12RenderTargetBase::BeginLayer(
     D2D1_LAYER_PARAMETERS1 params = D2D1::LayerParameters1(
         D2D1::RectF(LayerBounds.left, LayerBounds.top, LayerBounds.right, LayerBounds.bottom),
         spMaskGeom.Get(),
-        (AntiAliasMode == MilAntiAliasMode::None) ? D2D1_ANTIALIAS_MODE_ALIASED : D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+        d2dAA,
         maskTransform,
         Clamp01(flAlphaScale),
         spOpacityBrush.Get(),
@@ -1865,16 +2126,15 @@ STDMETHODIMP CD3D12RenderTargetBase::BeginLayer(
 
     m_spD2DContext->SetTransform(D2D1::Matrix3x2F::Identity());
     m_spD2DContext->PushLayer(params, nullptr);
-    ++m_layerDepth;
+    m_layerStackIsClip.push_back(false);
     return S_OK;
 }
 
 STDMETHODIMP CD3D12RenderTargetBase::EndLayer()
 {
-    if (m_spD2DContext && m_fInDraw && m_layerDepth > 0)
+    if (m_spD2DContext && m_fInDraw && !m_layerStackIsClip.empty())
     {
-        m_spD2DContext->PopLayer();
-        --m_layerDepth;
+        PopTopLayerEntry();
         OnContentModified();
     }
     return S_OK;
@@ -1884,10 +2144,9 @@ STDMETHODIMP_(void) CD3D12RenderTargetBase::EndAndIgnoreAllLayers()
 {
     if (m_spD2DContext && m_fInDraw)
     {
-        while (m_layerDepth > 0)
+        while (!m_layerStackIsClip.empty())
         {
-            m_spD2DContext->PopLayer();
-            --m_layerDepth;
+            PopTopLayerEntry();
         }
     }
 }

@@ -28,6 +28,7 @@ public:
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> GetD3D11Context() const;
     Microsoft::WRL::ComPtr<ID3D11On12Device> GetD3D11On12Device() const;
     Microsoft::WRL::ComPtr<ID2D1Factory1> GetD2DFactory() const;
+    Microsoft::WRL::ComPtr<ID2D1Factory1> GetOrCreateD2DFactory();
     Microsoft::WRL::ComPtr<ID2D1Device> GetD2DDevice() const;
     Microsoft::WRL::ComPtr<IDWriteFactory> GetDWriteFactory() const;
 

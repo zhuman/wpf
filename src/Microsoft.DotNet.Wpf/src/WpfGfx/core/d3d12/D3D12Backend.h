@@ -47,4 +47,33 @@ HRESULT D3D12CreateBitmapRenderTargetForExistingBitmap(
     __deref_out_ecount(1) IMILRenderTargetBitmap **ppIRenderTargetBitmap
     );
 
+// Milestone 2: Shared ID2D1Geometry hit-testing bridge (returns S_OK when handled,
+// S_FALSE to fall back to legacy core/geometry).
+HRESULT D3D12HitTestPathGeometry(
+    __in_ecount_opt(1) const MilMatrix3x2D *pMatrix,
+    __in_ecount_opt(1) const MilPenData *pPenData,
+    __in_bcount_opt(pPenData ? pPenData->DashArraySize : 0) const double *pDashArray,
+    MilFillMode::Enum fillRule,
+    __in_bcount(nSize) const MilPathGeometry *pPathData,
+    UINT32 nSize,
+    double rThreshold,
+    bool fRelative,
+    __in_ecount(1) const MilPoint2D *pHitPoint,
+    __out_ecount(1) BOOL *pfIsHit
+    );
+
+HRESULT D3D12HitTestPathGeometryRelation(
+    __in_ecount_opt(1) const MilMatrix3x2D *pMatrix1,
+    MilFillMode::Enum fillRule1,
+    __in_bcount(nSize1) const MilPathGeometry *pPathData1,
+    UINT32 nSize1,
+    __in_ecount_opt(1) const MilMatrix3x2D *pMatrix2,
+    MilFillMode::Enum fillRule2,
+    __in_bcount(nSize2) const MilPathGeometry *pPathData2,
+    UINT32 nSize2,
+    double rTolerance,
+    bool fRelative,
+    __out_ecount(1) MilPathsRelation::Enum *pRelation
+    );
+
 void D3D12ShutdownBackend();

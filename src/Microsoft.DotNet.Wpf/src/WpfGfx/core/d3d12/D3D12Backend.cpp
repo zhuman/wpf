@@ -4,6 +4,7 @@
 
 #include "precomp.hpp"
 #include "D3D12DeviceManager.h"
+#include "D3D12GeometryCache.h"
 #include "D3D12HwndRenderTarget.h"
 #include "D3D12BitmapRenderTarget.h"
 
@@ -158,5 +159,6 @@ HRESULT D3D12CreateBitmapRenderTargetForExistingBitmap(
 
 void D3D12ShutdownBackend()
 {
+    CD3D12GeometryCache::GetInstance().Clear();
     CD3D12DeviceManager::GetInstance().Shutdown();
 }

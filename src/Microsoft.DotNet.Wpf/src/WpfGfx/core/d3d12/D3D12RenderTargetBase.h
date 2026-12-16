@@ -163,7 +163,8 @@ protected:
         CContextState *pContextState,
         const D2D1_MATRIX_3X2_F &worldToDevice,
         Microsoft::WRL::ComPtr<ID2D1Brush> &spOutBrush,
-        bool fUseAltSolidSlot = false
+        bool fUseAltSolidSlot = false,
+        bool fAllowReusableSlot = true
         );
 
     HRESULT CreateD2DBrushFromMILBrush(
@@ -171,8 +172,37 @@ protected:
         CContextState *pContextState,
         const D2D1_MATRIX_3X2_F &worldToDevice,
         Microsoft::WRL::ComPtr<ID2D1Brush> &spOutBrush,
-        bool fUseAltSolidSlot = false
+        bool fUseAltSolidSlot = false,
+        bool fAllowReusableSlot = true
         );
+
+    HRESULT GetOrCreateGradientCacheEntry(
+        CMILBrushGradient *pGrad,
+        size_t &outIndex
+        );
+
+    HRESULT GetOrCreateFontFace(
+        IDWriteFont *pFont,
+        Microsoft::WRL::ComPtr<IDWriteFontFace> &spOutFontFace
+        );
+
+    HRESULT GetOrCreateFilledRealization(
+        ID2D1PathGeometry *pGeom,
+        FLOAT flatteningTolerance,
+        bool fAliased,
+        Microsoft::WRL::ComPtr<ID2D1GeometryRealization> &spOutRealization
+        );
+
+    HRESULT GetOrCreateStrokedRealization(
+        ID2D1PathGeometry *pGeom,
+        ID2D1StrokeStyle *pStyle,
+        FLOAT strokeWidth,
+        FLOAT flatteningTolerance,
+        bool fAliased,
+        Microsoft::WRL::ComPtr<ID2D1GeometryRealization> &spOutRealization
+        );
+
+    void PopTopLayerEntry();
 
     HRESULT ExtractEffectsFromList(
         IMILEffectList *pEffectList,
@@ -205,20 +235,70 @@ protected:
         Microsoft::WRL::ComPtr<ID2D1Bitmap1> spBitmap;
     };
 
+    struct GradientCacheEntry
+    {
+        uint64_t hash;
+        bool isLinearGamma;
+        D2D1_EXTEND_MODE extendMode;
+        std::vector<D2D1_GRADIENT_STOP> stops;
+        Microsoft::WRL::ComPtr<ID2D1GradientStopCollection> spStops;
+        Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> spFillLinear;
+        Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> spStrokeLinear;
+        Microsoft::WRL::ComPtr<ID2D1RadialGradientBrush> spFillRadial;
+        Microsoft::WRL::ComPtr<ID2D1RadialGradientBrush> spStrokeRadial;
+    };
+
+    struct FontFaceCacheEntry
+    {
+        IDWriteFont *pKey;
+        Microsoft::WRL::ComPtr<IDWriteFont> spFontRef;
+        Microsoft::WRL::ComPtr<IDWriteFontFace> spFontFace;
+    };
+
+    struct FillRealizationEntry
+    {
+        ID2D1PathGeometry *pGeomKey;
+        uint32_t tolBits;
+        bool fAliased;
+        Microsoft::WRL::ComPtr<ID2D1PathGeometry> spGeomRef;
+        Microsoft::WRL::ComPtr<ID2D1GeometryRealization> spRealization;
+    };
+
+    struct StrokeRealizationEntry
+    {
+        ID2D1PathGeometry *pGeomKey;
+        ID2D1StrokeStyle *pStyleKey;
+        uint32_t widthBits;
+        uint32_t tolBits;
+        bool fAliased;
+        Microsoft::WRL::ComPtr<ID2D1PathGeometry> spGeomRef;
+        Microsoft::WRL::ComPtr<ID2D1StrokeStyle> spStyleRef;
+        Microsoft::WRL::ComPtr<ID2D1GeometryRealization> spRealization;
+    };
+
     DisplayId m_associatedDisplay;
     bool m_fHasAlpha;
     bool m_fClearTypeHint;
     bool m_fInDraw;
-    UINT m_layerDepth;
+    bool m_fStateValid;
+    D2D1_ANTIALIAS_MODE m_lastAAMode;
+    D2D1_PRIMITIVE_BLEND m_lastBlendMode;
+    D2D1_TEXT_ANTIALIAS_MODE m_lastTextAAMode;
     FLOAT m_dpiX;
     FLOAT m_dpiY;
 
     Microsoft::WRL::ComPtr<ID3D11Texture2D> m_spRenderTargetTex;
     Microsoft::WRL::ComPtr<ID2D1DeviceContext> m_spD2DContext;
+    Microsoft::WRL::ComPtr<ID2D1DeviceContext1> m_spD2DContext1;
     Microsoft::WRL::ComPtr<ID2D1Bitmap1> m_spTargetBitmap;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_spReusableSolidBrush;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_spReusableStrokeSolidBrush;
 
+    std::vector<bool> m_layerStackIsClip;
     std::vector<BitmapCacheEntry> m_bitmapCache;
+    std::vector<GradientCacheEntry> m_gradientCache;
+    std::vector<FontFaceCacheEntry> m_fontFaceCache;
+    std::vector<FillRealizationEntry> m_fillRealizationCache;
+    std::vector<StrokeRealizationEntry> m_strokeRealizationCache;
     std::vector<BYTE> m_uploadScratch;
 };

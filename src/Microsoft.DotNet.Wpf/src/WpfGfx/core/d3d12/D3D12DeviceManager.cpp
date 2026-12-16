@@ -235,17 +235,22 @@ HRESULT CD3D12DeviceManager::InitializeLocked(WpfRenderBackend backend)
         spMultithread->SetMultithreadProtected(TRUE);
     }
 
-    // 6. Create multithreaded Direct2D 1.1+ factory and D2D device bound to the D3D11On12 DXGI device
-    D2D1_FACTORY_OPTIONS d2dOptions = {};
-    hr = D2D1CreateFactory(
-        D2D1_FACTORY_TYPE_MULTI_THREADED,
-        __uuidof(ID2D1Factory1),
-        &d2dOptions,
-        reinterpret_cast<void **>(m_spD2DFactory.GetAddressOf()));
-    if (FAILED(hr))
+    // 6. Reuse or create multithreaded Direct2D 1.1+ factory and bind D2D device to D3D11On12 DXGI device.
+    // Keeping a single shared ID2D1Factory1 lets device-independent geometries cached during
+    // UI-thread hit-testing be drawn directly on composition-thread ID2D1DeviceContexts.
+    if (!m_spD2DFactory)
     {
-        ReleaseDeviceObjectsLocked();
-        return hr;
+        D2D1_FACTORY_OPTIONS d2dOptions = {};
+        hr = D2D1CreateFactory(
+            D2D1_FACTORY_TYPE_MULTI_THREADED,
+            __uuidof(ID2D1Factory1),
+            &d2dOptions,
+            reinterpret_cast<void **>(m_spD2DFactory.GetAddressOf()));
+        if (FAILED(hr))
+        {
+            ReleaseDeviceObjectsLocked();
+            return hr;
+        }
     }
 
     ComPtr<IDXGIDevice> spDxgiDevice;
@@ -304,7 +309,8 @@ void CD3D12DeviceManager::ReleaseDeviceObjectsLocked()
 
     m_spDWriteFactory.Reset();
     m_spD2DDevice.Reset();
-    m_spD2DFactory.Reset();
+    // Keep m_spD2DFactory alive across device-lost so CD3D12GeometryCache's device-independent
+    // ID2D1PathGeometry and ID2D1StrokeStyle objects remain valid.
     m_spD3D11On12Device.Reset();
     m_spD3D11Context.Reset();
     m_spD3D11Device.Reset();
@@ -327,6 +333,7 @@ void CD3D12DeviceManager::Shutdown()
 {
     EnterCriticalSection(&m_cs);
     ReleaseDeviceObjectsLocked();
+    m_spD2DFactory.Reset();
     LeaveCriticalSection(&m_cs);
 }
 
@@ -435,6 +442,23 @@ ComPtr<ID3D11On12Device> CD3D12DeviceManager::GetD3D11On12Device() const
 ComPtr<ID2D1Factory1> CD3D12DeviceManager::GetD2DFactory() const
 {
     EnterCriticalSection(&m_cs);
+    ComPtr<ID2D1Factory1> sp = m_spD2DFactory;
+    LeaveCriticalSection(&m_cs);
+    return sp;
+}
+
+ComPtr<ID2D1Factory1> CD3D12DeviceManager::GetOrCreateD2DFactory()
+{
+    EnterCriticalSection(&m_cs);
+    if (!m_spD2DFactory)
+    {
+        D2D1_FACTORY_OPTIONS d2dOptions = {};
+        D2D1CreateFactory(
+            D2D1_FACTORY_TYPE_MULTI_THREADED,
+            __uuidof(ID2D1Factory1),
+            &d2dOptions,
+            reinterpret_cast<void **>(m_spD2DFactory.GetAddressOf()));
+    }
     ComPtr<ID2D1Factory1> sp = m_spD2DFactory;
     LeaveCriticalSection(&m_cs);
     return sp;

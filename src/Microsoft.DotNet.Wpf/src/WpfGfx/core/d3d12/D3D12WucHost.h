@@ -46,7 +46,7 @@ private:
     void ReleaseLayeredResources();
 
 private:
-    static const UINT kBufferCount = 2;
+    static const UINT kBufferCount = 3;
 
     HWND m_hwnd;
     UINT m_width;

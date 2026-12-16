@@ -46,7 +46,9 @@
 #include <windows.ui.composition.interop.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <memory>
+#include <unordered_map>
 #include <vector>

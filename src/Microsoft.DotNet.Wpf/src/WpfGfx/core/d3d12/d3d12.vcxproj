@@ -55,6 +55,7 @@
   <ItemGroup>
     <ClCompile Include="D3D12Backend.cpp" />
     <ClCompile Include="D3D12DeviceManager.cpp" />
+    <ClCompile Include="D3D12GeometryCache.cpp" />
     <ClCompile Include="D3D12WucHost.cpp" />
     <ClCompile Include="D3D12RenderTargetBase.cpp" />
     <ClCompile Include="D3D12HwndRenderTarget.cpp" />
@@ -64,6 +65,7 @@
     <ClInclude Include="precomp.hpp" />
     <ClInclude Include="D3D12Backend.h" />
     <ClInclude Include="D3D12DeviceManager.h" />
+    <ClInclude Include="D3D12GeometryCache.h" />
     <ClInclude Include="D3D12WucHost.h" />
     <ClInclude Include="D3D12RenderTargetBase.h" />
     <ClInclude Include="D3D12HwndRenderTarget.h" />
