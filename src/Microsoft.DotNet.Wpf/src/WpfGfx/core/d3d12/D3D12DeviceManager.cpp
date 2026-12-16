@@ -804,6 +804,8 @@ namespace
         DispatcherQueueOptions options,
         ABI::Windows::System::IDispatcherQueueController **dispatcherQueueController);
 
+    typedef HRESULT(WINAPI *PFN_RoInitialize)(UINT32 initType);
+
     typedef HRESULT(WINAPI *PFN_RoActivateInstance)(
         HSTRING activatableClassId,
         IInspectable **instance);
@@ -825,6 +827,15 @@ namespace
         if (!hCombase)
         {
             return HRESULT_FROM_WIN32(GetLastError());
+        }
+
+        // Ensure WinRT is initialized on the dedicated DispatcherQueue STA thread before RoActivateInstance.
+        auto pfnRoInit = reinterpret_cast<PFN_RoInitialize>(
+            GetProcAddress(hCombase, "RoInitialize"));
+        if (pfnRoInit)
+        {
+            // RO_INIT_SINGLETHREADED == 0; S_OK, S_FALSE, or RPC_E_CHANGED_MODE are all valid.
+            (void)pfnRoInit(0);
         }
 
         auto pfnActivate = reinterpret_cast<PFN_RoActivateInstance>(
@@ -859,7 +870,11 @@ namespace
         return spInspectable.As(&spCompositor);
     }
 
-    class CWucTaskHandler : public ABI::Windows::System::IDispatcherQueueHandler
+    // Implements IAgileObject so IDispatcherQueue::TryEnqueue can invoke this handler from
+    // WPF's MTA render thread onto the dedicated STA CoreMessaging thread without proxy/stub lookup.
+    class CWucTaskHandler
+        : public ABI::Windows::System::IDispatcherQueueHandler
+        , public IAgileObject
     {
     public:
         CWucTaskHandler(
@@ -884,6 +899,12 @@ namespace
             if (riid == IID_IUnknown || riid == __uuidof(ABI::Windows::System::IDispatcherQueueHandler))
             {
                 *ppv = static_cast<ABI::Windows::System::IDispatcherQueueHandler *>(this);
+                AddRef();
+                return S_OK;
+            }
+            if (riid == __uuidof(IAgileObject))
+            {
+                *ppv = static_cast<IAgileObject *>(this);
                 AddRef();
                 return S_OK;
             }

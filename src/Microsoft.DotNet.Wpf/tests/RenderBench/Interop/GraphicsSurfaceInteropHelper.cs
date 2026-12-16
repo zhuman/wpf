@@ -584,4 +584,256 @@ namespace WpfRenderBench.Interop
             NativeD3D.ReleaseCom(_d3d9Ex);
         }
     }
+
+    /// <summary>
+    /// Live D3D11 + DXGI CreateSwapChainForComposition producer for testing and benchmarking SwapChainSurfaceHost.
+    /// </summary>
+    internal sealed unsafe class BenchCompositionSwapChain : IDisposable
+    {
+        private static readonly Guid IID_ID3D11Texture2D = new("6f15aaf2-d208-4e89-9ab4-489535d34f9c");
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct DxgiSwapChainDesc1
+        {
+            public uint Width, Height, Format;
+            public int Stereo;
+            public uint SampleCount, SampleQuality;
+            public uint BufferUsage, BufferCount;
+            public uint Scaling, SwapEffect, AlphaMode, Flags;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct DxgiPresentParameters
+        {
+            public uint DirtyRectsCount;
+            public IntPtr PDirtyRects;
+            public IntPtr PScrollRect;
+            public IntPtr PScrollOffset;
+        }
+
+        private IntPtr _device, _ctx, _ctx1, _swapChain;
+        private readonly int _width, _height;
+        private bool _disposed;
+
+        public IntPtr SwapChainPointer => _swapChain;
+
+        private BenchCompositionSwapChain(int width, int height)
+        {
+            _width = width;
+            _height = height;
+        }
+
+        public static BenchCompositionSwapChain Create(int width, int height)
+        {
+            var p = new BenchCompositionSwapChain(width, height);
+            int fl = 0xb000;
+            // D3D11_CREATE_DEVICE_BGRA_SUPPORT = 0x20
+            NativeD3D.CheckHr(NativeD3D.D3D11CreateDevice(
+                IntPtr.Zero, 1 /* D3D_DRIVER_TYPE_HARDWARE */, IntPtr.Zero, 0x20u,
+                &fl, 1, 7, out p._device, out _, out p._ctx), "D3D11CreateDevice(SwapChain)");
+
+            p._ctx1 = NativeD3D.QueryInterface(p._ctx, NativeD3D.IID_ID3D11DeviceContext1);
+
+            NativeD3D.CheckHr(NativeD3D.CreateDXGIFactory1(NativeD3D.IID_IDXGIFactory4, out IntPtr factory), "CreateDXGIFactory1(SwapChain)");
+            try
+            {
+                var desc = new DxgiSwapChainDesc1
+                {
+                    Width = (uint)width,
+                    Height = (uint)height,
+                    Format = 87, // DXGI_FORMAT_B8G8R8A8_UNORM
+                    Stereo = 0,
+                    SampleCount = 1,
+                    SampleQuality = 0,
+                    BufferUsage = 0x20u, // DXGI_USAGE_RENDER_TARGET_OUTPUT
+                    BufferCount = 2,
+                    Scaling = 0, // DXGI_SCALING_STRETCH
+                    SwapEffect = 4, // DXGI_SWAP_EFFECT_FLIP_DISCARD
+                    AlphaMode = 1, // DXGI_ALPHA_MODE_PREMULTIPLIED
+                    Flags = 0,
+                };
+                var fVtbl = *(void***)factory;
+                IntPtr sc = IntPtr.Zero;
+                // IDXGIFactory2::CreateSwapChainForComposition is vtable slot 24
+                NativeD3D.CheckHr(((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, DxgiSwapChainDesc1*, IntPtr, IntPtr*, int>)fVtbl[24])(
+                    factory, p._device, &desc, IntPtr.Zero, &sc), "CreateSwapChainForComposition");
+                p._swapChain = sc;
+            }
+            finally
+            {
+                NativeD3D.ReleaseCom(factory);
+            }
+
+            return p;
+        }
+
+        public void RenderAndPresent(int frameIndex)
+        {
+            if (_disposed || _swapChain == IntPtr.Zero) return;
+
+            var scVtbl = *(void***)_swapChain;
+            Guid texIid = IID_ID3D11Texture2D;
+            IntPtr backBuffer = IntPtr.Zero;
+            // IDXGISwapChain::GetBuffer is vtable slot 9
+            NativeD3D.CheckHr(((delegate* unmanaged[Stdcall]<IntPtr, uint, Guid*, IntPtr*, int>)scVtbl[9])(
+                _swapChain, 0, &texIid, &backBuffer), "SwapChain.GetBuffer(0)");
+
+            try
+            {
+                var dVtbl = *(void***)_device;
+                IntPtr rtv = IntPtr.Zero;
+                NativeD3D.CheckHr(((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, IntPtr*, int>)dVtbl[9])(
+                    _device, backBuffer, IntPtr.Zero, &rtv), "CreateRenderTargetView(SwapChain)");
+                try
+                {
+                    var cVtbl = *(void***)_ctx;
+                    var c1Vtbl = *(void***)_ctx1;
+
+                    float* bg = stackalloc float[4] { 0.06f, 0.14f, 0.28f, 1.0f };
+                    ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, float*, void>)cVtbl[50])(_ctx, rtv, bg);
+
+                    int bars = 5;
+                    int barW = Math.Max(1, _width / bars);
+                    int shift = (frameIndex * 8) % Math.Max(1, _width);
+                    float* col = stackalloc float[4];
+                    for (int i = 0; i < bars; i++)
+                    {
+                        col[0] = (i == 0 || i == 3) ? 0.92f : 0.18f;
+                        col[1] = (i == 1 || i == 3 || i == 4) ? 0.84f : 0.28f;
+                        col[2] = (i == 2 || i == 4) ? 0.96f : 0.25f;
+                        col[3] = 1.0f;
+                        int x0 = (i * barW + shift) % _width;
+                        int x1 = Math.Min(_width, x0 + barW - 6);
+                        if (x1 > x0)
+                        {
+                            var rc = new Win32Rect { Left = x0, Top = 16, Right = x1, Bottom = Math.Max(18, _height - 16) };
+                            ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, float*, Win32Rect*, uint, void>)c1Vtbl[132])(_ctx1, rtv, col, &rc, 1);
+                        }
+                    }
+
+                    // IDXGISwapChain1::Present1 is vtable slot 22
+                    var pp = default(DxgiPresentParameters);
+                    NativeD3D.CheckHr(((delegate* unmanaged[Stdcall]<IntPtr, uint, uint, DxgiPresentParameters*, int>)scVtbl[22])(
+                        _swapChain, 0, 0, &pp), "SwapChain.Present1");
+                }
+                finally
+                {
+                    NativeD3D.ReleaseCom(rtv);
+                }
+            }
+            finally
+            {
+                NativeD3D.ReleaseCom(backBuffer);
+            }
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            NativeD3D.ReleaseCom(_swapChain);
+            NativeD3D.ReleaseCom(_ctx1);
+            NativeD3D.ReleaseCom(_ctx);
+            NativeD3D.ReleaseCom(_device);
+        }
+    }
+
+    /// <summary>
+    /// Creates a custom ABI::Windows::UI::Composition::IVisual* on WPF's shared compositor
+    /// via CompositionInterop.GetCompositorPointer() to verify custom WUC tree embedding.
+    /// </summary>
+    internal sealed unsafe class BenchCustomWucVisual : IDisposable
+    {
+        private static readonly Guid IID_IVisual = new("117e202d-a859-4c89-873b-c2aa566788e3");
+        private static readonly Guid IID_IVisual2 = new("3052b611-56c3-4c3e-8bf3-f6e1ad473f06");
+        private static readonly Guid IID_ICompositionBrush = new("ab0d7608-30c0-40e9-b568-b60a6bd1fb46");
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WucColor
+        {
+            public byte A, R, G, B;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Vector2
+        {
+            public float X, Y;
+        }
+
+        private IntPtr _visual;
+        private bool _disposed;
+
+        public IntPtr VisualPointer => _visual;
+
+        private BenchCustomWucVisual(IntPtr visual)
+        {
+            _visual = visual;
+        }
+
+        public static BenchCustomWucVisual? TryCreate(Color color)
+        {
+            IntPtr compositor = CompositionInterop.GetCompositorPointer();
+            if (compositor == IntPtr.Zero)
+            {
+                return null;
+            }
+
+            IntPtr sprite = IntPtr.Zero;
+            IntPtr colorBrush = IntPtr.Zero;
+            IntPtr brushBase = IntPtr.Zero;
+            IntPtr visual = IntPtr.Zero;
+            IntPtr visual2 = IntPtr.Zero;
+
+            try
+            {
+                var cVtbl = *(void***)compositor;
+                // ICompositor::CreateSpriteVisual is vtable slot 22
+                int hr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, int>)cVtbl[22])(compositor, &sprite);
+                if (hr < 0 || sprite == IntPtr.Zero) return null;
+
+                // ICompositor::CreateColorBrushWithColor is vtable slot 8
+                var wc = new WucColor { A = color.A, R = color.R, G = color.G, B = color.B };
+                hr = ((delegate* unmanaged[Stdcall]<IntPtr, WucColor, IntPtr*, int>)cVtbl[8])(compositor, wc, &colorBrush);
+                if (hr < 0 || colorBrush == IntPtr.Zero) return null;
+
+                brushBase = NativeD3D.QueryInterface(colorBrush, IID_ICompositionBrush);
+                var sVtbl = *(void***)sprite;
+                // ISpriteVisual::put_Brush is vtable slot 7
+                hr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, int>)sVtbl[7])(sprite, brushBase);
+                if (hr < 0) return null;
+
+                visual = NativeD3D.QueryInterface(sprite, IID_IVisual);
+                visual2 = NativeD3D.QueryInterface(sprite, IID_IVisual2);
+                var v2Vtbl = *(void***)visual2;
+                // IVisual2::put_RelativeSizeAdjustment is vtable slot 11
+                var rel = new Vector2 { X = 1.0f, Y = 1.0f };
+                ((delegate* unmanaged[Stdcall]<IntPtr, Vector2, int>)v2Vtbl[11])(visual2, rel);
+
+                IntPtr outVisual = visual;
+                visual = IntPtr.Zero;
+                return new BenchCustomWucVisual(outVisual);
+            }
+            catch
+            {
+                return null;
+            }
+            finally
+            {
+                NativeD3D.ReleaseCom(visual2);
+                NativeD3D.ReleaseCom(visual);
+                NativeD3D.ReleaseCom(brushBase);
+                NativeD3D.ReleaseCom(colorBrush);
+                NativeD3D.ReleaseCom(sprite);
+                NativeD3D.ReleaseCom(compositor);
+            }
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            NativeD3D.ReleaseCom(_visual);
+            _visual = IntPtr.Zero;
+        }
+    }
 }

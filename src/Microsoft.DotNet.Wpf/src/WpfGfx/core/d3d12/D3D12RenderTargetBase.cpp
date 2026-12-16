@@ -324,17 +324,60 @@ HRESULT CD3D12RenderTargetBase::EnsureRenderTargetSurface(
     m_fHasAlpha = fAllowAlpha;
     m_fInDraw = false;
     m_fStateValid = false;
-    m_layerStackIsClip.clear();
+    m_layerStack.clear();
 
     return S_OK;
 }
 
+bool CD3D12RenderTargetBase::HasOnlyClipLayers() const
+{
+    for (const auto &entry : m_layerStack)
+    {
+        if (!entry.fIsClip)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool CD3D12RenderTargetBase::ComputeCombinedLayerClip(D2D1_RECT_F &outClip) const
+{
+    bool fHasAny = false;
+    D2D1_RECT_F combined = {};
+    for (const auto &entry : m_layerStack)
+    {
+        if (entry.fIsClip)
+        {
+            if (!fHasAny)
+            {
+                combined = entry.clipRect;
+                fHasAny = true;
+            }
+            else
+            {
+                combined.left = std::max<FLOAT>(combined.left, entry.clipRect.left);
+                combined.top = std::max<FLOAT>(combined.top, entry.clipRect.top);
+                combined.right = std::min<FLOAT>(combined.right, entry.clipRect.right);
+                combined.bottom = std::min<FLOAT>(combined.bottom, entry.clipRect.bottom);
+                if (combined.right < combined.left) combined.right = combined.left;
+                if (combined.bottom < combined.top) combined.bottom = combined.top;
+            }
+        }
+    }
+    if (fHasAny)
+    {
+        outClip = combined;
+    }
+    return fHasAny;
+}
+
 void CD3D12RenderTargetBase::PopTopLayerEntry()
 {
-    if (!m_layerStackIsClip.empty())
+    if (!m_layerStack.empty())
     {
-        bool isClip = m_layerStackIsClip.back();
-        m_layerStackIsClip.pop_back();
+        bool isClip = m_layerStack.back().fIsClip;
+        m_layerStack.pop_back();
         if (m_spD2DContext)
         {
             if (isClip)
@@ -355,7 +398,7 @@ void CD3D12RenderTargetBase::ReleaseRenderTargetSurface()
     {
         if (m_fInDraw)
         {
-            while (!m_layerStackIsClip.empty())
+            while (!m_layerStack.empty())
             {
                 PopTopLayerEntry();
             }
@@ -406,7 +449,7 @@ void CD3D12RenderTargetBase::ReleaseRenderTargetSurface()
     m_fReturnTextureToPool = false;
     m_ulSurfaceGeneration = 0;
     m_uEffectsComposedSinceFlush = 0;
-    m_layerStackIsClip.clear();
+    m_layerStack.clear();
     m_fStateValid = false;
     m_fInDraw = false;
 }
@@ -445,7 +488,7 @@ HRESULT CD3D12RenderTargetBase::FlushD2D()
         return S_OK;
     }
 
-    while (!m_layerStackIsClip.empty())
+    while (!m_layerStack.empty())
     {
         PopTopLayerEntry();
     }
@@ -3390,7 +3433,7 @@ STDMETHODIMP CD3D12RenderTargetBase::BeginLayer(
         {
             m_spD2DContext->SetTransform(D2D1::Matrix3x2F::Identity());
             m_spD2DContext->PushAxisAlignedClip(clipRc, d2dAA);
-            m_layerStackIsClip.push_back(true);
+            m_layerStack.push_back({ true, clipRc, d2dAA });
             return S_OK;
         }
     }
@@ -3441,13 +3484,13 @@ STDMETHODIMP CD3D12RenderTargetBase::BeginLayer(
 
     m_spD2DContext->SetTransform(D2D1::Matrix3x2F::Identity());
     m_spD2DContext->PushLayer(params, nullptr);
-    m_layerStackIsClip.push_back(false);
+    m_layerStack.push_back({ false, D2D1::RectF(0, 0, 0, 0), d2dAA });
     return S_OK;
 }
 
 STDMETHODIMP CD3D12RenderTargetBase::EndLayer()
 {
-    if (m_spD2DContext && m_fInDraw && !m_layerStackIsClip.empty())
+    if (m_spD2DContext && m_fInDraw && !m_layerStack.empty())
     {
         PopTopLayerEntry();
         OnContentModified();
@@ -3459,7 +3502,7 @@ STDMETHODIMP_(void) CD3D12RenderTargetBase::EndAndIgnoreAllLayers()
 {
     if (m_spD2DContext && m_fInDraw)
     {
-        while (!m_layerStackIsClip.empty())
+        while (!m_layerStack.empty())
         {
             PopTopLayerEntry();
         }

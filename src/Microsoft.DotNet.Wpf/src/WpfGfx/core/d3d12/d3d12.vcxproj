@@ -58,6 +58,8 @@
     <ClCompile Include="D3D12GeometryCache.cpp" />
     <ClCompile Include="D3D12Mesh3DPipeline.cpp" />
     <ClCompile Include="D3D12ShaderEffectPipeline.cpp" />
+    <ClCompile Include="D3D12LayeredRegionTracker.cpp" />
+    <ClCompile Include="D3D12WucLayerHost.cpp" />
     <ClCompile Include="D3D12WucHost.cpp" />
     <ClCompile Include="D3D12RenderTargetBase.cpp" />
     <ClCompile Include="D3D12HwndRenderTarget.cpp" />
@@ -130,6 +132,8 @@
     <ClInclude Include="D3D12Mesh3DShaders.h" />
     <ClInclude Include="D3D12ShaderConvBridge.h" />
     <ClInclude Include="D3D12ShaderEffectPipeline.h" />
+    <ClInclude Include="D3D12LayeredRegionTracker.h" />
+    <ClInclude Include="D3D12WucLayerHost.h" />
     <ClInclude Include="D3D12WucHost.h" />
     <ClInclude Include="D3D12RenderTargetBase.h" />
     <ClInclude Include="D3D12HwndRenderTarget.h" />

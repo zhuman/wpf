@@ -7,7 +7,7 @@
 #>
 param(
     [string[]]$Backends = @("d3d9"),
-    [ValidateSet("all", "visual", "bench", "hittest", "interactive")]
+    [ValidateSet("all", "visual", "bench", "hittest", "wuc", "interactive")]
     [string]$Mode = "all",
     [int]$Frames = 75,
     [string]$Configuration = "Release",

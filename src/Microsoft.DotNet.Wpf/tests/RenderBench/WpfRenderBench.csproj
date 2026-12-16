@@ -18,18 +18,32 @@
     <Resource Include="Shaders\WaveDistort.ps" />
   </ItemGroup>
 
-  <!-- Prefer locally built PresentationCore.dll when present so WpfRenderBench tests new APIs (e.g., GraphicsSurfaceImage) -->
+  <!-- Prefer locally built WPF assemblies when present so WpfRenderBench tests new APIs -->
   <PropertyGroup>
+    <LocalWindowsBaseDll>$(MSBuildThisFileDirectory)..\..\..\..\artifacts\bin\WindowsBase\x64\$(Configuration)\net11.0\WindowsBase.dll</LocalWindowsBaseDll>
     <LocalPresentationCoreDll>$(MSBuildThisFileDirectory)..\..\..\..\artifacts\bin\PresentationCore\x64\$(Configuration)\net11.0\PresentationCore.dll</LocalPresentationCoreDll>
+    <LocalPresentationFrameworkDll>$(MSBuildThisFileDirectory)..\..\..\..\artifacts\bin\PresentationFramework\x64\$(Configuration)\net11.0\PresentationFramework.dll</LocalPresentationFrameworkDll>
   </PropertyGroup>
+  <ItemGroup Condition="Exists('$(LocalWindowsBaseDll)')">
+    <Reference Include="$(LocalWindowsBaseDll)">
+      <Private>true</Private>
+    </Reference>
+  </ItemGroup>
   <ItemGroup Condition="Exists('$(LocalPresentationCoreDll)')">
     <Reference Include="$(LocalPresentationCoreDll)">
       <Private>true</Private>
     </Reference>
   </ItemGroup>
-  <Target Name="RemoveInboxPresentationCore" AfterTargets="ResolveTargetingPackAssets" Condition="Exists('$(LocalPresentationCoreDll)')">
+  <ItemGroup Condition="Exists('$(LocalPresentationFrameworkDll)')">
+    <Reference Include="$(LocalPresentationFrameworkDll)">
+      <Private>true</Private>
+    </Reference>
+  </ItemGroup>
+  <Target Name="RemoveInboxWpfAssemblies" AfterTargets="ResolveTargetingPackAssets">
     <ItemGroup>
-      <Reference Remove="@(Reference)" Condition="'%(Filename)' == 'PresentationCore' and '%(FullPath)' != '$([System.IO.Path]::GetFullPath($(LocalPresentationCoreDll)))'" />
+      <Reference Remove="@(Reference)" Condition="Exists('$(LocalWindowsBaseDll)') and '%(Filename)' == 'WindowsBase' and '%(FullPath)' != '$([System.IO.Path]::GetFullPath($(LocalWindowsBaseDll)))'" />
+      <Reference Remove="@(Reference)" Condition="Exists('$(LocalPresentationCoreDll)') and '%(Filename)' == 'PresentationCore' and '%(FullPath)' != '$([System.IO.Path]::GetFullPath($(LocalPresentationCoreDll)))'" />
+      <Reference Remove="@(Reference)" Condition="Exists('$(LocalPresentationFrameworkDll)') and '%(Filename)' == 'PresentationFramework' and '%(FullPath)' != '$([System.IO.Path]::GetFullPath($(LocalPresentationFrameworkDll)))'" />
     </ItemGroup>
   </Target>
 </Project>

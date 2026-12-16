@@ -4778,6 +4778,41 @@ namespace System.Windows.Interop
     {
         public static System.Windows.Input.Cursor Create(System.Runtime.InteropServices.SafeHandle cursorHandle) { throw null; }
     }
+    public static partial class CompositionInterop
+    {
+        public static bool IsGpuLayeredPresentationEnabled { get { throw null; } }
+        public static bool IsNoRedirectionWindowEnabled { get { throw null; } }
+        public static bool ApplyPendingLayeredRegion(System.IntPtr hwnd) { throw null; }
+        public static System.IntPtr GetCompositorPointer() { throw null; }
+        public static bool TryGetLayeredRegionStatistics(System.IntPtr hwnd, out System.Windows.Interop.LayeredRegionStatistics statistics) { throw null; }
+        public static bool TryGetWindowDiagnostics(System.IntPtr hwnd, out System.Windows.Interop.CompositionWindowDiagnostics diagnostics) { throw null; }
+    }
+    public readonly partial struct CompositionWindowDiagnostics
+    {
+        public bool HasNoRedirectionBitmap { get { throw null; } }
+        public bool HasOpaqueBackgroundVisual { get { throw null; } }
+        public bool IsGpuLayeredActive { get { throw null; } }
+        public bool IsLegacyLayeredFallback { get { throw null; } }
+        public bool IsOverlayAllocated { get { throw null; } }
+        public bool IsOverlayVisible { get { throw null; } }
+        public bool IsUsingWuc { get { throw null; } }
+        public uint PromotedLayerCount { get { throw null; } }
+        public uint PromotedVideoCount { get { throw null; } }
+        public uint SandwichSplitCount { get { throw null; } }
+    }
+    public readonly partial struct LayeredRegionStatistics
+    {
+        public bool HasCustomRegion { get { throw null; } }
+        public bool IsGpuLayeredActive { get { throw null; } }
+        public uint LastRectCount { get { throw null; } }
+        public uint LastUpdateDurationMicroseconds { get { throw null; } }
+        public ulong LastUpdateTickMs { get { throw null; } }
+        public uint MinIntervalMs { get { throw null; } }
+        public uint RegionUpdateCount { get { throw null; } }
+        public uint SetWindowRgnCount { get { throw null; } }
+        public uint SkippedUnchangedCount { get { throw null; } }
+        public uint ThrottledFrameCount { get { throw null; } }
+    }
     public partial class D3DImage : System.Windows.Media.ImageSource
     {
         public static readonly System.Windows.DependencyProperty IsFrontBufferAvailableProperty;

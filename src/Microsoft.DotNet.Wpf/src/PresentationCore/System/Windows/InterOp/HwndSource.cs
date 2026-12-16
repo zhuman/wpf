@@ -242,13 +242,30 @@ namespace System.Windows.Interop
             _restoreFocusMode = parameters.RestoreFocusMode;
             _acquireHwndFocusInMenuMode = parameters.AcquireHwndFocusInMenuMode;
 
+            bool isChildWindow = (parameters.WindowStyle & NativeMethods.WS_CHILD) != 0;
             if (parameters.EffectivePerPixelOpacity)
             {
-                parameters.ExtendedWindowStyle |= NativeMethods.WS_EX_LAYERED;
+                if (!isChildWindow && MS.Win32.PresentationCore.UnsafeNativeMethods.MilWuc.IsGpuLayeredPresentEnabled())
+                {
+                    // GPU-flipped WUC layered window: no GDI redirection bitmap, click-through
+                    // hit-testing provided by throttled SetWindowRgn on the native WUC host.
+                    parameters.ExtendedWindowStyle |= NativeMethods.WS_EX_NOREDIRECTIONBITMAP;
+                    parameters.ExtendedWindowStyle &= (~NativeMethods.WS_EX_LAYERED);
+                }
+                else
+                {
+                    parameters.ExtendedWindowStyle |= NativeMethods.WS_EX_LAYERED;
+                }
             }
             else
             {
                 parameters.ExtendedWindowStyle &= (~NativeMethods.WS_EX_LAYERED);
+                if (!isChildWindow && MS.Win32.PresentationCore.UnsafeNativeMethods.MilWuc.IsNoRedirectionWindowEnabled())
+                {
+                    // Top-level non-layered WUC window: omit unused GDI redirection bitmap;
+                    // CD3D12WucHost enforces an opaque background SpriteVisual covering the window.
+                    parameters.ExtendedWindowStyle |= NativeMethods.WS_EX_NOREDIRECTIONBITMAP;
+                }
             }
 
 

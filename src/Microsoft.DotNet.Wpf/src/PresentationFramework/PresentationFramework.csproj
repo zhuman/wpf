@@ -1123,7 +1123,9 @@
     <Compile Include="System\Windows\Interop\ActiveXHost.cs" />
     <Compile Include="System\Windows\Interop\BrowserInteropHelper.cs" />
     <Compile Include="System\Windows\Interop\DynamicScriptObject.cs" />
+    <Compile Include="System\Windows\Interop\CompositionVisualHost.cs" />
     <Compile Include="System\Windows\Interop\HwndHost.cs" />
+    <Compile Include="System\Windows\Interop\SwapChainSurfaceHost.cs" />
     <Compile Include="System\Windows\Interop\IErrorPage.cs" />
     <Compile Include="System\Windows\Interop\IProgressPage.cs" />
     <Compile Include="System\Windows\Interop\WindowInteropHelper.cs" />

@@ -45,6 +45,7 @@ namespace WpfRenderBench.Benchmarks
                 ("Effects_Blur_DropShadow_64", "Built-in Effects", 1280, 720, false, BuildEffects64),
                 ("ShaderEffect_PS30_Animated", "Custom ShaderEffect", 1024, 640, false, BuildShaderEffectPS30),
                 ("AllowsTransparency_1080p_Anim", "Layered / WUC", 1920, 1080, true, BuildAllowsTransparency1080p),
+                ("Wuc_SwapChainHost_1080p", "WUC Stage 2", 1920, 1080, false, BuildWucSwapChainHost1080p),
                 ("Viewport3D_40K_Tris", "3D Mesh / Lights", 1280, 720, false, BuildViewport3D40K),
                 ("Interop_FlipChain_D3D12_1080p", "Interop / D3D12 v2", 1920, 1080, false, BuildInteropFlipChainD3D12_1080p),
                 ("Interop_SharedFence_D3D11_1080p", "Interop / D3D11.4", 1920, 1080, false, BuildInteropSharedFenceD3D11_1080p),
@@ -577,6 +578,58 @@ namespace WpfRenderBench.Benchmarks
                 PrivateMemoryMb = 0,
                 Notes = "Wall-clock ms from process launch to first ContentRendered + Rendering tick (3 launches)",
             };
+        }
+
+        private static (FrameworkElement Root, Action<int> Tick) BuildWucSwapChainHost1080p()
+        {
+            const int W = 1920, H = 1080;
+            var sc = BenchCompositionSwapChain.Create(W, H);
+            var swapHost = new SwapChainSurfaceHost
+            {
+                Width = W,
+                Height = H,
+                SwapChainPointer = sc.SwapChainPointer,
+            };
+
+            var hudTransform = new TranslateTransform();
+            var overlayHud = new Border
+            {
+                Width = 460,
+                Height = 90,
+                CornerRadius = new CornerRadius(18),
+                Background = new SolidColorBrush(Color.FromArgb(195, 16, 24, 42)),
+                BorderBrush = new SolidColorBrush(Color.FromRgb(120, 210, 255)),
+                BorderThickness = new Thickness(2),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(60, 60, 0, 0),
+                RenderTransform = hudTransform,
+                Child = new TextBlock
+                {
+                    Text = "WUC Stage 2 SwapChainSurfaceHost + WPF HUD Overlay",
+                    Foreground = Brushes.White,
+                    FontSize = 16,
+                    FontWeight = FontWeights.SemiBold,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center,
+                }
+            };
+
+            var root = new Grid { Width = W, Height = H, Background = Brushes.Black };
+            root.Children.Add(swapHost);
+            root.Children.Add(overlayHud);
+            root.Unloaded += (_, _) =>
+            {
+                try { swapHost.Dispose(); } catch { }
+                try { sc.Dispose(); } catch { }
+            };
+
+            return (root, frame =>
+            {
+                sc.RenderAndPresent(frame);
+                hudTransform.X = (frame * 10) % 900;
+                hudTransform.Y = Math.Sin(frame * 0.12) * 40.0 + 40.0;
+            });
         }
 
         private static (FrameworkElement Root, Action<int> Tick) BuildInteropFlipChainD3D12_1080p()

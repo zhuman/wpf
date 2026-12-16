@@ -28,6 +28,7 @@ namespace WpfRenderBench
         public string ProcessRenderMode { get; init; } = "";
         public string OsVersion { get; init; } = "";
         public HitTestSuiteResult? HitTest { get; set; }
+        public WucVerificationResult? WucVerification { get; set; }
         public List<string> CapturedScenes { get; set; } = new();
         public List<ImageDiffResult> VisualDiffs { get; set; } = new();
         public List<BenchmarkMetric> Benchmarks { get; set; } = new();
@@ -200,6 +201,7 @@ namespace WpfRenderBench
             Console.WriteLine($"Rendering Tier   : {tier}");
             Console.WriteLine($"Loaded wpfgfx    : {string.Join(" ; ", allLoadedGfx)}");
             Console.WriteLine($"PresentationCore : {typeof(GraphicsSurfaceImage).Assembly.Location}");
+            Console.WriteLine($"PresentationFw   : {typeof(SwapChainSurfaceHost).Assembly.Location}");
             Console.WriteLine($"Output Dir       : {Path.GetFullPath(outputDir)}");
 
             if (!string.IsNullOrEmpty(wpfgfxPath))
@@ -235,6 +237,21 @@ namespace WpfRenderBench
                     exitCode = 1;
                     foreach (var f in report.HitTest.Failures)
                         Console.Error.WriteLine($"  FAIL: {f}");
+                }
+            }
+
+            if (mode is "all" or "wuc")
+            {
+                Console.WriteLine("\n--- Milestone 6 WUC Stage 2 & No-Redirection Verification Suite ---");
+                report.WucVerification = WucStage2VerificationSuite.Run(backend, outputDir);
+                Console.WriteLine($"  Passed: {report.WucVerification.Passed}/{report.WucVerification.TotalCases} ({report.WucVerification.ElapsedMs:F2} ms)");
+                foreach (var d in report.WucVerification.Details)
+                    Console.WriteLine($"  {d}");
+                if (report.WucVerification.Failed > 0)
+                {
+                    exitCode = 1;
+                    foreach (var f in report.WucVerification.Failures)
+                        Console.Error.WriteLine($"  {f}");
                 }
             }
 
@@ -462,6 +479,17 @@ namespace WpfRenderBench
                 sb.AppendLine($"- Passed: **{r.HitTest.Passed} / {r.HitTest.TotalCases}** in `{r.HitTest.ElapsedMs:F2} ms`");
                 foreach (var fail in r.HitTest.Failures)
                     sb.AppendLine($"  - FAIL: `{fail}`");
+                sb.AppendLine();
+            }
+
+            if (r.WucVerification != null)
+            {
+                sb.AppendLine("## WUC Stage 2 & No-Redirection Verification");
+                sb.AppendLine($"- Passed: **{r.WucVerification.Passed} / {r.WucVerification.TotalCases}** in `{r.WucVerification.ElapsedMs:F2} ms`");
+                foreach (var detail in r.WucVerification.Details)
+                    sb.AppendLine($"  - {detail}");
+                foreach (var fail in r.WucVerification.Failures)
+                    sb.AppendLine($"  - **{fail}**");
                 sb.AppendLine();
             }
 

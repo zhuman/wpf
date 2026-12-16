@@ -35,6 +35,7 @@ namespace WpfRenderBench.Scenes
             new VisualSceneDefinition("07_AllowsTransparencyLayered", "Per-pixel alpha AllowsTransparency=True rounded translucent card & drop shadow over backdrop", 800, 600, BuildAllowsTransparencyLayered, IsLayeredTransparentWindow: true),
             new VisualSceneDefinition("08_SubpixelGridAndEdgeCases", "1px SnapsToDevicePixels gridlines, GuidelineSet, subpixel arcs, concentric thin ellipses, degenerate caps", 800, 600, BuildSubpixelGridAndEdgeCases),
             new VisualSceneDefinition("09_GraphicsSurfaceImageInterop", "Live GPU GraphicsSurfaceImage v2: D3D12 FlipChainZeroCopy, D3D11.4 Shared Fence, 4x MSAA + Straight Alpha, HDR FP16 + 10-bit", 800, 600, BuildGraphicsSurfaceImageInterop),
+            new VisualSceneDefinition("10_WucStage2SandwichAndLayered", "Stage 2 WUC Sandwich: WPF backdrop < SwapChainSurfaceHost + CompositionVisualHost + Custom WUC Visual < Lazy WPF translucent overlay", 800, 600, BuildWucStage2Sandwich),
         };
 
         private static FrameworkElement BuildBasicShapesAndBrushes()
@@ -856,6 +857,148 @@ namespace WpfRenderBench.Scenes
                 }
                 disposables.Clear();
                 comPointers.Clear();
+            };
+
+            return root;
+        }
+
+        private static FrameworkElement BuildWucStage2Sandwich()
+        {
+            var root = new Grid
+            {
+                Width = 800,
+                Height = 600,
+                Background = new LinearGradientBrush(Color.FromRgb(18, 24, 38), Color.FromRgb(36, 48, 76), 90),
+            };
+
+            var disposables = new List<IDisposable>();
+
+            // Layer 1 (Backdrop): WPF background grid & header
+            var backdropPanel = new DockPanel { Margin = new Thickness(20) };
+            var header = new Border
+            {
+                Background = new SolidColorBrush(Color.FromRgb(28, 38, 60)),
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(16, 10, 16, 10),
+                Margin = new Thickness(0, 0, 0, 16),
+                Child = new TextBlock
+                {
+                    Text = "Milestone 6 — Stage 2 WUC Sandwich (Backdrop < Promoted WUC Layers < Lazy WPF Overlay)",
+                    Foreground = Brushes.White,
+                    FontSize = 15,
+                    FontWeight = FontWeights.SemiBold,
+                }
+            };
+            DockPanel.SetDock(header, Dock.Top);
+            backdropPanel.Children.Add(header);
+
+            var footer = new TextBlock
+            {
+                Text = "Left: SwapChainSurfaceHost (D3D11 DXGI)  |  Center: CompositionVisualHost (Rounded WUC)  |  Right: Custom WUC IVisual",
+                Foreground = new SolidColorBrush(Color.FromRgb(185, 205, 235)),
+                FontSize = 12,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 12, 0, 0),
+            };
+            DockPanel.SetDock(footer, Dock.Bottom);
+            backdropPanel.Children.Add(footer);
+            root.Children.Add(backdropPanel);
+
+            // Layer 2 (Middle): 3 promoted WUC host surfaces
+            var sc = BenchCompositionSwapChain.Create(220, 320);
+            disposables.Add(sc);
+            sc.RenderAndPresent(frameIndex: 6);
+
+            var customVis = BenchCustomWucVisual.TryCreate(Color.FromRgb(230, 105, 58));
+            if (customVis != null) disposables.Add(customVis);
+
+            var swapHost = new SwapChainSurfaceHost
+            {
+                Width = 220,
+                Height = 320,
+                SwapChainPointer = sc.SwapChainPointer,
+                FallbackColor = Color.FromRgb(22, 85, 145),
+                Margin = new Thickness(12, 0, 12, 0),
+            };
+            disposables.Add(swapHost);
+
+            var solidHost = new CompositionVisualHost
+            {
+                Width = 220,
+                Height = 320,
+                Margin = new Thickness(12, 0, 12, 0),
+            };
+            solidHost.SetSolidColorVisual(Color.FromRgb(42, 175, 118), cornerRadius: 26.0, animatePulse: false);
+            disposables.Add(solidHost);
+
+            var customHost = new CompositionVisualHost
+            {
+                Width = 220,
+                Height = 320,
+                FallbackColor = Color.FromRgb(230, 105, 58),
+                Margin = new Thickness(12, 0, 12, 0),
+            };
+            if (customVis != null) customHost.SetVisual(customVis.VisualPointer);
+            disposables.Add(customHost);
+
+            var middleRow = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            middleRow.Children.Add(swapHost);
+            middleRow.Children.Add(solidHost);
+            middleRow.Children.Add(customHost);
+            root.Children.Add(middleRow);
+
+            // Layer 3 (Overlay): Translucent WPF ribbon rendered AFTER promoted hosts
+            var overlayBadge = new Border
+            {
+                Width = 680,
+                Height = 88,
+                CornerRadius = new CornerRadius(44),
+                Background = new SolidColorBrush(Color.FromArgb(205, 15, 20, 36)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(240, 255, 215, 85)),
+                BorderThickness = new Thickness(3),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                RenderTransformOrigin = new Point(0.5, 0.5),
+                RenderTransform = new RotateTransform(-4.0),
+                Child = new StackPanel
+                {
+                    VerticalAlignment = VerticalAlignment.Center,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    Children =
+                    {
+                        new TextBlock
+                        {
+                            Text = "WPF TRANSLUCENT OVERLAY — ZERO AIRSPACE!",
+                            Foreground = Brushes.White,
+                            FontSize = 20,
+                            FontWeight = FontWeights.Bold,
+                            HorizontalAlignment = HorizontalAlignment.Center,
+                        },
+                        new TextBlock
+                        {
+                            Text = "Composited smoothly across DXGI SwapChain + WUC SpriteVisual + Custom IVisual",
+                            Foreground = new SolidColorBrush(Color.FromRgb(255, 232, 160)),
+                            FontSize = 13,
+                            HorizontalAlignment = HorizontalAlignment.Center,
+                            Margin = new Thickness(0, 4, 0, 0),
+                        }
+                    }
+                }
+            };
+            root.Children.Add(overlayBadge);
+
+            root.Unloaded += (_, _) =>
+            {
+                for (int i = disposables.Count - 1; i >= 0; i--)
+                {
+                    try { disposables[i].Dispose(); } catch { }
+                }
+                disposables.Clear();
             };
 
             return root;

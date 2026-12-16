@@ -396,7 +396,17 @@ protected:
     Microsoft::WRL::ComPtr<ID2D1Effect> m_spDropShadowOffsetEffect;
     std::vector<ShaderEffectOutputEntry> m_shaderEffectOutputPool;
 
-    std::vector<bool> m_layerStackIsClip;
+    struct LayerStackEntry
+    {
+        bool fIsClip;
+        D2D1_RECT_F clipRect;
+        D2D1_ANTIALIAS_MODE aaMode;
+    };
+
+    bool HasOnlyClipLayers() const;
+    bool ComputeCombinedLayerClip(D2D1_RECT_F &outClip) const;
+
+    std::vector<LayerStackEntry> m_layerStack;
     std::vector<BitmapCacheEntry> m_bitmapCache;
     std::vector<GradientCacheEntry> m_gradientCache;
     std::vector<FontFaceCacheEntry> m_fontFaceCache;

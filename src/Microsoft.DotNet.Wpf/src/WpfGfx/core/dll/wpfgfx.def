@@ -153,3 +153,20 @@ EXPORTS
     RenderOptions_EnableHardwareAccelerationInRdp
     WpfGfx_SetDisableBoundsCheckProtection
 
+    MilWuc_IsNoRedirectionWindowEnabled
+    MilWuc_IsGpuLayeredPresentEnabled
+    MilWuc_GetApplyLayeredRegionMessage
+    MilWuc_ApplyPendingLayeredRegion
+    MilWuc_GetLayeredRegionStats
+    MilWuc_GetWindowDiagnostics
+    MilWuc_GetCompositor
+    MilWuc_CreatePromotedLayer
+    MilWuc_DestroyPromotedLayer
+    MilWuc_SetPromotedLayerSize
+    MilWuc_SetPromotedLayerHitTestVisible
+    MilWuc_SetPromotedLayerSwapChain
+    MilWuc_SetPromotedLayerSurfaceHandle
+    MilWuc_SetPromotedLayerCustomVisual
+    MilWuc_SetPromotedLayerSolidColorVisual
+    MilWuc_SetPromotedLayerFallbackPixels
+
