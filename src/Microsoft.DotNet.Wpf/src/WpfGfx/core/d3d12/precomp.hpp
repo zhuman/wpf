@@ -31,10 +31,12 @@
 
 #include <d3d12.h>
 #include <d3d11.h>
+#include <d3d11_1.h>
 #include <d3d11on12.h>
 #include <dxgi1_6.h>
 #include <d2d1_3.h>
 #include <d2d1_3helper.h>
+#include <d2d1effects_2.h>
 #include <dwrite_3.h>
 #include <dcomp.h>
 #include <wrl/client.h>

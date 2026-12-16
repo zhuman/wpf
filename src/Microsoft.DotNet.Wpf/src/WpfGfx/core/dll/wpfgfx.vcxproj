@@ -50,7 +50,7 @@
     </ResourceCompile>
     <Link>
       <ModuleDefinitionFile>$(IntermediateOutputPath)wpfgfx.i</ModuleDefinitionFile>
-      <AdditionalDependencies>%(AdditionalDependencies);kernel32.lib;winmm.lib;user32.lib;gdi32.lib;ole32.lib;oleaut32.lib;uuid.lib;advapi32.lib;rpcrt4.lib;windowscodecs.lib;evr.lib;strmbase.lib;psapi.lib;ntdll.lib;d3d12.lib;d3d11.lib;dxgi.lib;d2d1.lib;dwrite.lib;dcomp.lib</AdditionalDependencies>
+      <AdditionalDependencies>%(AdditionalDependencies);kernel32.lib;winmm.lib;user32.lib;gdi32.lib;ole32.lib;oleaut32.lib;uuid.lib;advapi32.lib;rpcrt4.lib;windowscodecs.lib;evr.lib;strmbase.lib;psapi.lib;ntdll.lib;d3d12.lib;d3d11.lib;dxgi.lib;d2d1.lib;dxguid.lib;dwrite.lib;dcomp.lib</AdditionalDependencies>
       <DelayLoadDLLs>%(DelayLoadDlls);winmm.dll;WindowsCodecs.dll;d3d12.dll;d3d11.dll;dxgi.dll;d2d1.dll;dcomp.dll</DelayLoadDLLs>
       <MergeSections>%(MergeSections);_PAGE=PAGE;_TEXT_.text</MergeSections>
       <StackReserveSize>0x40000</StackReserveSize>

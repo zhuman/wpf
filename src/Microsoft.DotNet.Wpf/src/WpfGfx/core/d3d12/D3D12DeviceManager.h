@@ -4,6 +4,8 @@
 
 #pragma once
 
+class CD3D12ShaderEffectPipeline;
+
 class CD3D12DeviceManager
 {
 public:
@@ -19,6 +21,7 @@ public:
     HRESULT CheckDeviceHealth();
     HRESULT RecoverFromDeviceLost();
     HRESULT FlushAndWaitForGpu();
+    HRESULT ThrottleInFlightGpuWork(UINT maxInFlight = 2);
 
     // Thread-safe accessors returning AddRef'd ComPtrs
     Microsoft::WRL::ComPtr<IDXGIFactory4> GetDxgiFactory() const;
@@ -31,11 +34,34 @@ public:
     Microsoft::WRL::ComPtr<ID2D1Factory1> GetOrCreateD2DFactory();
     Microsoft::WRL::ComPtr<ID2D1Device> GetD2DDevice() const;
     Microsoft::WRL::ComPtr<IDWriteFactory> GetDWriteFactory() const;
+    CD3D12ShaderEffectPipeline *GetShaderEffectPipeline();
 
     CRITICAL_SECTION &GetDeviceLock() { return m_cs; }
 
     HRESULT CreateD2DDeviceContext(
         Microsoft::WRL::ComPtr<ID2D1DeviceContext> &spContext
+        );
+
+    HRESULT AcquireD2DDeviceContext(
+        Microsoft::WRL::ComPtr<ID2D1DeviceContext> &spContext,
+        ULONG &outGeneration
+        );
+    void ReleaseD2DDeviceContext(
+        ULONG generation,
+        Microsoft::WRL::ComPtr<ID2D1DeviceContext> &&spContext
+        );
+
+    HRESULT AcquireRenderTargetTexture(
+        UINT width,
+        UINT height,
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> &spTexture,
+        ULONG &outGeneration
+        );
+    void ReturnRenderTargetTexture(
+        ULONG generation,
+        UINT width,
+        UINT height,
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> &&spTexture
         );
 
     HRESULT WrapD3D12ResourceForD3D11(
@@ -97,6 +123,16 @@ private:
     Microsoft::WRL::ComPtr<ID2D1Factory1> m_spD2DFactory;
     Microsoft::WRL::ComPtr<ID2D1Device> m_spD2DDevice;
     Microsoft::WRL::ComPtr<IDWriteFactory> m_spDWriteFactory;
+    std::unique_ptr<CD3D12ShaderEffectPipeline> m_spShaderEffectPipeline;
+
+    struct PooledRTTexture
+    {
+        UINT width;
+        UINT height;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> spTexture;
+    };
+    std::vector<Microsoft::WRL::ComPtr<ID2D1DeviceContext>> m_d2dContextPool;
+    std::vector<PooledRTTexture> m_rtTexturePool;
 
     // Shared dedicated WUC DispatcherQueue thread + Compositor
     Microsoft::WRL::ComPtr<ABI::Windows::System::IDispatcherQueueController> m_spWucDispatcherController;

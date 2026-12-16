@@ -5,6 +5,7 @@
 #include "precomp.hpp"
 #include "D3D12DeviceManager.h"
 #include "D3D12GeometryCache.h"
+#include "D3D12ShaderEffectPipeline.h"
 #include "D3D12RenderTargetBase.h"
 #include "D3D12BitmapRenderTarget.h"
 
@@ -188,6 +189,9 @@ CD3D12RenderTargetBase::CD3D12RenderTargetBase(DisplayId associatedDisplay)
     , m_fClearTypeHint(false)
     , m_fInDraw(false)
     , m_fStateValid(false)
+    , m_fReturnTextureToPool(false)
+    , m_ulSurfaceGeneration(0)
+    , m_uEffectsComposedSinceFlush(0)
     , m_lastAAMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE)
     , m_lastBlendMode(D2D1_PRIMITIVE_BLEND_SOURCE_OVER)
     , m_lastTextAAMode(D2D1_TEXT_ANTIALIAS_MODE_DEFAULT)
@@ -228,53 +232,39 @@ HRESULT CD3D12RenderTargetBase::EnsureRenderTargetSurface(
     UINT safeW = std::max<UINT>(1u, width);
     UINT safeH = std::max<UINT>(1u, height);
 
+    CD3D12DeviceManager &mgr = CD3D12DeviceManager::GetInstance();
     if (m_spRenderTargetTex && m_spD2DContext && m_spTargetBitmap &&
         m_uWidth == safeW && m_uHeight == safeH &&
-        m_fmtTarget == fmtTarget && m_fHasAlpha == fAllowAlpha)
+        m_fmtTarget == fmtTarget && m_fHasAlpha == fAllowAlpha &&
+        m_ulSurfaceGeneration != 0 && m_ulSurfaceGeneration == mgr.GetDisplayUniqueness())
     {
         return S_OK;
     }
 
     ReleaseRenderTargetSurface();
 
-    CD3D12DeviceManager &mgr = CD3D12DeviceManager::GetInstance();
     HRESULT hr = mgr.EnsureInitialized(GetWpfRenderBackend());
     if (FAILED(hr))
     {
         return hr;
     }
 
-    ComPtr<ID3D11Device> spD3D11 = mgr.GetD3D11Device();
-    if (!spD3D11)
-    {
-        return E_UNEXPECTED;
-    }
-
-    D3D11_TEXTURE2D_DESC texDesc = {};
-    texDesc.Width = safeW;
-    texDesc.Height = safeH;
-    texDesc.MipLevels = 1;
-    texDesc.ArraySize = 1;
-    texDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    texDesc.SampleDesc.Count = 1;
-    texDesc.SampleDesc.Quality = 0;
-    texDesc.Usage = D3D11_USAGE_DEFAULT;
-    texDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-    texDesc.CPUAccessFlags = 0;
-    texDesc.MiscFlags = 0;
-
-    hr = spD3D11->CreateTexture2D(&texDesc, nullptr, &m_spRenderTargetTex);
+    ULONG texGen = 0;
+    hr = mgr.AcquireRenderTargetTexture(safeW, safeH, m_spRenderTargetTex, texGen);
     if (FAILED(hr))
     {
         ReleaseRenderTargetSurface();
         return hr;
     }
+    m_ulSurfaceGeneration = texGen;
+    m_fReturnTextureToPool = true;
 
-    hr = mgr.CreateD2DDeviceContext(m_spD2DContext);
-    if (FAILED(hr))
+    ULONG ctxGen = 0;
+    hr = mgr.AcquireD2DDeviceContext(m_spD2DContext, ctxGen);
+    if (FAILED(hr) || ctxGen != texGen)
     {
         ReleaseRenderTargetSurface();
-        return hr;
+        return FAILED(hr) ? hr : WGXERR_DISPLAYSTATEINVALID;
     }
 
     // WPF passes coordinates already in target pixel space via WorldToDevice, so keep D2D at 96 DPI (1 DIP = 1 pixel).
@@ -357,6 +347,12 @@ void CD3D12RenderTargetBase::ReleaseRenderTargetSurface()
         m_spD2DContext->SetTarget(nullptr);
     }
 
+    m_shaderEffectOutputPool.clear();
+    m_spDropShadowOffsetEffect.Reset();
+    m_spDropShadowEffect.Reset();
+    m_spBoxBlurVEffect.Reset();
+    m_spBoxBlurHEffect.Reset();
+    m_spGaussianBlurEffect.Reset();
     m_fillRealizationCache.clear();
     m_strokeRealizationCache.clear();
     m_gradientCache.clear();
@@ -366,8 +362,27 @@ void CD3D12RenderTargetBase::ReleaseRenderTargetSurface()
     m_spReusableSolidBrush.Reset();
     m_spTargetBitmap.Reset();
     m_spD2DContext1.Reset();
-    m_spD2DContext.Reset();
-    m_spRenderTargetTex.Reset();
+    if (m_spD2DContext)
+    {
+        CD3D12DeviceManager::GetInstance().ReleaseD2DDeviceContext(
+            m_ulSurfaceGeneration,
+            std::move(m_spD2DContext));
+    }
+    if (m_fReturnTextureToPool && m_spRenderTargetTex)
+    {
+        CD3D12DeviceManager::GetInstance().ReturnRenderTargetTexture(
+            m_ulSurfaceGeneration,
+            m_uWidth,
+            m_uHeight,
+            std::move(m_spRenderTargetTex));
+    }
+    else
+    {
+        m_spRenderTargetTex.Reset();
+    }
+    m_fReturnTextureToPool = false;
+    m_ulSurfaceGeneration = 0;
+    m_uEffectsComposedSinceFlush = 0;
     m_layerStackIsClip.clear();
     m_fStateValid = false;
     m_fInDraw = false;
@@ -375,6 +390,16 @@ void CD3D12RenderTargetBase::ReleaseRenderTargetSurface()
 
 HRESULT CD3D12RenderTargetBase::EnsureBeginDraw()
 {
+    if (m_ulSurfaceGeneration != 0 &&
+        m_ulSurfaceGeneration != CD3D12DeviceManager::GetInstance().GetDisplayUniqueness())
+    {
+        HRESULT hrRecreate = EnsureRenderTargetSurface(m_uWidth, m_uHeight, m_fmtTarget, m_fHasAlpha);
+        if (FAILED(hrRecreate))
+        {
+            return hrRecreate;
+        }
+    }
+
     if (!m_spD2DContext || !m_spTargetBitmap)
     {
         return E_UNEXPECTED;
@@ -406,13 +431,45 @@ HRESULT CD3D12RenderTargetBase::FlushD2D()
     m_fInDraw = false;
     m_fStateValid = false;
 
+    CD3D12DeviceManager &mgr = CD3D12DeviceManager::GetInstance();
+    if (m_uEffectsComposedSinceFlush > 0 || mgr.IsWarp())
+    {
+        m_uEffectsComposedSinceFlush = 0;
+        if (ComPtr<ID3D11DeviceContext> spD3D11Ctx = mgr.GetD3D11Context())
+        {
+            spD3D11Ctx->Flush();
+        }
+        mgr.ThrottleInFlightGpuWork(mgr.IsWarp() ? 1u : 2u);
+    }
+
     if (hr == D2DERR_RECREATE_TARGET)
     {
-        CD3D12DeviceManager::GetInstance().RecoverFromDeviceLost();
+        mgr.RecoverFromDeviceLost();
         hr = WGXERR_DISPLAYSTATEINVALID;
     }
 
     return hr;
+}
+
+void CD3D12RenderTargetBase::MaybeFlushEffectsBatch()
+{
+    ++m_uEffectsComposedSinceFlush;
+    // Periodically flush D2D + D3D11On12 and throttle in-flight D3D12 command lists so
+    // queued ID2D1Bitmap1 references on intermediate effect textures drop back to refcount == 1
+    // for immediate pool reuse, and D2D/WARP12 reclaim internal effect scratch surfaces promptly
+    // even in uncapped RenderTargetBitmap.Render() loops.
+    constexpr UINT kEffectsPerFlush = 8u;
+    if (m_uEffectsComposedSinceFlush >= kEffectsPerFlush && m_spD2DContext && m_fInDraw)
+    {
+        m_spD2DContext->Flush();
+        CD3D12DeviceManager &mgr = CD3D12DeviceManager::GetInstance();
+        if (ComPtr<ID3D11DeviceContext> spD3D11Ctx = mgr.GetD3D11Context())
+        {
+            spD3D11Ctx->Flush();
+        }
+        mgr.ThrottleInFlightGpuWork(mgr.IsWarp() ? 1u : 2u);
+        m_uEffectsComposedSinceFlush = 0;
+    }
 }
 
 bool CD3D12RenderTargetBase::PushContextClip(const CAliasedClip &aliasedClip)
@@ -1861,61 +1918,562 @@ STDMETHODIMP CD3D12RenderTargetBase::DrawGlyphs(
     return S_OK;
 }
 
-STDMETHODIMP CD3D12RenderTargetBase::ComposeEffect(
-    __inout_ecount(1) CContextState *pContextState,
-    __in_ecount(1) CMILMatrix *pScaleTransform,
-    __inout_ecount(1) CMilEffectDuce *pEffect,
-    UINT uIntermediateWidth,
-    UINT uIntermediateHeight,
-    __in_opt IMILRenderTargetBitmap *pImplicitInputRTB)
+HRESULT CD3D12RenderTargetBase::ResolveImplicitInputBitmap(
+    IMILRenderTargetBitmap *pImplicitInputRTB,
+    IWGXBitmap **ppOutBitmap)
 {
-    if (!pContextState || !pEffect)
+    if (!ppOutBitmap)
     {
         return E_INVALIDARG;
     }
 
-    // M1 bridge: execute CMilEffectDuce::ApplyEffectSw into a temporary CSwRenderTargetBitmap
-    // and composite the resulting pixels onto our D2D target. M3 replaces this with native GPU
-    // D2D1 GaussianBlur/Shadow + vendored D3D9on12 ShaderConverter for ShaderEffect.
-    if (m_uWidth == 0 || m_uHeight == 0)
+    *ppOutBitmap = nullptr;
+    if (!pImplicitInputRTB)
     {
         return S_OK;
     }
 
-    IWGXBitmap *pIImplicitInput = nullptr;
-    IMILRenderTargetBitmap *pSwRTB = nullptr;
-    IWGXBitmap *pEffectOutput = nullptr;
     HRESULT hr = S_OK;
-
-    if (pImplicitInputRTB)
+    CMetaBitmapRenderTarget *pMetaRT = nullptr;
+    if (SUCCEEDED(pImplicitInputRTB->QueryInterface(
+            IID_CMetaBitmapRenderTarget,
+            reinterpret_cast<void **>(&pMetaRT))) && pMetaRT)
     {
-        CMetaBitmapRenderTarget *pMetaRT = nullptr;
-        if (SUCCEEDED(pImplicitInputRTB->QueryInterface(
-                IID_CMetaBitmapRenderTarget,
-                reinterpret_cast<void **>(&pMetaRT))) && pMetaRT)
+        IMILRenderTargetBitmap *pSubRT = nullptr;
+        hr = pMetaRT->GetCompatibleSubRenderTargetNoRef(
+            GetRealizationCacheIndex(),
+            m_associatedDisplay,
+            &pSubRT);
+        if (SUCCEEDED(hr) && pSubRT)
         {
-            IMILRenderTargetBitmap *pSubRT = nullptr;
-            hr = pMetaRT->GetCompatibleSubRenderTargetNoRef(
-                CMILResourceCache::SwRealizationCacheIndex,
-                m_associatedDisplay,
-                &pSubRT);
-            if (SUCCEEDED(hr) && pSubRT)
-            {
-                hr = pSubRT->GetBitmap(&pIImplicitInput);
-            }
-            pMetaRT->Release();
+            hr = pSubRT->GetBitmap(ppOutBitmap);
         }
-        else
+        pMetaRT->Release();
+        return hr;
+    }
+
+    return pImplicitInputRTB->GetBitmap(ppOutBitmap);
+}
+
+HRESULT CD3D12RenderTargetBase::GetOrCreateShaderEffectOutput(
+    UINT width,
+    UINT height,
+    ID3D11RenderTargetView **ppOutRtv,
+    ID2D1Bitmap1 **ppOutD2DBitmap)
+{
+    if (!ppOutRtv || !ppOutD2DBitmap || width == 0 || height == 0 || !m_spD2DContext)
+    {
+        return E_INVALIDARG;
+    }
+
+    for (size_t i = 0; i < m_shaderEffectOutputPool.size(); ++i)
+    {
+        ShaderEffectOutputEntry &entry = m_shaderEffectOutputPool[i];
+        if (entry.width == width && entry.height == height)
         {
-            hr = pImplicitInputRTB->GetBitmap(&pIImplicitInput);
-        }
-        if (FAILED(hr))
-        {
-            return hr;
+            *ppOutRtv = entry.spRtv.Get();
+            (*ppOutRtv)->AddRef();
+            *ppOutD2DBitmap = entry.spD2DBitmap.Get();
+            (*ppOutD2DBitmap)->AddRef();
+            return S_OK;
         }
     }
 
-    hr = CSwRenderTargetBitmap::Create(
+    ComPtr<ID3D11Device> spD3D11 = CD3D12DeviceManager::GetInstance().GetD3D11Device();
+    if (!spD3D11)
+    {
+        return E_UNEXPECTED;
+    }
+
+    D3D11_TEXTURE2D_DESC desc = {};
+    desc.Width = width;
+    desc.Height = height;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+    ShaderEffectOutputEntry entry = {};
+    entry.width = width;
+    entry.height = height;
+
+    HRESULT hr = spD3D11->CreateTexture2D(&desc, nullptr, &entry.spTex);
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    hr = spD3D11->CreateRenderTargetView(entry.spTex.Get(), nullptr, &entry.spRtv);
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    ComPtr<IDXGISurface> spDxgiSurface;
+    hr = entry.spTex.As(&spDxgiSurface);
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    D2D1_BITMAP_PROPERTIES1 bmpProps = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_NONE,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+        96.0f,
+        96.0f);
+
+    hr = m_spD2DContext->CreateBitmapFromDxgiSurface(spDxgiSurface.Get(), &bmpProps, &entry.spD2DBitmap);
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    constexpr size_t kMaxEffectOutputPool = 8;
+    if (m_shaderEffectOutputPool.size() >= kMaxEffectOutputPool)
+    {
+        m_shaderEffectOutputPool.erase(m_shaderEffectOutputPool.begin());
+    }
+
+    *ppOutRtv = entry.spRtv.Get();
+    (*ppOutRtv)->AddRef();
+    *ppOutD2DBitmap = entry.spD2DBitmap.Get();
+    (*ppOutD2DBitmap)->AddRef();
+    m_shaderEffectOutputPool.push_back(std::move(entry));
+    return S_OK;
+}
+
+HRESULT CD3D12RenderTargetBase::ComposeBlurEffectGpu(
+    CContextState *pContextState,
+    CMILMatrix *pScaleTransform,
+    CMilBlurEffectDuce *pBlurEffect,
+    UINT uIntermediateWidth,
+    UINT uIntermediateHeight,
+    IWGXBitmap *pImplicitInput)
+{
+    if (!pImplicitInput || uIntermediateWidth == 0 || uIntermediateHeight == 0)
+    {
+        return S_OK;
+    }
+
+    UINT scaledRadius = 0;
+    pBlurEffect->GetScaledRadius(pScaleTransform, &scaledRadius);
+
+    const MilKernelType::Enum kernelType = pBlurEffect->GetKernelType();
+    if (kernelType == MilKernelType::Box && scaledRadius > 9)
+    {
+        // D2D1 ConvolveMatrix caps kernel width at 20 (radius <= 9); fall back to SW for huge box blurs.
+        return E_NOTIMPL;
+    }
+
+    HRESULT hr = EnsureBeginDraw();
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    ComPtr<ID2D1Bitmap1> spInputD2D;
+    hr = GetD2DBitmapForSource(pImplicitInput, spInputD2D, /*fAllowCache*/ false);
+    if (FAILED(hr) || !spInputD2D)
+    {
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+
+    const FLOAT fW = static_cast<FLOAT>(uIntermediateWidth);
+    const FLOAT fH = static_cast<FLOAT>(uIntermediateHeight);
+    const D2D1_RECT_F srcRect = D2D1::RectF(0.0f, 0.0f, fW, fH);
+    const D2D1_MATRIX_3X2_F worldToDevice = MatrixToD2D(pContextState->WorldToDevice);
+
+    D2D1_INTERPOLATION_MODE interpMode = D2D1_INTERPOLATION_MODE_LINEAR;
+    if (pContextState->RenderState &&
+        pContextState->RenderState->InterpolationMode == MilBitmapInterpolationMode::NearestNeighbor &&
+        pContextState->WorldToDevice.IsTranslateOrScale())
+    {
+        interpMode = D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
+    }
+
+    bool fClipPushed = PushContextClip(pContextState->AliasedClip);
+    ApplyRenderState(pContextState);
+    m_spD2DContext->SetTransform(worldToDevice);
+
+    if (scaledRadius == 0)
+    {
+        m_spD2DContext->DrawBitmap(
+            spInputD2D.Get(),
+            &srcRect,
+            1.0f,
+            interpMode,
+            &srcRect,
+            nullptr);
+        PopContextClip(fClipPushed);
+        OnContentModified();
+        return S_OK;
+    }
+
+    if (kernelType == MilKernelType::Box)
+    {
+        if (!m_spBoxBlurHEffect)
+        {
+            hr = m_spD2DContext->CreateEffect(CLSID_D2D1ConvolveMatrix, &m_spBoxBlurHEffect);
+            if (FAILED(hr))
+            {
+                PopContextClip(fClipPushed);
+                return hr;
+            }
+        }
+        if (!m_spBoxBlurVEffect)
+        {
+            hr = m_spD2DContext->CreateEffect(CLSID_D2D1ConvolveMatrix, &m_spBoxBlurVEffect);
+            if (FAILED(hr))
+            {
+                PopContextClip(fClipPushed);
+                return hr;
+            }
+        }
+
+        const UINT32 kernelLen = 2u * scaledRadius + 1u;
+        const FLOAT weight = 1.0f / static_cast<FLOAT>(kernelLen);
+        std::vector<FLOAT> kernel(kernelLen, weight);
+
+        m_spBoxBlurHEffect->SetInput(0, spInputD2D.Get());
+        m_spBoxBlurHEffect->SetValue(D2D1_CONVOLVEMATRIX_PROP_KERNEL_SIZE_X, kernelLen);
+        m_spBoxBlurHEffect->SetValue(D2D1_CONVOLVEMATRIX_PROP_KERNEL_SIZE_Y, 1u);
+        m_spBoxBlurHEffect->SetValue(D2D1_CONVOLVEMATRIX_PROP_KERNEL_MATRIX, reinterpret_cast<const BYTE *>(kernel.data()), static_cast<UINT32>(kernel.size() * sizeof(FLOAT)));
+        m_spBoxBlurHEffect->SetValue(D2D1_CONVOLVEMATRIX_PROP_BORDER_MODE, D2D1_BORDER_MODE_SOFT);
+        m_spBoxBlurHEffect->SetValue(D2D1_CONVOLVEMATRIX_PROP_CLAMP_OUTPUT, FALSE);
+
+        m_spBoxBlurVEffect->SetInputEffect(0, m_spBoxBlurHEffect.Get());
+        m_spBoxBlurVEffect->SetValue(D2D1_CONVOLVEMATRIX_PROP_KERNEL_SIZE_X, 1u);
+        m_spBoxBlurVEffect->SetValue(D2D1_CONVOLVEMATRIX_PROP_KERNEL_SIZE_Y, kernelLen);
+        m_spBoxBlurVEffect->SetValue(D2D1_CONVOLVEMATRIX_PROP_KERNEL_MATRIX, reinterpret_cast<const BYTE *>(kernel.data()), static_cast<UINT32>(kernel.size() * sizeof(FLOAT)));
+        m_spBoxBlurVEffect->SetValue(D2D1_CONVOLVEMATRIX_PROP_BORDER_MODE, D2D1_BORDER_MODE_SOFT);
+        m_spBoxBlurVEffect->SetValue(D2D1_CONVOLVEMATRIX_PROP_CLAMP_OUTPUT, FALSE);
+
+        const D2D1_POINT_2F zeroOffset = D2D1::Point2F(0.0f, 0.0f);
+        m_spD2DContext->DrawImage(
+            m_spBoxBlurVEffect.Get(),
+            &zeroOffset,
+            &srcRect,
+            interpMode,
+            D2D1_COMPOSITE_MODE_SOURCE_OVER);
+
+        m_spBoxBlurVEffect->SetInput(0, nullptr);
+        m_spBoxBlurHEffect->SetInput(0, nullptr);
+    }
+    else
+    {
+        if (!m_spGaussianBlurEffect)
+        {
+            hr = m_spD2DContext->CreateEffect(CLSID_D2D1GaussianBlur, &m_spGaussianBlurEffect);
+            if (FAILED(hr))
+            {
+                PopContextClip(fClipPushed);
+                return hr;
+            }
+        }
+
+        const FLOAT stdDev = static_cast<FLOAT>(scaledRadius) / 3.0f;
+        const D2D1_GAUSSIANBLUR_OPTIMIZATION opt =
+            (pBlurEffect->GetRenderingBias() == MilEffectRenderingBias::Quality)
+                ? D2D1_GAUSSIANBLUR_OPTIMIZATION_QUALITY
+                : D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED;
+
+        m_spGaussianBlurEffect->SetInput(0, spInputD2D.Get());
+        m_spGaussianBlurEffect->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, stdDev);
+        m_spGaussianBlurEffect->SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_BORDER_MODE_SOFT);
+        m_spGaussianBlurEffect->SetValue(D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION, opt);
+
+        const D2D1_POINT_2F zeroOffset = D2D1::Point2F(0.0f, 0.0f);
+        m_spD2DContext->DrawImage(
+            m_spGaussianBlurEffect.Get(),
+            &zeroOffset,
+            &srcRect,
+            interpMode,
+            D2D1_COMPOSITE_MODE_SOURCE_OVER);
+
+        m_spGaussianBlurEffect->SetInput(0, nullptr);
+    }
+
+    PopContextClip(fClipPushed);
+    OnContentModified();
+    MaybeFlushEffectsBatch();
+    return S_OK;
+}
+
+HRESULT CD3D12RenderTargetBase::ComposeDropShadowEffectGpu(
+    CContextState *pContextState,
+    CMILMatrix *pScaleTransform,
+    CMilDropShadowEffectDuce *pDropShadow,
+    UINT uIntermediateWidth,
+    UINT uIntermediateHeight,
+    IWGXBitmap *pImplicitInput)
+{
+    if (!pImplicitInput || uIntermediateWidth == 0 || uIntermediateHeight == 0)
+    {
+        return S_OK;
+    }
+
+    HRESULT hr = EnsureBeginDraw();
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    ComPtr<ID2D1Bitmap1> spInputD2D;
+    hr = GetD2DBitmapForSource(pImplicitInput, spInputD2D, /*fAllowCache*/ false);
+    if (FAILED(hr) || !spInputD2D)
+    {
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+
+    const FLOAT fW = static_cast<FLOAT>(uIntermediateWidth);
+    const FLOAT fH = static_cast<FLOAT>(uIntermediateHeight);
+    const D2D1_RECT_F srcRect = D2D1::RectF(0.0f, 0.0f, fW, fH);
+    const D2D1_MATRIX_3X2_F worldToDevice = MatrixToD2D(pContextState->WorldToDevice);
+
+    D2D1_INTERPOLATION_MODE interpMode = D2D1_INTERPOLATION_MODE_LINEAR;
+    if (pContextState->RenderState &&
+        pContextState->RenderState->InterpolationMode == MilBitmapInterpolationMode::NearestNeighbor &&
+        pContextState->WorldToDevice.IsTranslateOrScale())
+    {
+        interpMode = D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
+    }
+
+    const float opacity = Clamp01(static_cast<float>(pDropShadow->GetOpacity()));
+    bool fClipPushed = PushContextClip(pContextState->AliasedClip);
+    ApplyRenderState(pContextState);
+    m_spD2DContext->SetTransform(worldToDevice);
+
+    if (opacity > 0.0f)
+    {
+        if (!m_spDropShadowEffect)
+        {
+            hr = m_spD2DContext->CreateEffect(CLSID_D2D1Shadow, &m_spDropShadowEffect);
+            if (FAILED(hr))
+            {
+                PopContextClip(fClipPushed);
+                return hr;
+            }
+        }
+        if (!m_spDropShadowOffsetEffect)
+        {
+            hr = m_spD2DContext->CreateEffect(CLSID_D2D12DAffineTransform, &m_spDropShadowOffsetEffect);
+            if (FAILED(hr))
+            {
+                PopContextClip(fClipPushed);
+                return hr;
+            }
+        }
+
+        double blurRadiusD = pDropShadow->GetBlurRadius();
+        UINT localRadius = (blurRadiusD > 0.0) ? static_cast<UINT>(ceil(blurRadiusD)) : 0u;
+        UINT scaledRadius = 0;
+        CMilBlurEffectDuce::ApplyRadiusScaling(pScaleTransform, localRadius, &scaledRadius);
+
+        // NOTE: DropShadowEffect::GetColor() is already in sRGB [0..1] (NOT scRGB),
+        // matching DropShadowEffect.cpp::SetupShader and ConvertColor.
+        const MilColorF srgbColor = pDropShadow->GetColor();
+        const D2D1_VECTOR_4F shadowColor = D2D1::Vector4F(
+            Clamp01(srgbColor.r),
+            Clamp01(srgbColor.g),
+            Clamp01(srgbColor.b),
+            opacity);
+
+        const D2D1_SHADOW_OPTIMIZATION opt =
+            (pDropShadow->GetRenderingBias() == MilEffectRenderingBias::Quality)
+                ? D2D1_SHADOW_OPTIMIZATION_QUALITY
+                : D2D1_SHADOW_OPTIMIZATION_BALANCED;
+
+        m_spDropShadowEffect->SetInput(0, spInputD2D.Get());
+        m_spDropShadowEffect->SetValue(D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, static_cast<FLOAT>(scaledRadius) / 3.0f);
+        m_spDropShadowEffect->SetValue(D2D1_SHADOW_PROP_COLOR, shadowColor);
+        m_spDropShadowEffect->SetValue(D2D1_SHADOW_PROP_OPTIMIZATION, opt);
+
+        // CalculateOffset returns +Y UP; negate Y for Direct2D (+Y DOWN)
+        float offsetX = 0.0f;
+        float offsetY = 0.0f;
+        pDropShadow->CalculateOffset(true, pScaleTransform, &offsetX, &offsetY);
+
+        D2D1_MATRIX_3X2_F offsetMatrix = D2D1::Matrix3x2F::Translation(offsetX, -offsetY);
+        m_spDropShadowOffsetEffect->SetInputEffect(0, m_spDropShadowEffect.Get());
+        m_spDropShadowOffsetEffect->SetValue(D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX, offsetMatrix);
+        m_spDropShadowOffsetEffect->SetValue(D2D1_2DAFFINETRANSFORM_PROP_INTERPOLATION_MODE, D2D1_2DAFFINETRANSFORM_INTERPOLATION_MODE_LINEAR);
+        m_spDropShadowOffsetEffect->SetValue(D2D1_2DAFFINETRANSFORM_PROP_BORDER_MODE, D2D1_BORDER_MODE_SOFT);
+
+        // Draw shadow first, then original content directly on top (associative SOURCE_OVER)
+        const D2D1_POINT_2F zeroOffset = D2D1::Point2F(0.0f, 0.0f);
+        m_spD2DContext->DrawImage(
+            m_spDropShadowOffsetEffect.Get(),
+            &zeroOffset,
+            &srcRect,
+            interpMode,
+            D2D1_COMPOSITE_MODE_SOURCE_OVER);
+
+        m_spDropShadowOffsetEffect->SetInput(0, nullptr);
+        m_spDropShadowEffect->SetInput(0, nullptr);
+    }
+
+    m_spD2DContext->DrawBitmap(
+        spInputD2D.Get(),
+        &srcRect,
+        1.0f,
+        interpMode,
+        &srcRect,
+        nullptr);
+
+    PopContextClip(fClipPushed);
+    OnContentModified();
+    MaybeFlushEffectsBatch();
+    return S_OK;
+}
+
+HRESULT CD3D12RenderTargetBase::ComposeShaderEffectGpu(
+    CContextState *pContextState,
+    CMILMatrix *pScaleTransform,
+    CMilShaderEffectDuce *pShaderEffect,
+    UINT uIntermediateWidth,
+    UINT uIntermediateHeight,
+    IWGXBitmap *pImplicitInput)
+{
+    if (uIntermediateWidth == 0 || uIntermediateHeight == 0)
+    {
+        return S_OK;
+    }
+
+    CD3D12ShaderEffectPipeline *pPipeline = CD3D12DeviceManager::GetInstance().GetShaderEffectPipeline();
+    if (!pPipeline)
+    {
+        return E_NOTIMPL;
+    }
+
+    HRESULT hr = EnsureBeginDraw();
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    // Resolve implicit input texture (zero-copy when backed by CD3D12BitmapRenderTarget)
+    ComPtr<ID3D11Texture2D> spImplicitInputTex;
+    if (pImplicitInput)
+    {
+        ComPtr<ID3D12BackedBitmap> spBacked;
+        if (SUCCEEDED(pImplicitInput->QueryInterface(
+                __uuidof(ID3D12BackedBitmap),
+                reinterpret_cast<void **>(spBacked.GetAddressOf()))) && spBacked)
+        {
+            hr = spBacked->GetD3D11Texture(&spImplicitInputTex);
+            if (FAILED(hr))
+            {
+                return hr;
+            }
+        }
+        else
+        {
+            // Non-D3D12 IWGXBitmap fallback: upload into a temporary D3D11 texture
+            UINT bw = 0, bh = 0;
+            if (SUCCEEDED(pImplicitInput->GetSize(&bw, &bh)) && bw > 0 && bh > 0)
+            {
+                UINT stride = bw * 4u;
+                std::vector<BYTE> pixels(static_cast<size_t>(stride) * bh);
+                if (SUCCEEDED(pImplicitInput->CopyPixels(nullptr, stride, static_cast<UINT>(pixels.size()), pixels.data())))
+                {
+                    ComPtr<ID3D11Device> spD3D11 = CD3D12DeviceManager::GetInstance().GetD3D11Device();
+                    if (spD3D11)
+                    {
+                        D3D11_TEXTURE2D_DESC td = {};
+                        td.Width = bw;
+                        td.Height = bh;
+                        td.MipLevels = 1;
+                        td.ArraySize = 1;
+                        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                        td.SampleDesc.Count = 1;
+                        td.Usage = D3D11_USAGE_IMMUTABLE;
+                        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                        D3D11_SUBRESOURCE_DATA init = { pixels.data(), stride, 0 };
+                        hr = spD3D11->CreateTexture2D(&td, &init, &spImplicitInputTex);
+                        if (FAILED(hr))
+                        {
+                            return hr;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    ComPtr<ID3D11RenderTargetView> spOutputRtv;
+    ComPtr<ID2D1Bitmap1> spOutputBmp;
+    hr = GetOrCreateShaderEffectOutput(uIntermediateWidth, uIntermediateHeight, &spOutputRtv, &spOutputBmp);
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    // Flush queued D2D commands on this RT so prior draws into pImplicitInput or reads of
+    // spOutputBmp complete before the isolated D3D11 ShaderEffect pass runs.
+    hr = m_spD2DContext->Flush();
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    hr = pPipeline->ExecuteShaderEffect(
+        pShaderEffect,
+        pContextState,
+        this,
+        pScaleTransform,
+        uIntermediateWidth,
+        uIntermediateHeight,
+        spImplicitInputTex.Get(),
+        spOutputRtv.Get());
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    // Composite the shader's GPU output texture onto this D2D target under WorldToDevice & AliasedClip
+    const FLOAT fW = static_cast<FLOAT>(uIntermediateWidth);
+    const FLOAT fH = static_cast<FLOAT>(uIntermediateHeight);
+    const D2D1_RECT_F srcRect = D2D1::RectF(0.0f, 0.0f, fW, fH);
+    const D2D1_MATRIX_3X2_F worldToDevice = MatrixToD2D(pContextState->WorldToDevice);
+
+    D2D1_INTERPOLATION_MODE interpMode = D2D1_INTERPOLATION_MODE_LINEAR;
+    if (pContextState->RenderState &&
+        pContextState->RenderState->InterpolationMode == MilBitmapInterpolationMode::NearestNeighbor &&
+        pContextState->WorldToDevice.IsTranslateOrScale())
+    {
+        interpMode = D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
+    }
+
+    bool fClipPushed = PushContextClip(pContextState->AliasedClip);
+    ApplyRenderState(pContextState);
+    m_spD2DContext->SetTransform(worldToDevice);
+    m_spD2DContext->DrawBitmap(
+        spOutputBmp.Get(),
+        &srcRect,
+        1.0f,
+        interpMode,
+        &srcRect,
+        nullptr);
+    PopContextClip(fClipPushed);
+    OnContentModified();
+    MaybeFlushEffectsBatch();
+    return S_OK;
+}
+
+HRESULT CD3D12RenderTargetBase::ComposeEffectSw(
+    CContextState *pContextState,
+    CMILMatrix *pScaleTransform,
+    CMilEffectDuce *pEffect,
+    UINT uIntermediateWidth,
+    UINT uIntermediateHeight,
+    IWGXBitmap *pImplicitInput)
+{
+    IMILRenderTargetBitmap *pSwRTB = nullptr;
+    IWGXBitmap *pEffectOutput = nullptr;
+
+    HRESULT hr = CSwRenderTargetBitmap::Create(
         m_uWidth,
         m_uHeight,
         MilPixelFormat::PBGRA32bpp,
@@ -1937,7 +2495,7 @@ STDMETHODIMP CD3D12RenderTargetBase::ComposeEffect(
             pScaleTransform,
             uIntermediateWidth,
             uIntermediateHeight,
-            pIImplicitInput);
+            pImplicitInput);
 
         if (SUCCEEDED(hr))
         {
@@ -1975,8 +2533,98 @@ STDMETHODIMP CD3D12RenderTargetBase::ComposeEffect(
 
     ReleaseInterfaceNoNULL(pEffectOutput);
     ReleaseInterfaceNoNULL(pSwRTB);
-    ReleaseInterfaceNoNULL(pIImplicitInput);
     OnContentModified();
+    return hr;
+}
+
+STDMETHODIMP CD3D12RenderTargetBase::ComposeEffect(
+    __inout_ecount(1) CContextState *pContextState,
+    __in_ecount(1) CMILMatrix *pScaleTransform,
+    __inout_ecount(1) CMilEffectDuce *pEffect,
+    UINT uIntermediateWidth,
+    UINT uIntermediateHeight,
+    __in_opt IMILRenderTargetBitmap *pImplicitInputRTB)
+{
+    if (!pContextState || !pEffect)
+    {
+        return E_INVALIDARG;
+    }
+
+    if (m_uWidth == 0 || m_uHeight == 0 || pContextState->AliasedClip.IsEmptyClip())
+    {
+        return S_OK;
+    }
+
+    IWGXBitmap *pIImplicitInput = nullptr;
+    HRESULT hr = ResolveImplicitInputBitmap(pImplicitInputRTB, &pIImplicitInput);
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    // Honor explicit SoftwareOnly render mode on ShaderEffect by running ApplyEffectSw.
+    const bool forceSoftware =
+        (pEffect->GetShaderRenderMode() == ShaderEffectShaderRenderMode::SoftwareOnly);
+
+    bool handledOnGpu = false;
+    if (!forceSoftware)
+    {
+        if (pEffect->IsOfType(TYPE_BLUREFFECT))
+        {
+            hr = ComposeBlurEffectGpu(
+                pContextState,
+                pScaleTransform,
+                DYNCAST(CMilBlurEffectDuce, pEffect),
+                uIntermediateWidth,
+                uIntermediateHeight,
+                pIImplicitInput);
+            if (SUCCEEDED(hr))
+            {
+                handledOnGpu = true;
+            }
+        }
+        else if (pEffect->IsOfType(TYPE_DROPSHADOWEFFECT))
+        {
+            hr = ComposeDropShadowEffectGpu(
+                pContextState,
+                pScaleTransform,
+                DYNCAST(CMilDropShadowEffectDuce, pEffect),
+                uIntermediateWidth,
+                uIntermediateHeight,
+                pIImplicitInput);
+            if (SUCCEEDED(hr))
+            {
+                handledOnGpu = true;
+            }
+        }
+        else if (pEffect->IsOfType(TYPE_SHADEREFFECT))
+        {
+            hr = ComposeShaderEffectGpu(
+                pContextState,
+                pScaleTransform,
+                DYNCAST(CMilShaderEffectDuce, pEffect),
+                uIntermediateWidth,
+                uIntermediateHeight,
+                pIImplicitInput);
+            if (SUCCEEDED(hr))
+            {
+                handledOnGpu = true;
+            }
+        }
+    }
+
+    if (!handledOnGpu)
+    {
+        hr = ComposeEffectSw(
+            pContextState,
+            pScaleTransform,
+            pEffect,
+            uIntermediateWidth,
+            uIntermediateHeight,
+            pIImplicitInput);
+    }
+
+    ReleaseInterfaceNoNULL(pIImplicitInput);
     return hr;
 }
 

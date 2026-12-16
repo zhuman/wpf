@@ -19,6 +19,7 @@ public:
     static HRESULT Create(
         CD3D12BitmapRenderTarget *pOwnerNoRef,
         ID3D11Texture2D *pGpuTexture,
+        ULONG ulDeviceGeneration,
         bool fHasAlpha,
         UINT width,
         UINT height,
@@ -60,6 +61,10 @@ public:
         ID2D1Bitmap1 **ppBitmap
         ) override;
 
+    STDMETHOD(GetD3D11Texture)(
+        ID3D11Texture2D **ppTexture
+        ) override;
+
     STDMETHOD(FlushSourceRenderTarget)() override;
 
 protected:
@@ -76,6 +81,7 @@ private:
     CD3D12BitmapRenderTarget *m_pOwnerNoRef;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> m_spGpuTexture;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> m_spStagingTex;
+    ULONG m_ulDeviceGeneration;
     bool m_fHasAlpha;
     UINT m_width;
     UINT m_height;

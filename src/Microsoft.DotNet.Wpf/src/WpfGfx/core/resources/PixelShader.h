@@ -75,6 +75,13 @@ public:
 
     byte GetShaderMajorVersion();
 
+    HRESULT GetD3D9Bytecode(
+        __deref_out_bcount(*pcbSize) const BYTE **ppBytecode,
+        __out UINT *pcbSize
+        );
+
+    void NotifyBadShader();
+
 protected:
     
      override virtual BOOL OnChanged(

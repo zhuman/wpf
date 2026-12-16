@@ -94,13 +94,12 @@ void D3D12QueryGraphicsAccelerationCaps(
     if (pCaps)
     {
         ZeroMemory(pCaps, sizeof(*pCaps));
-        // Report Tier 2 caps on both HW D3D12 and WARP12. Milestone 1 advertises PS/VS 2.0
-        // while ShaderEffects bridge through ApplyEffectSw; Milestone 3 enables native GPU
-        // PS 3.0 execution via the vendored D3D9On12 ShaderConverter and raises this to 3.0.
+        // Report Tier 2 caps with native PS/VS 3.0 support on both HW D3D12 and WARP12
+        // (ShaderEffects translate ps_2_0/ps_3_0 to SM5 via the vendored D3D9On12 ShaderConverter).
         pCaps->TierValue = MIL_TIER(2, 0);
         pCaps->HasWDDMSupport = TRUE;
-        pCaps->PixelShaderVersion = D3DPS_VERSION(2, 0);
-        pCaps->VertexShaderVersion = D3DVS_VERSION(2, 0);
+        pCaps->PixelShaderVersion = D3DPS_VERSION(3, 0);
+        pCaps->VertexShaderVersion = D3DVS_VERSION(3, 0);
         pCaps->MaxTextureWidth = 16384;
         pCaps->MaxTextureHeight = 16384;
         pCaps->WindowCompatibleMode = TRUE;

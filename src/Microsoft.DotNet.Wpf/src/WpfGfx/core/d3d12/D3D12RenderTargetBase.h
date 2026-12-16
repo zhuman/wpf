@@ -15,6 +15,10 @@ ID3D12BackedBitmap : public IUnknown
         ID2D1Bitmap1 **ppBitmap
         ) = 0;
 
+    virtual HRESULT STDMETHODCALLTYPE GetD3D11Texture(
+        ID3D11Texture2D **ppTexture
+        ) = 0;
+
     virtual HRESULT STDMETHODCALLTYPE FlushSourceRenderTarget() = 0;
 };
 
@@ -217,6 +221,56 @@ protected:
         bool fAllowCache = true
         );
 
+    HRESULT ResolveImplicitInputBitmap(
+        IMILRenderTargetBitmap *pImplicitInputRTB,
+        IWGXBitmap **ppOutBitmap
+        );
+
+    HRESULT ComposeBlurEffectGpu(
+        CContextState *pContextState,
+        CMILMatrix *pScaleTransform,
+        CMilBlurEffectDuce *pBlurEffect,
+        UINT uIntermediateWidth,
+        UINT uIntermediateHeight,
+        IWGXBitmap *pImplicitInput
+        );
+
+    HRESULT ComposeDropShadowEffectGpu(
+        CContextState *pContextState,
+        CMILMatrix *pScaleTransform,
+        CMilDropShadowEffectDuce *pDropShadow,
+        UINT uIntermediateWidth,
+        UINT uIntermediateHeight,
+        IWGXBitmap *pImplicitInput
+        );
+
+    HRESULT ComposeShaderEffectGpu(
+        CContextState *pContextState,
+        CMILMatrix *pScaleTransform,
+        CMilShaderEffectDuce *pShaderEffect,
+        UINT uIntermediateWidth,
+        UINT uIntermediateHeight,
+        IWGXBitmap *pImplicitInput
+        );
+
+    HRESULT ComposeEffectSw(
+        CContextState *pContextState,
+        CMILMatrix *pScaleTransform,
+        CMilEffectDuce *pEffect,
+        UINT uIntermediateWidth,
+        UINT uIntermediateHeight,
+        IWGXBitmap *pImplicitInput
+        );
+
+    HRESULT GetOrCreateShaderEffectOutput(
+        UINT width,
+        UINT height,
+        ID3D11RenderTargetView **ppOutRtv,
+        ID2D1Bitmap1 **ppOutD2DBitmap
+        );
+
+    void MaybeFlushEffectsBatch();
+
     bool PushContextClip(const CAliasedClip &aliasedClip);
     void PopContextClip(bool fPushed);
 
@@ -276,11 +330,23 @@ protected:
         Microsoft::WRL::ComPtr<ID2D1GeometryRealization> spRealization;
     };
 
+    struct ShaderEffectOutputEntry
+    {
+        UINT width;
+        UINT height;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> spTex;
+        Microsoft::WRL::ComPtr<ID3D11RenderTargetView> spRtv;
+        Microsoft::WRL::ComPtr<ID2D1Bitmap1> spD2DBitmap;
+    };
+
     DisplayId m_associatedDisplay;
     bool m_fHasAlpha;
     bool m_fClearTypeHint;
     bool m_fInDraw;
     bool m_fStateValid;
+    bool m_fReturnTextureToPool;
+    ULONG m_ulSurfaceGeneration;
+    UINT m_uEffectsComposedSinceFlush;
     D2D1_ANTIALIAS_MODE m_lastAAMode;
     D2D1_PRIMITIVE_BLEND m_lastBlendMode;
     D2D1_TEXT_ANTIALIAS_MODE m_lastTextAAMode;
@@ -293,6 +359,14 @@ protected:
     Microsoft::WRL::ComPtr<ID2D1Bitmap1> m_spTargetBitmap;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_spReusableSolidBrush;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_spReusableStrokeSolidBrush;
+
+    // Cached D2D1 built-in effects (created lazily on m_spD2DContext, cleared on surface release)
+    Microsoft::WRL::ComPtr<ID2D1Effect> m_spGaussianBlurEffect;
+    Microsoft::WRL::ComPtr<ID2D1Effect> m_spBoxBlurHEffect;
+    Microsoft::WRL::ComPtr<ID2D1Effect> m_spBoxBlurVEffect;
+    Microsoft::WRL::ComPtr<ID2D1Effect> m_spDropShadowEffect;
+    Microsoft::WRL::ComPtr<ID2D1Effect> m_spDropShadowOffsetEffect;
+    std::vector<ShaderEffectOutputEntry> m_shaderEffectOutputPool;
 
     std::vector<bool> m_layerStackIsClip;
     std::vector<BitmapCacheEntry> m_bitmapCache;

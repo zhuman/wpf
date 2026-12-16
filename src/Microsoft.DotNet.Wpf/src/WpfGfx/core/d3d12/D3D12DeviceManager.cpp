@@ -4,6 +4,7 @@
 
 #include "precomp.hpp"
 #include "D3D12DeviceManager.h"
+#include "D3D12ShaderEffectPipeline.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -202,6 +203,14 @@ HRESULT CD3D12DeviceManager::InitializeLocked(WpfRenderBackend backend)
     IUnknown *pQueues[] = { m_spCommandQueue.Get() };
     D3D_FEATURE_LEVEL requestedLevels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
     UINT d3d11Flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+    {
+        wchar_t debugEnv[16] = {};
+        if (GetEnvironmentVariableW(L"DOTNET_WPF_D3D12_DEBUG", debugEnv, ARRAYSIZE(debugEnv)) > 0 &&
+            debugEnv[0] != L'0')
+        {
+            d3d11Flags |= D3D11_CREATE_DEVICE_DEBUG;
+        }
+    }
 
     hr = D3D11On12CreateDevice(
         m_spD3D12Device.Get(),
@@ -214,6 +223,21 @@ HRESULT CD3D12DeviceManager::InitializeLocked(WpfRenderBackend backend)
         &m_spD3D11Device,
         &m_spD3D11Context,
         nullptr);
+    if (FAILED(hr) && (d3d11Flags & D3D11_CREATE_DEVICE_DEBUG) != 0)
+    {
+        d3d11Flags &= ~D3D11_CREATE_DEVICE_DEBUG;
+        hr = D3D11On12CreateDevice(
+            m_spD3D12Device.Get(),
+            d3d11Flags,
+            requestedLevels,
+            ARRAYSIZE(requestedLevels),
+            pQueues,
+            1,
+            0,
+            &m_spD3D11Device,
+            &m_spD3D11Context,
+            nullptr);
+    }
     if (FAILED(hr))
     {
         ReleaseDeviceObjectsLocked();
@@ -279,6 +303,15 @@ HRESULT CD3D12DeviceManager::InitializeLocked(WpfRenderBackend backend)
         return hr;
     }
 
+    // 8. Create native GPU ShaderEffect translation & execution pipeline
+    m_spShaderEffectPipeline = std::make_unique<CD3D12ShaderEffectPipeline>();
+    hr = m_spShaderEffectPipeline->Initialize(m_spD3D11Device.Get(), m_spD3D11Context.Get());
+    if (FAILED(hr))
+    {
+        // Non-fatal: ShaderEffects will fall back to ApplyEffectSw if pipeline init fails.
+        m_spShaderEffectPipeline.reset();
+    }
+
     m_fInitialized = true;
     ++m_ulDisplayUniqueness;
     return S_OK;
@@ -286,6 +319,15 @@ HRESULT CD3D12DeviceManager::InitializeLocked(WpfRenderBackend backend)
 
 void CD3D12DeviceManager::ReleaseDeviceObjectsLocked()
 {
+    m_d2dContextPool.clear();
+    m_rtTexturePool.clear();
+
+    if (m_spShaderEffectPipeline)
+    {
+        m_spShaderEffectPipeline->ReleaseDeviceResources();
+        m_spShaderEffectPipeline.reset();
+    }
+
     if (m_spD3D11Context)
     {
         m_spD3D11Context->ClearState();
@@ -391,6 +433,42 @@ HRESULT CD3D12DeviceManager::FlushAndWaitForGpu()
     return hr;
 }
 
+HRESULT CD3D12DeviceManager::ThrottleInFlightGpuWork(UINT maxInFlight)
+{
+    ComPtr<ID3D12Fence> spFence;
+    UINT64 targetValue = 0;
+
+    EnterCriticalSection(&m_cs);
+    HRESULT hr = S_OK;
+    if (m_spCommandQueue && m_spFence)
+    {
+        ++m_fenceValue;
+        hr = m_spCommandQueue->Signal(m_spFence.Get(), m_fenceValue);
+        if (SUCCEEDED(hr) && m_fenceValue > maxInFlight)
+        {
+            targetValue = m_fenceValue - maxInFlight;
+            spFence = m_spFence;
+        }
+    }
+    LeaveCriticalSection(&m_cs);
+
+    if (SUCCEEDED(hr) && spFence && spFence->GetCompletedValue() < targetValue)
+    {
+        HANDLE hWait = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (hWait)
+        {
+            hr = spFence->SetEventOnCompletion(targetValue, hWait);
+            if (SUCCEEDED(hr))
+            {
+                WaitForSingleObject(hWait, 5000);
+            }
+            CloseHandle(hWait);
+        }
+    }
+
+    return hr;
+}
+
 ComPtr<IDXGIFactory4> CD3D12DeviceManager::GetDxgiFactory() const
 {
     EnterCriticalSection(&m_cs);
@@ -480,6 +558,14 @@ ComPtr<IDWriteFactory> CD3D12DeviceManager::GetDWriteFactory() const
     return sp;
 }
 
+CD3D12ShaderEffectPipeline *CD3D12DeviceManager::GetShaderEffectPipeline()
+{
+    EnterCriticalSection(&m_cs);
+    CD3D12ShaderEffectPipeline *p = m_spShaderEffectPipeline.get();
+    LeaveCriticalSection(&m_cs);
+    return p;
+}
+
 HRESULT CD3D12DeviceManager::CreateD2DDeviceContext(ComPtr<ID2D1DeviceContext> &spContext)
 {
     ComPtr<ID2D1Device> spD2DDevice = GetD2DDevice();
@@ -489,6 +575,157 @@ HRESULT CD3D12DeviceManager::CreateD2DDeviceContext(ComPtr<ID2D1DeviceContext> &
     }
 
     return spD2DDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &spContext);
+}
+
+HRESULT CD3D12DeviceManager::AcquireD2DDeviceContext(
+    ComPtr<ID2D1DeviceContext> &spContext,
+    ULONG &outGeneration)
+{
+    spContext.Reset();
+    outGeneration = 0;
+    ComPtr<ID2D1Device> spD2DDevice;
+
+    EnterCriticalSection(&m_cs);
+    outGeneration = m_ulDisplayUniqueness;
+    if (!m_d2dContextPool.empty())
+    {
+        spContext = std::move(m_d2dContextPool.back());
+        m_d2dContextPool.pop_back();
+        LeaveCriticalSection(&m_cs);
+        return S_OK;
+    }
+    spD2DDevice = m_spD2DDevice;
+    LeaveCriticalSection(&m_cs);
+
+    if (!spD2DDevice)
+    {
+        outGeneration = 0;
+        return E_UNEXPECTED;
+    }
+
+    return spD2DDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &spContext);
+}
+
+void CD3D12DeviceManager::ReleaseD2DDeviceContext(
+    ULONG generation,
+    ComPtr<ID2D1DeviceContext> &&spContext)
+{
+    if (!spContext)
+    {
+        return;
+    }
+
+    spContext->SetTarget(nullptr);
+    spContext->SetTransform(D2D1::Matrix3x2F::Identity());
+
+    EnterCriticalSection(&m_cs);
+    constexpr size_t kMaxPooledContexts = 16;
+    if (m_fInitialized &&
+        generation != 0 &&
+        generation == m_ulDisplayUniqueness &&
+        m_d2dContextPool.size() < kMaxPooledContexts)
+    {
+        m_d2dContextPool.push_back(std::move(spContext));
+    }
+    LeaveCriticalSection(&m_cs);
+}
+
+HRESULT CD3D12DeviceManager::AcquireRenderTargetTexture(
+    UINT width,
+    UINT height,
+    ComPtr<ID3D11Texture2D> &spTexture,
+    ULONG &outGeneration)
+{
+    spTexture.Reset();
+    outGeneration = 0;
+    ComPtr<ID3D11Device> spD3D11;
+
+    EnterCriticalSection(&m_cs);
+    outGeneration = m_ulDisplayUniqueness;
+    for (size_t i = m_rtTexturePool.size(); i > 0; --i)
+    {
+        PooledRTTexture &entry = m_rtTexturePool[i - 1];
+        if (entry.width == width && entry.height == height && entry.spTexture)
+        {
+            // Only check out textures with refcount == 1 (no queued D2D ID2D1Bitmap1 or SRV still references it).
+            ID3D11Texture2D *pRaw = entry.spTexture.Get();
+            pRaw->AddRef();
+            const ULONG rc = pRaw->Release();
+            if (rc == 1)
+            {
+                spTexture = std::move(entry.spTexture);
+                m_rtTexturePool.erase(m_rtTexturePool.begin() + static_cast<ptrdiff_t>(i - 1));
+                LeaveCriticalSection(&m_cs);
+                return S_OK;
+            }
+        }
+    }
+    spD3D11 = m_spD3D11Device;
+    LeaveCriticalSection(&m_cs);
+
+    if (!spD3D11)
+    {
+        outGeneration = 0;
+        return E_UNEXPECTED;
+    }
+
+    D3D11_TEXTURE2D_DESC texDesc = {};
+    texDesc.Width = width;
+    texDesc.Height = height;
+    texDesc.MipLevels = 1;
+    texDesc.ArraySize = 1;
+    texDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    texDesc.SampleDesc.Count = 1;
+    texDesc.SampleDesc.Quality = 0;
+    texDesc.Usage = D3D11_USAGE_DEFAULT;
+    texDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    texDesc.CPUAccessFlags = 0;
+    texDesc.MiscFlags = 0;
+
+    return spD3D11->CreateTexture2D(&texDesc, nullptr, &spTexture);
+}
+
+void CD3D12DeviceManager::ReturnRenderTargetTexture(
+    ULONG generation,
+    UINT width,
+    UINT height,
+    ComPtr<ID3D11Texture2D> &&spTexture)
+{
+    if (!spTexture || width == 0 || height == 0)
+    {
+        return;
+    }
+
+    EnterCriticalSection(&m_cs);
+    if (m_fInitialized &&
+        generation != 0 &&
+        generation == m_ulDisplayUniqueness)
+    {
+        constexpr size_t kMaxPooledTextures = 64;
+        if (m_rtTexturePool.size() >= kMaxPooledTextures)
+        {
+            // Prefer evicting the oldest idle texture (refcount == 1), otherwise oldest entry.
+            size_t evictIdx = 0;
+            for (size_t i = 0; i < m_rtTexturePool.size(); ++i)
+            {
+                ID3D11Texture2D *pRaw = m_rtTexturePool[i].spTexture.Get();
+                if (pRaw)
+                {
+                    pRaw->AddRef();
+                    const ULONG rc = pRaw->Release();
+                    if (rc == 1)
+                    {
+                        evictIdx = i;
+                        break;
+                    }
+                }
+            }
+            m_rtTexturePool.erase(m_rtTexturePool.begin() + static_cast<ptrdiff_t>(evictIdx));
+        }
+
+        m_rtTexturePool.push_back({ width, height, std::move(spTexture) });
+    }
+    LeaveCriticalSection(&m_cs);
 }
 
 HRESULT CD3D12DeviceManager::WrapD3D12ResourceForD3D11(

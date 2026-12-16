@@ -14,6 +14,7 @@ using Microsoft::WRL::ComPtr;
 
 CD3D12ReadbackBitmap::CD3D12ReadbackBitmap()
     : m_pOwnerNoRef(nullptr)
+    , m_ulDeviceGeneration(0)
     , m_fHasAlpha(true)
     , m_width(0)
     , m_height(0)
@@ -29,12 +30,20 @@ CD3D12ReadbackBitmap::~CD3D12ReadbackBitmap()
 {
     ReleaseInterfaceNoNULL(m_pCpuShadow);
     m_spStagingTex.Reset();
-    m_spGpuTexture.Reset();
+    if (m_spGpuTexture)
+    {
+        CD3D12DeviceManager::GetInstance().ReturnRenderTargetTexture(
+            m_ulDeviceGeneration,
+            m_width,
+            m_height,
+            std::move(m_spGpuTexture));
+    }
 }
 
 HRESULT CD3D12ReadbackBitmap::Create(
     CD3D12BitmapRenderTarget *pOwnerNoRef,
     ID3D11Texture2D *pGpuTexture,
+    ULONG ulDeviceGeneration,
     bool fHasAlpha,
     UINT width,
     UINT height,
@@ -57,6 +66,7 @@ HRESULT CD3D12ReadbackBitmap::Create(
     pBmp->AddRef();
     pBmp->m_pOwnerNoRef = pOwnerNoRef;
     pBmp->m_spGpuTexture = pGpuTexture;
+    pBmp->m_ulDeviceGeneration = ulDeviceGeneration;
     pBmp->m_fHasAlpha = fHasAlpha;
     pBmp->m_width = width;
     pBmp->m_height = height;
@@ -304,6 +314,26 @@ STDMETHODIMP CD3D12ReadbackBitmap::SetResolution(__in double dpiX, __in double d
     return S_OK;
 }
 
+STDMETHODIMP CD3D12ReadbackBitmap::GetD3D11Texture(
+    ID3D11Texture2D **ppTexture)
+{
+    if (!ppTexture || !m_spGpuTexture)
+    {
+        return E_INVALIDARG;
+    }
+
+    if (m_pOwnerNoRef)
+    {
+        HRESULT hr = m_pOwnerNoRef->FlushRenderTarget();
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+    }
+
+    return m_spGpuTexture.CopyTo(ppTexture);
+}
+
 STDMETHODIMP CD3D12ReadbackBitmap::FlushSourceRenderTarget()
 {
     if (!m_pOwnerNoRef)
@@ -436,6 +466,7 @@ HRESULT CD3D12BitmapRenderTarget::Initialize(
     hr = CD3D12ReadbackBitmap::Create(
         this,
         m_spRenderTargetTex.Get(),
+        m_ulSurfaceGeneration,
         m_fHasAlpha,
         m_uWidth,
         m_uHeight,
@@ -447,6 +478,10 @@ HRESULT CD3D12BitmapRenderTarget::Initialize(
     {
         return hr;
     }
+
+    // Ownership of returning the pooled texture now belongs to m_pReadbackBitmap,
+    // which may outlive this render target while downstream effects/D2D sample it.
+    m_fReturnTextureToPool = false;
 
     return S_OK;
 }
