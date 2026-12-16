@@ -78,6 +78,11 @@ HRESULT CD3D12DeviceManager::EnsureInitialized(WpfRenderBackend backend)
     {
         hr = InitializeLocked(backend);
     }
+    else if (m_backend != backend)
+    {
+        ReleaseDeviceObjectsLocked();
+        hr = InitializeLocked(backend);
+    }
     else if (m_spD3D12Device && FAILED(m_spD3D12Device->GetDeviceRemovedReason()))
     {
         ReleaseDeviceObjectsLocked();
@@ -116,9 +121,11 @@ HRESULT CD3D12DeviceManager::InitializeLocked(WpfRenderBackend backend)
             for (UINT i = 0; ; ++i)
             {
                 ComPtr<IDXGIAdapter1> spCandidate;
+                // Use UNSPECIFIED so DXGI selects the primary display/DWM adapter (avoiding
+                // waking a discrete GPU on hybrid laptops) while honoring OS per-app Graphics Settings.
                 if (FAILED(spFactory6->EnumAdapterByGpuPreference(
                         i,
-                        DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                        DXGI_GPU_PREFERENCE_UNSPECIFIED,
                         IID_PPV_ARGS(&spCandidate))))
                 {
                     break;

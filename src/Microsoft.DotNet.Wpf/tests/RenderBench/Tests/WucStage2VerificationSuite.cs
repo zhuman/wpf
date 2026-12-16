@@ -87,6 +87,10 @@ namespace WpfRenderBench.Tests
             RunNonLayeredNoRedirectionTest(expectD3D12, screenshotsDir, Check);
             RunGpuLayeredRegionTest(expectD3D12, screenshotsDir, Check);
             RunStage2SandwichTest(expectD3D12, screenshotsDir, Check);
+            if (expectD3D12)
+            {
+                RunProcessRenderModeWarpFallbackTest(backend, Check);
+            }
 
             sw.Stop();
             result.ElapsedMs = Math.Round(sw.Elapsed.TotalMilliseconds, 2);
@@ -773,6 +777,143 @@ namespace WpfRenderBench.Tests
 
                 lwin.Close();
                 PumpFrames(2);
+            }
+        }
+
+        private static void RunProcessRenderModeWarpFallbackTest(
+            string backend,
+            Action<string, bool, string> check)
+        {
+            RenderMode savedMode = RenderOptions.ProcessRenderMode;
+            bool forceWarpEnv = backend.Contains("warp", StringComparison.OrdinalIgnoreCase);
+
+            try
+            {
+                RenderOptions.ProcessRenderMode = RenderMode.Default;
+
+                // Create a live window with a BitmapCache + an existing RenderTargetBitmap before toggling.
+                var rect = new System.Windows.Shapes.Rectangle
+                {
+                    Width = 120,
+                    Height = 80,
+                    Fill = new SolidColorBrush(Color.FromRgb(40, 180, 99)),
+                    CacheMode = new BitmapCache(),
+                };
+                var rtbVisual = new Border
+                {
+                    Width = 64,
+                    Height = 64,
+                    Background = new SolidColorBrush(Color.FromRgb(220, 70, 50)),
+                };
+                rtbVisual.Measure(new Size(64, 64));
+                rtbVisual.Arrange(new Rect(0, 0, 64, 64));
+                var preToggleRtb = new System.Windows.Media.Imaging.RenderTargetBitmap(64, 64, 96, 96, PixelFormats.Pbgra32);
+                preToggleRtb.Render(rtbVisual);
+
+                var panel = new StackPanel
+                {
+                    Orientation = Orientation.Horizontal,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
+                panel.Children.Add(rect);
+                panel.Children.Add(new Image { Source = preToggleRtb, Width = 64, Height = 64, Margin = new Thickness(12, 0, 0, 0) });
+
+                var win = new Window
+                {
+                    Width = 360,
+                    Height = 220,
+                    Left = 100,
+                    Top = 100,
+                    WindowStyle = WindowStyle.None,
+                    Background = new SolidColorBrush(Color.FromRgb(24, 34, 52)),
+                    ShowInTaskbar = false,
+                    Topmost = true,
+                    Content = panel,
+                };
+                win.Show();
+                PumpFrames(6);
+
+                long initialLuid;
+                bool initialIsWarp;
+                using (var gsiInitial = new GraphicsSurfaceImage())
+                {
+                    initialLuid = gsiInitial.AdapterLuid;
+                    initialIsWarp = gsiInitial.IsSoftwareAdapter;
+                }
+
+                check(
+                    "ProcessRenderMode_InitialAdapter",
+                    initialLuid != 0 && (forceWarpEnv ? initialIsWarp : !initialIsWarp),
+                    $"backend={backend}, initialLuid=0x{initialLuid:X}, isSoftwareAdapter={initialIsWarp}");
+
+                // Switch ProcessRenderMode to SoftwareOnly at runtime -> must switch to D3D12 WARP.
+                RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly;
+                rect.Fill = new SolidColorBrush(Color.FromRgb(255, 165, 0));
+                PumpFrames(8);
+
+                long swLuid;
+                bool swIsWarp;
+                using (var gsiSw = new GraphicsSurfaceImage())
+                {
+                    swLuid = gsiSw.AdapterLuid;
+                    swIsWarp = gsiSw.IsSoftwareAdapter;
+                }
+
+                check(
+                    "ProcessRenderMode_SoftwareOnlyUsesD3D12Warp",
+                    swLuid != 0 && swIsWarp && (forceWarpEnv || swLuid != initialLuid),
+                    $"initialLuid=0x{initialLuid:X}, swLuid=0x{swLuid:X}, swIsSoftwareAdapter={swIsWarp}");
+
+                // Verify both pre-toggle RTB readback (from previous HW generation) and new RTB creation on WARP12.
+                byte[] prePixels = new byte[64 * 64 * 4];
+                preToggleRtb.CopyPixels(prePixels, 64 * 4, 0);
+                int preIdx = (32 * 64 + 32) * 4;
+                bool preRtbValid = prePixels[preIdx + 2] > 200 && prePixels[preIdx + 1] < 90 && prePixels[preIdx + 0] < 70 && prePixels[preIdx + 3] == 255;
+
+                var warpVisual = new Border
+                {
+                    Width = 64,
+                    Height = 64,
+                    Background = new SolidColorBrush(Color.FromRgb(45, 125, 235)),
+                };
+                warpVisual.Measure(new Size(64, 64));
+                warpVisual.Arrange(new Rect(0, 0, 64, 64));
+                var warpRtb = new System.Windows.Media.Imaging.RenderTargetBitmap(64, 64, 96, 96, PixelFormats.Pbgra32);
+                warpRtb.Render(warpVisual);
+                byte[] warpPixels = new byte[64 * 64 * 4];
+                warpRtb.CopyPixels(warpPixels, 64 * 4, 0);
+                bool warpRtbValid = warpPixels[preIdx + 0] > 210 && warpPixels[preIdx + 1] > 100 && warpPixels[preIdx + 2] < 70 && warpPixels[preIdx + 3] == 255;
+
+                check(
+                    "ProcessRenderMode_WarpRenderTargetBitmap",
+                    preRtbValid && warpRtbValid,
+                    $"preRtbCenterBGRA=({prePixels[preIdx]},{prePixels[preIdx + 1]},{prePixels[preIdx + 2]},{prePixels[preIdx + 3]}), warpRtbCenterBGRA=({warpPixels[preIdx]},{warpPixels[preIdx + 1]},{warpPixels[preIdx + 2]},{warpPixels[preIdx + 3]})");
+
+                // Switch ProcessRenderMode back to Default -> must restore HW D3D12 (unless env forced WARP).
+                RenderOptions.ProcessRenderMode = RenderMode.Default;
+                rect.Fill = new SolidColorBrush(Color.FromRgb(80, 200, 120));
+                PumpFrames(8);
+
+                long restoredLuid;
+                bool restoredIsWarp;
+                using (var gsiRestored = new GraphicsSurfaceImage())
+                {
+                    restoredLuid = gsiRestored.AdapterLuid;
+                    restoredIsWarp = gsiRestored.IsSoftwareAdapter;
+                }
+
+                check(
+                    "ProcessRenderMode_RestoreDefaultRestoresAdapter",
+                    restoredLuid != 0 && restoredIsWarp == initialIsWarp && restoredLuid == initialLuid,
+                    $"restoredLuid=0x{restoredLuid:X}, restoredIsSoftwareAdapter={restoredIsWarp} (expected luid=0x{initialLuid:X}, isSoftware={initialIsWarp})");
+
+                win.Close();
+                PumpFrames(2);
+            }
+            finally
+            {
+                RenderOptions.ProcessRenderMode = savedMode;
             }
         }
 

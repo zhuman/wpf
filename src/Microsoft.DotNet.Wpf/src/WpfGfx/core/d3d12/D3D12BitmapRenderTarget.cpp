@@ -155,6 +155,7 @@ void CD3D12ReadbackBitmap::AdoptMaterializedTexture(
     }
     m_spGpuTexture = pGpuTexture;
     m_ulDeviceGeneration = ulDeviceGeneration;
+    m_spStagingTex.Reset();
     m_spCommandList.Reset();
     m_fGpuDirty = true;
     UpdateUniqueCount();
@@ -318,14 +319,21 @@ HRESULT CD3D12ReadbackBitmap::CopyGpuTextureToSystemBitmap(CSystemMemoryBitmap *
         return E_INVALIDARG;
     }
 
-    CD3D12DeviceManager &mgr = CD3D12DeviceManager::GetInstance();
-    ComPtr<ID3D11Device> spD3D11 = mgr.GetD3D11Device();
-    ComPtr<ID3D11DeviceContext> spCtx = mgr.GetD3D11Context();
+    // Use the texture's own originating D3D11 device so readback remains safe even if
+    // CD3D12DeviceManager has switched device generations (e.g., live HW <-> WARP toggle).
+    ComPtr<ID3D11Device> spD3D11;
+    m_spGpuTexture->GetDevice(&spD3D11);
+    ComPtr<ID3D11DeviceContext> spCtx;
+    if (spD3D11)
+    {
+        spD3D11->GetImmediateContext(&spCtx);
+    }
     if (!spD3D11 || !spCtx)
     {
         return E_UNEXPECTED;
     }
 
+    CD3D12DeviceManager &mgr = CD3D12DeviceManager::GetInstance();
     HRESULT hr = S_OK;
     EnterCriticalSection(&mgr.GetDeviceLock());
 
@@ -477,6 +485,11 @@ STDMETHODIMP CD3D12ReadbackBitmap::GetD3D11Texture(
         return E_INVALIDARG;
     }
 
+    if (m_ulDeviceGeneration != CD3D12DeviceManager::GetInstance().GetDisplayUniqueness())
+    {
+        return WGXERR_DISPLAYSTATEINVALID;
+    }
+
     HRESULT hr = EnsureRasterizedToGpuTexture();
     if (FAILED(hr) || !m_spGpuTexture)
     {
@@ -519,6 +532,11 @@ STDMETHODIMP CD3D12ReadbackBitmap::GetD2DImageForContext(
         *pfIsCommandList = false;
     }
 
+    if (m_ulDeviceGeneration != CD3D12DeviceManager::GetInstance().GetDisplayUniqueness())
+    {
+        return WGXERR_DISPLAYSTATEINVALID;
+    }
+
     if (m_pOwnerNoRef)
     {
         HRESULT hr = m_pOwnerNoRef->FlushRenderTarget();
@@ -553,6 +571,11 @@ STDMETHODIMP CD3D12ReadbackBitmap::GetD2DBitmapForContext(
     if (!pContext || !ppBitmap)
     {
         return E_INVALIDARG;
+    }
+
+    if (m_ulDeviceGeneration != CD3D12DeviceManager::GetInstance().GetDisplayUniqueness())
+    {
+        return WGXERR_DISPLAYSTATEINVALID;
     }
 
     HRESULT hr = EnsureRasterizedToGpuTexture();

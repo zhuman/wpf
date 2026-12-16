@@ -313,7 +313,7 @@ void CD3D12SharedSurfaceSet::Detach()
     m_pfnAdapterChanged = nullptr;
 
     CD3D12DeviceManager &mgr = CD3D12DeviceManager::GetInstance();
-    if (mgr.IsInitialized())
+    if (mgr.IsInitialized() && m_ulDeviceGeneration == mgr.GetDisplayUniqueness())
     {
         EnterCriticalSection(&mgr.GetDeviceLock());
 
@@ -366,6 +366,16 @@ void CD3D12SharedSurfaceSet::Detach()
         m_spProducerFence.Reset();
 
         LeaveCriticalSection(&mgr.GetDeviceLock());
+    }
+    else
+    {
+        m_fActiveSlotAcquired = false;
+        m_slots.clear();
+        m_retiredSlots.clear();
+        m_spInternalFrontD2DBitmap.Reset();
+        m_spInternalFrontTex.Reset();
+        m_spStagingTex.Reset();
+        m_spProducerFence.Reset();
     }
 
     m_fHasActiveSlot = false;

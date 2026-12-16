@@ -298,9 +298,12 @@ CMILFactory::CreateBitmapRenderTarget(
 
     if (SUCCEEDED(hr))
     {
+        const bool allowD3D12WithSoftwareFlag =
+            (GetWpfRenderBackend() == WpfRenderBackend::D3D12Warp);
+
         if (IsD3D12BackendEnabled() &&
             (format == MilPixelFormat::PBGRA32bpp) &&
-            !(dwFlags & MilRTInitialization::SoftwareOnly))
+            (!(dwFlags & MilRTInitialization::SoftwareOnly) || allowD3D12WithSoftwareFlag))
         {
             MIL_THR(D3D12CreateBitmapRenderTarget(
                 width,
@@ -679,8 +682,11 @@ CMILFactory::CreateDesktopRenderTarget(
         IFC(E_INVALIDARG);
     }
 
+    const bool allowD3D12WithSoftwareFlag =
+        (GetWpfRenderBackend() == WpfRenderBackend::D3D12Warp);
+
     if (IsD3D12BackendEnabled() &&
-        !(dwFlags & MilRTInitialization::SoftwareOnly) &&
+        (!(dwFlags & MilRTInitialization::SoftwareOnly) || allowD3D12WithSoftwareFlag) &&
         !(dwFlags & MilRTInitialization::Null))
     {
         IFC(D3D12CreateDesktopRenderTarget(

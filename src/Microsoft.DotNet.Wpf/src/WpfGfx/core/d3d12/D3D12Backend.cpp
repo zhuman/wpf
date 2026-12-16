@@ -11,7 +11,7 @@
 namespace
 {
     volatile LONG g_backendInitialized = 0;
-    WpfRenderBackend g_cachedBackend = WpfRenderBackend::D3D12;
+    WpfRenderBackend g_configuredBackend = WpfRenderBackend::D3D12;
 
     WpfRenderBackend ParseBackendEnvVar()
     {
@@ -36,17 +36,28 @@ namespace
         }
         return WpfRenderBackend::D3D12;
     }
+
+    WpfRenderBackend GetConfiguredWpfRenderBackend()
+    {
+        if (InterlockedCompareExchange(&g_backendInitialized, 0, 0) == 0)
+        {
+            WpfRenderBackend parsed = ParseBackendEnvVar();
+            g_configuredBackend = parsed;
+            InterlockedExchange(&g_backendInitialized, 1);
+        }
+        return g_configuredBackend;
+    }
 }
 
 WpfRenderBackend GetWpfRenderBackend()
 {
-    if (InterlockedCompareExchange(&g_backendInitialized, 0, 0) == 0)
+    WpfRenderBackend configured = GetConfiguredWpfRenderBackend();
+    if (configured == WpfRenderBackend::D3D12 &&
+        RenderOptions::IsSoftwareRenderingForcedForProcess())
     {
-        WpfRenderBackend parsed = ParseBackendEnvVar();
-        g_cachedBackend = parsed;
-        InterlockedExchange(&g_backendInitialized, 1);
+        return WpfRenderBackend::D3D12Warp;
     }
-    return g_cachedBackend;
+    return configured;
 }
 
 bool IsD3D12BackendEnabled()
@@ -78,6 +89,7 @@ HRESULT D3D12UpdateDisplayState(
 
     CD3D12DeviceManager &mgr = CD3D12DeviceManager::GetInstance();
     bool wasInitialized = mgr.IsInitialized();
+    ULONG prevUniqueness = mgr.GetDisplayUniqueness();
 
     HRESULT hr = mgr.EnsureInitialized(GetWpfRenderBackend());
     if (FAILED(hr))
@@ -87,7 +99,7 @@ HRESULT D3D12UpdateDisplayState(
         return hr;
     }
 
-    *pDisplayStateChanged = !wasInitialized;
+    *pDisplayStateChanged = !wasInitialized || (mgr.GetDisplayUniqueness() != prevUniqueness);
     *pDisplayCount = 1;
     return S_OK;
 }
