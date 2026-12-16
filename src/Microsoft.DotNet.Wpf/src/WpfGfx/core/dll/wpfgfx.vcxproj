@@ -50,8 +50,8 @@
     </ResourceCompile>
     <Link>
       <ModuleDefinitionFile>$(IntermediateOutputPath)wpfgfx.i</ModuleDefinitionFile>
-      <AdditionalDependencies>%(AdditionalDependencies);kernel32.lib;winmm.lib;user32.lib;gdi32.lib;ole32.lib;oleaut32.lib;uuid.lib;advapi32.lib;rpcrt4.lib;windowscodecs.lib;evr.lib;strmbase.lib;psapi.lib;ntdll.lib</AdditionalDependencies>
-      <DelayLoadDLLs>%(DelayLoadDlls);winmm.dll;WindowsCodecs.dll</DelayLoadDLLs>
+      <AdditionalDependencies>%(AdditionalDependencies);kernel32.lib;winmm.lib;user32.lib;gdi32.lib;ole32.lib;oleaut32.lib;uuid.lib;advapi32.lib;rpcrt4.lib;windowscodecs.lib;evr.lib;strmbase.lib;psapi.lib;ntdll.lib;d3d12.lib;d3d11.lib;dxgi.lib;d2d1.lib;dwrite.lib;dcomp.lib</AdditionalDependencies>
+      <DelayLoadDLLs>%(DelayLoadDlls);winmm.dll;WindowsCodecs.dll;d3d12.dll;d3d11.dll;dxgi.dll;d2d1.dll;dcomp.dll</DelayLoadDLLs>
       <MergeSections>%(MergeSections);_PAGE=PAGE;_TEXT_.text</MergeSections>
       <StackReserveSize>0x40000</StackReserveSize>
     </Link>
@@ -150,6 +150,9 @@
     </ProjectReference>
     <ProjectReference Include="$(WpfGraphicsPath)core\uce\uce.vcxproj">
       <Project>{d5e56af3-ea01-49ec-beb1-1bb6bb272a84}</Project>
+    </ProjectReference>
+    <ProjectReference Include="$(WpfGraphicsPath)core\d3d12\d3d12.vcxproj">
+      <Project>{D3D12B8F-41A2-4C6E-9A5D-2F1E8B7C3012}</Project>
     </ProjectReference>
   </ItemGroup>
   <!-- Define definitions input and output for use with GenerateModuleDefinitionFile.targets -->

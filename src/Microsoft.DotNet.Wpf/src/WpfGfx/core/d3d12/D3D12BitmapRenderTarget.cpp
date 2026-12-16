@@ -1,0 +1,512 @@
+// Licensed to the .NET Foundation under one or more agreements.
+// The .NET Foundation licenses this file to you under the MIT license.
+// See the LICENSE file in the project root for more information.
+
+#include "precomp.hpp"
+#include "D3D12DeviceManager.h"
+#include "D3D12BitmapRenderTarget.h"
+
+using Microsoft::WRL::ComPtr;
+
+// ============================================================================
+// CD3D12ReadbackBitmap
+// ============================================================================
+
+CD3D12ReadbackBitmap::CD3D12ReadbackBitmap()
+    : m_pOwnerNoRef(nullptr)
+    , m_fHasAlpha(true)
+    , m_width(0)
+    , m_height(0)
+    , m_pixelFormat(MilPixelFormat::PBGRA32bpp)
+    , m_dpiX(96.0)
+    , m_dpiY(96.0)
+    , m_fGpuDirty(true)
+    , m_pCpuShadow(nullptr)
+{
+}
+
+CD3D12ReadbackBitmap::~CD3D12ReadbackBitmap()
+{
+    ReleaseInterfaceNoNULL(m_pCpuShadow);
+    m_spStagingTex.Reset();
+    m_spGpuTexture.Reset();
+}
+
+HRESULT CD3D12ReadbackBitmap::Create(
+    CD3D12BitmapRenderTarget *pOwnerNoRef,
+    ID3D11Texture2D *pGpuTexture,
+    bool fHasAlpha,
+    UINT width,
+    UINT height,
+    MilPixelFormat::Enum pixelFormat,
+    FLOAT dpiX,
+    FLOAT dpiY,
+    CD3D12ReadbackBitmap **ppBitmap)
+{
+    if (!ppBitmap || !pGpuTexture || width == 0 || height == 0)
+    {
+        return E_INVALIDARG;
+    }
+
+    auto *pBmp = new CD3D12ReadbackBitmap();
+    if (!pBmp)
+    {
+        return E_OUTOFMEMORY;
+    }
+
+    pBmp->AddRef();
+    pBmp->m_pOwnerNoRef = pOwnerNoRef;
+    pBmp->m_spGpuTexture = pGpuTexture;
+    pBmp->m_fHasAlpha = fHasAlpha;
+    pBmp->m_width = width;
+    pBmp->m_height = height;
+    pBmp->m_pixelFormat = (pixelFormat == MilPixelFormat::BGR32bpp)
+        ? MilPixelFormat::BGR32bpp
+        : MilPixelFormat::PBGRA32bpp;
+    pBmp->m_dpiX = (dpiX > 0.0f) ? dpiX : 96.0;
+    pBmp->m_dpiY = (dpiY > 0.0f) ? dpiY : 96.0;
+    pBmp->m_fGpuDirty = true;
+
+    *ppBitmap = pBmp;
+    return S_OK;
+}
+
+void CD3D12ReadbackBitmap::DetachOwner()
+{
+    // Flush any pending D2D commands into m_spGpuTexture before detaching.
+    // Because m_spGpuTexture is ref-counted here, GPU sampling and lazy CPU readback
+    // both continue working with zero eager CPU copy even after the RT is destroyed.
+    if (m_pOwnerNoRef)
+    {
+        m_pOwnerNoRef->FlushRenderTarget();
+    }
+    m_pOwnerNoRef = nullptr;
+}
+
+void CD3D12ReadbackBitmap::MarkGpuDirty()
+{
+    m_fGpuDirty = true;
+    UpdateUniqueCount();
+}
+
+STDMETHODIMP CD3D12ReadbackBitmap::HrFindInterface(
+    __in_ecount(1) REFIID riid,
+    __deref_out void **ppv)
+{
+    if (!ppv)
+    {
+        return E_INVALIDARG;
+    }
+
+    if (riid == __uuidof(ID3D12BackedBitmap))
+    {
+        *ppv = static_cast<ID3D12BackedBitmap *>(this);
+        return S_OK;
+    }
+
+    return CBaseWGXBitmap::HrFindInterface(riid, ppv);
+}
+
+HRESULT CD3D12ReadbackBitmap::EnsureCpuSynced()
+{
+    if (!m_pCpuShadow)
+    {
+        HRESULT hr = CSystemMemoryBitmap::Create(
+            m_width,
+            m_height,
+            m_pixelFormat,
+            TRUE,
+            FALSE,
+            &m_pCpuShadow);
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+        m_pCpuShadow->SetResolution(m_dpiX, m_dpiY);
+    }
+
+    if (m_fGpuDirty && m_spGpuTexture)
+    {
+        if (m_pOwnerNoRef)
+        {
+            HRESULT hr = m_pOwnerNoRef->FlushRenderTarget();
+            if (FAILED(hr))
+            {
+                return hr;
+            }
+        }
+        HRESULT hr = CopyGpuTextureToSystemBitmap(m_pCpuShadow);
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+        m_fGpuDirty = false;
+    }
+
+    return S_OK;
+}
+
+HRESULT CD3D12ReadbackBitmap::CopyGpuTextureToSystemBitmap(CSystemMemoryBitmap *pDestBitmap)
+{
+    if (!pDestBitmap || !m_spGpuTexture)
+    {
+        return E_INVALIDARG;
+    }
+
+    CD3D12DeviceManager &mgr = CD3D12DeviceManager::GetInstance();
+    ComPtr<ID3D11Device> spD3D11 = mgr.GetD3D11Device();
+    ComPtr<ID3D11DeviceContext> spCtx = mgr.GetD3D11Context();
+    if (!spD3D11 || !spCtx)
+    {
+        return E_UNEXPECTED;
+    }
+
+    HRESULT hr = S_OK;
+    EnterCriticalSection(&mgr.GetDeviceLock());
+
+    if (!m_spStagingTex)
+    {
+        D3D11_TEXTURE2D_DESC desc = {};
+        desc.Width = m_width;
+        desc.Height = m_height;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+        hr = spD3D11->CreateTexture2D(&desc, nullptr, &m_spStagingTex);
+    }
+
+    if (SUCCEEDED(hr))
+    {
+        spCtx->CopyResource(m_spStagingTex.Get(), m_spGpuTexture.Get());
+
+        D3D11_MAPPED_SUBRESOURCE mapped = {};
+        hr = spCtx->Map(m_spStagingTex.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+        if (SUCCEEDED(hr))
+        {
+            IWGXBitmapLock *pLock = nullptr;
+            WICRect rc = { 0, 0, static_cast<INT>(m_width), static_cast<INT>(m_height) };
+            hr = pDestBitmap->Lock(&rc, MilBitmapLock::Write, &pLock);
+            if (SUCCEEDED(hr))
+            {
+                UINT dstStride = 0;
+                UINT dstBufSize = 0;
+                BYTE *pDst = nullptr;
+                hr = pLock->GetStride(&dstStride);
+                if (SUCCEEDED(hr))
+                {
+                    hr = pLock->GetDataPointer(&dstBufSize, &pDst);
+                }
+                if (SUCCEEDED(hr) && pDst)
+                {
+                    UINT rowBytes = m_width * 4;
+                    const BYTE *pSrc = static_cast<const BYTE *>(mapped.pData);
+                    for (UINT y = 0; y < m_height; ++y)
+                    {
+                        memcpy(pDst + static_cast<size_t>(y) * dstStride,
+                               pSrc + static_cast<size_t>(y) * mapped.RowPitch,
+                               rowBytes);
+                    }
+                }
+                pLock->Release();
+            }
+            spCtx->Unmap(m_spStagingTex.Get(), 0);
+        }
+    }
+
+    LeaveCriticalSection(&mgr.GetDeviceLock());
+    return hr;
+}
+
+STDMETHODIMP CD3D12ReadbackBitmap::GetSize(__out_ecount(1) UINT *puWidth, __out_ecount(1) UINT *puHeight)
+{
+    if (!puWidth || !puHeight)
+    {
+        return E_INVALIDARG;
+    }
+    *puWidth = m_width;
+    *puHeight = m_height;
+    return S_OK;
+}
+
+STDMETHODIMP CD3D12ReadbackBitmap::GetPixelFormat(__out_ecount(1) MilPixelFormat::Enum *pPixelFormat)
+{
+    if (!pPixelFormat)
+    {
+        return E_INVALIDARG;
+    }
+    *pPixelFormat = m_pixelFormat;
+    return S_OK;
+}
+
+STDMETHODIMP CD3D12ReadbackBitmap::GetResolution(__out_ecount(1) double *pDpiX, __out_ecount(1) double *pDpiY)
+{
+    if (!pDpiX || !pDpiY)
+    {
+        return E_INVALIDARG;
+    }
+    *pDpiX = m_dpiX;
+    *pDpiY = m_dpiY;
+    return S_OK;
+}
+
+STDMETHODIMP CD3D12ReadbackBitmap::CopyPalette(__in_ecount(1) IWICPalette *pIPalette)
+{
+    UNREFERENCED_PARAMETER(pIPalette);
+    return WINCODEC_ERR_PALETTEUNAVAILABLE;
+}
+
+STDMETHODIMP CD3D12ReadbackBitmap::CopyPixels(
+    __in_ecount_opt(1) const WICRect *prc,
+    __in UINT cbStride,
+    __in UINT cbBufferSize,
+    __out_ecount(cbBufferSize) BYTE *pvPixels)
+{
+    HRESULT hr = EnsureCpuSynced();
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+    return m_pCpuShadow->CopyPixels(prc, cbStride, cbBufferSize, pvPixels);
+}
+
+STDMETHODIMP CD3D12ReadbackBitmap::Lock(
+    __in_ecount_opt(1) const WICRect *prcLock,
+    __in DWORD dwFlags,
+    __deref_out_ecount(1) IWGXBitmapLock **ppILock)
+{
+    HRESULT hr = EnsureCpuSynced();
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+    return m_pCpuShadow->Lock(prcLock, dwFlags, ppILock);
+}
+
+STDMETHODIMP CD3D12ReadbackBitmap::SetPalette(__in_ecount(1) IWICPalette *pIPalette)
+{
+    UNREFERENCED_PARAMETER(pIPalette);
+    return WINCODEC_ERR_PALETTEUNAVAILABLE;
+}
+
+STDMETHODIMP CD3D12ReadbackBitmap::SetResolution(__in double dpiX, __in double dpiY)
+{
+    m_dpiX = dpiX;
+    m_dpiY = dpiY;
+    if (m_pCpuShadow)
+    {
+        m_pCpuShadow->SetResolution(dpiX, dpiY);
+    }
+    return S_OK;
+}
+
+STDMETHODIMP CD3D12ReadbackBitmap::FlushSourceRenderTarget()
+{
+    if (!m_pOwnerNoRef)
+    {
+        return S_OK;
+    }
+    return m_pOwnerNoRef->FlushRenderTarget();
+}
+
+STDMETHODIMP CD3D12ReadbackBitmap::GetD2DBitmapForContext(
+    ID2D1DeviceContext *pContext,
+    ID2D1Bitmap1 **ppBitmap)
+{
+    if (!pContext || !ppBitmap || !m_spGpuTexture)
+    {
+        return E_INVALIDARG;
+    }
+
+    if (m_pOwnerNoRef)
+    {
+        HRESULT hr = m_pOwnerNoRef->FlushRenderTarget();
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+    }
+
+    ComPtr<IDXGISurface> spDxgiSurface;
+    HRESULT hr = m_spGpuTexture.As(&spDxgiSurface);
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_NONE,
+        D2D1::PixelFormat(
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            m_fHasAlpha ? D2D1_ALPHA_MODE_PREMULTIPLIED : D2D1_ALPHA_MODE_IGNORE),
+        96.0f,
+        96.0f);
+
+    return pContext->CreateBitmapFromDxgiSurface(spDxgiSurface.Get(), &props, ppBitmap);
+}
+
+// ============================================================================
+// CD3D12BitmapRenderTarget
+// ============================================================================
+
+CD3D12BitmapRenderTarget::CD3D12BitmapRenderTarget()
+    : CD3D12RenderTargetBase(DisplayId::None)
+    , m_pReadbackBitmap(nullptr)
+{
+}
+
+CD3D12BitmapRenderTarget::~CD3D12BitmapRenderTarget()
+{
+    if (m_pReadbackBitmap)
+    {
+        m_pReadbackBitmap->DetachOwner();
+        ReleaseInterface(m_pReadbackBitmap);
+    }
+}
+
+HRESULT CD3D12BitmapRenderTarget::Create(
+    UINT width,
+    UINT height,
+    MilPixelFormat::Enum format,
+    FLOAT dpiX,
+    FLOAT dpiY,
+    MilRTInitialization::Flags dwFlags,
+    __deref_out_ecount(1) IMILRenderTargetBitmap **ppIRenderTargetBitmap)
+{
+    if (!ppIRenderTargetBitmap || width == 0 || height == 0)
+    {
+        return E_INVALIDARG;
+    }
+
+    auto *pRT = new CD3D12BitmapRenderTarget();
+    if (!pRT)
+    {
+        return E_OUTOFMEMORY;
+    }
+
+    pRT->AddRef();
+    HRESULT hr = pRT->Initialize(width, height, format, dpiX, dpiY, dwFlags);
+    if (FAILED(hr))
+    {
+        pRT->Release();
+        return hr;
+    }
+
+    *ppIRenderTargetBitmap = pRT;
+    return S_OK;
+}
+
+HRESULT CD3D12BitmapRenderTarget::Initialize(
+    UINT width,
+    UINT height,
+    MilPixelFormat::Enum format,
+    FLOAT dpiX,
+    FLOAT dpiY,
+    MilRTInitialization::Flags dwFlags)
+{
+    UNREFERENCED_PARAMETER(dwFlags);
+
+    m_dpiX = (dpiX > 0.0f) ? dpiX : 96.0f;
+    m_dpiY = (dpiY > 0.0f) ? dpiY : 96.0f;
+
+    // Set page-to-device transform according to DPI (WPF RenderTargetBitmap maps 96 DIP/in -> dpiX/dpiY)
+    m_DeviceTransform.SetToIdentity();
+    m_DeviceTransform.Scale(m_dpiX / 96.0f, m_dpiY / 96.0f);
+
+    bool fAllowAlpha = (format != MilPixelFormat::BGR32bpp);
+
+    HRESULT hr = EnsureRenderTargetSurface(width, height, format, fAllowAlpha);
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    // Clear initial bitmap contents to transparent black (matching CSwRenderTargetBitmap)
+    MilColorF transparent = { 0.0f, 0.0f, 0.0f, 0.0f };
+    hr = Clear(&transparent, nullptr);
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    hr = CD3D12ReadbackBitmap::Create(
+        this,
+        m_spRenderTargetTex.Get(),
+        m_fHasAlpha,
+        m_uWidth,
+        m_uHeight,
+        format,
+        m_dpiX,
+        m_dpiY,
+        &m_pReadbackBitmap);
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    return S_OK;
+}
+
+void CD3D12BitmapRenderTarget::OnContentModified()
+{
+    if (m_pReadbackBitmap)
+    {
+        m_pReadbackBitmap->MarkGpuDirty();
+    }
+}
+
+STDMETHODIMP CD3D12BitmapRenderTarget::HrFindInterface(
+    __in_ecount(1) REFIID riid,
+    __deref_out void **ppv)
+{
+    if (!ppv)
+    {
+        return E_INVALIDARG;
+    }
+
+    if (riid == IID_IMILRenderTargetBitmap)
+    {
+        *ppv = static_cast<IMILRenderTargetBitmap *>(this);
+        return S_OK;
+    }
+
+    return CBaseRenderTarget::HrFindInterface(riid, ppv);
+}
+
+STDMETHODIMP CD3D12BitmapRenderTarget::GetBitmapSource(
+    __deref_out_ecount(1) IWGXBitmapSource **ppIBitmapSource)
+{
+    if (!ppIBitmapSource || !m_pReadbackBitmap)
+    {
+        return E_INVALIDARG;
+    }
+
+    FlushD2D();
+    m_pReadbackBitmap->AddRef();
+    *ppIBitmapSource = m_pReadbackBitmap;
+    return S_OK;
+}
+
+STDMETHODIMP CD3D12BitmapRenderTarget::GetCacheableBitmapSource(
+    __deref_out_ecount(1) IWGXBitmapSource **ppIBitmapSource)
+{
+    return GetBitmapSource(ppIBitmapSource);
+}
+
+STDMETHODIMP CD3D12BitmapRenderTarget::GetBitmap(
+    __deref_out_ecount(1) IWGXBitmap **ppIBitmap)
+{
+    if (!ppIBitmap || !m_pReadbackBitmap)
+    {
+        return E_INVALIDARG;
+    }
+
+    FlushD2D();
+    m_pReadbackBitmap->AddRef();
+    *ppIBitmap = m_pReadbackBitmap;
+    return S_OK;
+}

@@ -1,0 +1,162 @@
+// Licensed to the .NET Foundation under one or more agreements.
+// The .NET Foundation licenses this file to you under the MIT license.
+// See the LICENSE file in the project root for more information.
+
+#include "precomp.hpp"
+#include "D3D12DeviceManager.h"
+#include "D3D12HwndRenderTarget.h"
+#include "D3D12BitmapRenderTarget.h"
+
+namespace
+{
+    volatile LONG g_backendInitialized = 0;
+    WpfRenderBackend g_cachedBackend = WpfRenderBackend::D3D9;
+
+    WpfRenderBackend ParseBackendEnvVar()
+    {
+        wchar_t buf[64] = {};
+        DWORD len = GetEnvironmentVariableW(L"DOTNET_WPF_RENDER_BACKEND", buf, ARRAYSIZE(buf));
+        if (len == 0 || len >= ARRAYSIZE(buf))
+        {
+            return WpfRenderBackend::D3D9;
+        }
+
+        if (_wcsicmp(buf, L"d3d12") == 0)
+        {
+            return WpfRenderBackend::D3D12;
+        }
+        if (_wcsicmp(buf, L"d3d12-warp") == 0 || _wcsicmp(buf, L"d3d12_warp") == 0 || _wcsicmp(buf, L"warp") == 0)
+        {
+            return WpfRenderBackend::D3D12Warp;
+        }
+        return WpfRenderBackend::D3D9;
+    }
+}
+
+WpfRenderBackend GetWpfRenderBackend()
+{
+    if (InterlockedCompareExchange(&g_backendInitialized, 0, 0) == 0)
+    {
+        WpfRenderBackend parsed = ParseBackendEnvVar();
+        g_cachedBackend = parsed;
+        InterlockedExchange(&g_backendInitialized, 1);
+    }
+    return g_cachedBackend;
+}
+
+bool IsD3D12BackendEnabled()
+{
+    WpfRenderBackend b = GetWpfRenderBackend();
+    return (b == WpfRenderBackend::D3D12 || b == WpfRenderBackend::D3D12Warp);
+}
+
+HRESULT D3D12UpdateDisplayState(
+    __out_ecount(1) bool *pDisplayStateChanged,
+    __out_ecount(1) int *pDisplayCount)
+{
+    if (!pDisplayStateChanged || !pDisplayCount)
+    {
+        return E_INVALIDARG;
+    }
+
+    CD3D12DeviceManager &mgr = CD3D12DeviceManager::GetInstance();
+    bool wasInitialized = mgr.IsInitialized();
+
+    HRESULT hr = mgr.EnsureInitialized(GetWpfRenderBackend());
+    if (FAILED(hr))
+    {
+        *pDisplayStateChanged = false;
+        *pDisplayCount = 0;
+        return hr;
+    }
+
+    *pDisplayStateChanged = !wasInitialized;
+    *pDisplayCount = 1;
+    return S_OK;
+}
+
+void D3D12QueryGraphicsAccelerationCaps(
+    bool fReturnCommonMinimum,
+    __out_ecount(1) ULONG *pulDisplayUniqueness,
+    __out_ecount(1) MilGraphicsAccelerationCaps *pCaps)
+{
+    UNREFERENCED_PARAMETER(fReturnCommonMinimum);
+
+    CD3D12DeviceManager &mgr = CD3D12DeviceManager::GetInstance();
+    mgr.EnsureInitialized(GetWpfRenderBackend());
+
+    if (pulDisplayUniqueness)
+    {
+        *pulDisplayUniqueness = mgr.GetDisplayUniqueness();
+    }
+
+    if (pCaps)
+    {
+        ZeroMemory(pCaps, sizeof(*pCaps));
+        // Report Tier 2 caps on both HW D3D12 and WARP12. Milestone 1 advertises PS/VS 2.0
+        // while ShaderEffects bridge through ApplyEffectSw; Milestone 3 enables native GPU
+        // PS 3.0 execution via the vendored D3D9On12 ShaderConverter and raises this to 3.0.
+        pCaps->TierValue = MIL_TIER(2, 0);
+        pCaps->HasWDDMSupport = TRUE;
+        pCaps->PixelShaderVersion = D3DPS_VERSION(2, 0);
+        pCaps->VertexShaderVersion = D3DVS_VERSION(2, 0);
+        pCaps->MaxTextureWidth = 16384;
+        pCaps->MaxTextureHeight = 16384;
+        pCaps->WindowCompatibleMode = TRUE;
+        pCaps->BitsPerPixel = 32;
+        pCaps->HasSSE2Support = CCPUInfo::HasSSE2ForEffects();
+    }
+}
+
+HRESULT D3D12CreateDesktopRenderTarget(
+    __in_opt HWND hwnd,
+    MilWindowLayerType::Enum eWindowLayerType,
+    MilRTInitialization::Flags dwFlags,
+    __deref_out_ecount(1) IMILRenderTargetHWND **ppIRenderTarget)
+{
+    return CD3D12HwndRenderTarget::Create(hwnd, eWindowLayerType, dwFlags, ppIRenderTarget);
+}
+
+HRESULT D3D12CreateBitmapRenderTarget(
+    UINT width,
+    UINT height,
+    MilPixelFormat::Enum format,
+    FLOAT dpiX,
+    FLOAT dpiY,
+    MilRTInitialization::Flags dwFlags,
+    __deref_out_ecount(1) IMILRenderTargetBitmap **ppIRenderTargetBitmap)
+{
+    return CD3D12BitmapRenderTarget::Create(width, height, format, dpiX, dpiY, dwFlags, ppIRenderTargetBitmap);
+}
+
+HRESULT D3D12CreateBitmapRenderTargetForExistingBitmap(
+    __inout_ecount(1) IWGXBitmap *pIBitmap,
+    __deref_out_ecount(1) IMILRenderTargetBitmap **ppIRenderTargetBitmap)
+{
+    if (!pIBitmap || !ppIRenderTargetBitmap)
+    {
+        return E_INVALIDARG;
+    }
+
+    UINT w = 0, h = 0;
+    MilPixelFormat::Enum fmt = MilPixelFormat::PBGRA32bpp;
+    double dpiX = 96.0, dpiY = 96.0;
+
+    HRESULT hr = pIBitmap->GetSize(&w, &h);
+    if (FAILED(hr)) return hr;
+    hr = pIBitmap->GetPixelFormat(&fmt);
+    if (FAILED(hr)) return hr;
+    pIBitmap->GetResolution(&dpiX, &dpiY);
+
+    return CD3D12BitmapRenderTarget::Create(
+        w, h, fmt,
+        static_cast<FLOAT>(dpiX),
+        static_cast<FLOAT>(dpiY),
+        MilRTInitialization::Default,
+        ppIRenderTargetBitmap);
+}
+
+void D3D12ShutdownBackend()
+{
+    CD3D12DeviceManager::GetInstance().Shutdown();
+}

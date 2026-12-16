@@ -1,0 +1,224 @@
+// Licensed to the .NET Foundation under one or more agreements.
+// The .NET Foundation licenses this file to you under the MIT license.
+// See the LICENSE file in the project root for more information.
+
+#pragma once
+
+// Private interface exposed by CD3D12ReadbackBitmap (the IWGXBitmap of CD3D12BitmapRenderTarget)
+// so that drawing or brushing a D3D12 intermediate RenderTargetBitmap onto another D3D12 target
+// samples the GPU D3D11on12 texture directly with zero CPU readback.
+MIDL_INTERFACE("7F9B4E21-D312-4A8E-9C1B-5E2A7F8D1012")
+ID3D12BackedBitmap : public IUnknown
+{
+    virtual HRESULT STDMETHODCALLTYPE GetD2DBitmapForContext(
+        ID2D1DeviceContext *pContext,
+        ID2D1Bitmap1 **ppBitmap
+        ) = 0;
+
+    virtual HRESULT STDMETHODCALLTYPE FlushSourceRenderTarget() = 0;
+};
+
+class CD3D12RenderTargetBase :
+    public CMILCOMBase,
+    public CBaseRenderTarget
+{
+protected:
+    CD3D12RenderTargetBase(DisplayId associatedDisplay = DisplayId::None);
+    virtual ~CD3D12RenderTargetBase();
+
+public:
+    // IMILRenderTarget
+    STDMETHOD(Clear)(
+        __in_ecount_opt(1) const MilColorF *pColor,
+        __in_ecount_opt(1) const CAliasedClip *pAliasedClip
+        ) override;
+
+    STDMETHOD(Begin3D)(
+        __in_ecount(1) MilRectF const &rcBounds,
+        MilAntiAliasMode::Enum AntiAliasMode,
+        bool fUseZBuffer,
+        FLOAT rZ
+        ) override;
+
+    STDMETHOD(End3D)() override;
+
+    // IRenderTargetInternal
+    STDMETHOD(DrawBitmap)(
+        __inout_ecount(1) CContextState *pContextState,
+        __inout_ecount(1) IWGXBitmapSource *pIBitmap,
+        __inout_ecount_opt(1) IMILEffectList *pIEffect
+        ) override;
+
+    STDMETHOD(DrawMesh3D)(
+        __inout_ecount(1) CContextState *pContextState,
+        __inout_ecount_opt(1) BrushContext *pBrushContext,
+        __inout_ecount(1) CMILMesh3D *pMesh3D,
+        __inout_ecount_opt(1) CMILShader *pShader,
+        __inout_ecount_opt(1) IMILEffectList *pIEffect
+        ) override;
+
+    STDMETHOD(DrawPath)(
+        __inout_ecount(1) CContextState *pContextState,
+        __inout_ecount_opt(1) BrushContext *pBrushContext,
+        __inout_ecount(1) IShapeData *pPath,
+        __inout_ecount_opt(1) CPlainPen *pPen,
+        __inout_ecount_opt(1) CBrushRealizer *pStrokeBrush,
+        __inout_ecount_opt(1) CBrushRealizer *pFillBrush
+        ) override;
+
+    STDMETHOD(DrawInfinitePath)(
+        __inout_ecount(1) CContextState *pContextState,
+        __inout_ecount(1) BrushContext *pBrushContext,
+        __inout_ecount(1) CBrushRealizer *pFillBrush
+        ) override;
+
+    STDMETHOD(ComposeEffect)(
+        __inout_ecount(1) CContextState *pContextState,
+        __in_ecount(1) CMILMatrix *pScaleTransform,
+        __inout_ecount(1) CMilEffectDuce *pEffect,
+        UINT uIntermediateWidth,
+        UINT uIntermediateHeight,
+        __in_opt IMILRenderTargetBitmap *pImplicitInput
+        ) override;
+
+    STDMETHOD(DrawGlyphs)(
+        __inout_ecount(1) DrawGlyphsParameters &pars
+        ) override;
+
+    STDMETHOD(DrawVideo)(
+        __inout_ecount(1) CContextState *pContextState,
+        __inout_ecount_opt(1) IAVSurfaceRenderer *pSurfaceRenderer,
+        __inout_ecount_opt(1) IWGXBitmapSource *pIBitmapSource,
+        __inout_ecount_opt(1) IMILEffectList *pIEffect
+        ) override;
+
+    STDMETHOD(BeginLayer)(
+        __in_ecount(1) MilRectF const &LayerBounds,
+        MilAntiAliasMode::Enum AntiAliasMode,
+        __in_ecount_opt(1) IShapeData const *pGeometricMask,
+        __in_ecount_opt(1) CMILMatrix const *pGeometricMaskToTarget,
+        FLOAT flAlphaScale = 1.0f,
+        __in_ecount_opt(1) CBrushRealizer *pAlphaMask = NULL
+        ) override;
+
+    STDMETHOD(EndLayer)() override;
+
+    STDMETHOD_(void, EndAndIgnoreAllLayers)() override;
+
+    STDMETHOD(GetType)(__out DWORD *pRenderTargetType) override;
+
+    STDMETHOD(SetClearTypeHint)(__in bool forceClearType) override;
+
+    UINT GetRealizationCacheIndex() override;
+
+    STDMETHOD(GetNumQueuedPresents)(__out_ecount(1) UINT *puNumQueuedPresents) override;
+
+    // CIntermediateRTCreator
+    STDMETHOD(CreateRenderTargetBitmap)(
+        UINT width,
+        UINT height,
+        IntermediateRTUsage usageInfo,
+        MilRTInitialization::Flags dwFlags,
+        __deref_out_ecount(1) IMILRenderTargetBitmap **ppIRenderTargetBitmap,
+        __in_opt DynArray<bool> const *pActiveDisplays = NULL
+        ) override;
+
+    STDMETHOD(ReadEnabledDisplays)(
+        __inout DynArray<bool> *pEnabledDisplays
+        ) override;
+
+public:
+    HRESULT FlushD2D();
+
+protected:
+    HRESULT EnsureRenderTargetSurface(
+        UINT width,
+        UINT height,
+        MilPixelFormat::Enum fmtTarget,
+        bool fAllowAlpha
+        );
+
+    void ReleaseRenderTargetSurface();
+    HRESULT EnsureBeginDraw();
+    virtual void OnContentModified() {}
+    virtual bool HasAlpha() const { return m_fHasAlpha; }
+
+    // D2D resource conversion helpers
+    HRESULT CreateD2DPathGeometry(
+        const IShapeData *pShape,
+        Microsoft::WRL::ComPtr<ID2D1PathGeometry> &spGeometry,
+        const D2D1_MATRIX_3X2_F *pWorldToDevice = nullptr,
+        const D2D1_MATRIX_3X2_F *pDeviceToWorld = nullptr,
+        CSnappingFrame *pSnapping = nullptr
+        );
+
+    HRESULT CreateD2DStrokeStyle(
+        const CPlainPen *pPen,
+        Microsoft::WRL::ComPtr<ID2D1StrokeStyle> &spStrokeStyle
+        );
+
+    HRESULT RealizeD2DBrush(
+        CBrushRealizer *pBrushRealizer,
+        BrushContext *pBrushContext,
+        CContextState *pContextState,
+        const D2D1_MATRIX_3X2_F &worldToDevice,
+        Microsoft::WRL::ComPtr<ID2D1Brush> &spOutBrush,
+        bool fUseAltSolidSlot = false
+        );
+
+    HRESULT CreateD2DBrushFromMILBrush(
+        CMILBrush *pMilBrush,
+        CContextState *pContextState,
+        const D2D1_MATRIX_3X2_F &worldToDevice,
+        Microsoft::WRL::ComPtr<ID2D1Brush> &spOutBrush,
+        bool fUseAltSolidSlot = false
+        );
+
+    HRESULT ExtractEffectsFromList(
+        IMILEffectList *pEffectList,
+        const D2D1_MATRIX_3X2_F &worldToDevice,
+        float &flOutAlphaScale,
+        Microsoft::WRL::ComPtr<ID2D1Brush> &spOutOpacityMask
+        );
+
+    HRESULT GetD2DBitmapForSource(
+        IWGXBitmapSource *pSource,
+        Microsoft::WRL::ComPtr<ID2D1Bitmap1> &spOutBitmap,
+        bool fAllowCache = true
+        );
+
+    bool PushContextClip(const CAliasedClip &aliasedClip);
+    void PopContextClip(bool fPushed);
+
+    void ApplyRenderState(const CContextState *pContextState);
+
+    static D2D1_COLOR_F MilColorFToD2D(const MilColorF &c, float alphaScale = 1.0f);
+    static D2D1_MATRIX_3X2_F MatrixToD2D(const CBaseMatrix &m);
+
+protected:
+    struct BitmapCacheEntry
+    {
+        IWGXBitmapSource *pKey;
+        UINT uniqueness;
+        UINT width;
+        UINT height;
+        Microsoft::WRL::ComPtr<ID2D1Bitmap1> spBitmap;
+    };
+
+    DisplayId m_associatedDisplay;
+    bool m_fHasAlpha;
+    bool m_fClearTypeHint;
+    bool m_fInDraw;
+    UINT m_layerDepth;
+    FLOAT m_dpiX;
+    FLOAT m_dpiY;
+
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_spRenderTargetTex;
+    Microsoft::WRL::ComPtr<ID2D1DeviceContext> m_spD2DContext;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> m_spTargetBitmap;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_spReusableSolidBrush;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_spReusableStrokeSolidBrush;
+
+    std::vector<BitmapCacheEntry> m_bitmapCache;
+    std::vector<BYTE> m_uploadScratch;
+};

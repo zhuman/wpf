@@ -1,0 +1,1960 @@
+// Licensed to the .NET Foundation under one or more agreements.
+// The .NET Foundation licenses this file to you under the MIT license.
+// See the LICENSE file in the project root for more information.
+
+#include "precomp.hpp"
+#include "D3D12DeviceManager.h"
+#include "D3D12RenderTargetBase.h"
+#include "D3D12BitmapRenderTarget.h"
+
+using Microsoft::WRL::ComPtr;
+
+namespace
+{
+    inline float Clamp01(float v)
+    {
+        if (!(v > 0.0f)) return 0.0f;
+        if (v >= 1.0f) return 1.0f;
+        return v;
+    }
+
+    // WPF MilColorF channels are linear scRGB; D2D B8G8R8A8_UNORM targets expect sRGB.
+    inline float ScRgbToSRgbChannel(float c)
+    {
+        if (!(c > 0.0f)) return 0.0f;
+        if (c >= 1.0f) return 1.0f;
+        return (c <= 0.0031308f) ? (c * 12.92f) : (1.055f * powf(c, 1.0f / 2.4f) - 0.055f);
+    }
+
+    inline D2D1_POINT_2F SnapPointToWorldSpace(
+        const MilPoint2F &pt,
+        const D2D1_MATRIX_3X2_F *pWorldToDevice,
+        const D2D1_MATRIX_3X2_F *pDeviceToWorld,
+        CSnappingFrame *pSnapping)
+    {
+        if (!pSnapping || !pWorldToDevice || !pDeviceToWorld)
+        {
+            return D2D1::Point2F(pt.X, pt.Y);
+        }
+
+        MilPoint2F dev = {
+            pt.X * pWorldToDevice->m11 + pt.Y * pWorldToDevice->m21 + pWorldToDevice->dx,
+            pt.X * pWorldToDevice->m12 + pt.Y * pWorldToDevice->m22 + pWorldToDevice->dy
+        };
+        pSnapping->SnapPoint(dev);
+        return D2D1::Point2F(
+            dev.X * pDeviceToWorld->m11 + dev.Y * pDeviceToWorld->m21 + pDeviceToWorld->dx,
+            dev.X * pDeviceToWorld->m12 + dev.Y * pDeviceToWorld->m22 + pDeviceToWorld->dy);
+    }
+
+    D2D1_CAP_STYLE ToD2DCapStyle(MilPenCap::Enum cap)
+    {
+        switch (cap)
+        {
+        case MilPenCap::Square:   return D2D1_CAP_STYLE_SQUARE;
+        case MilPenCap::Round:    return D2D1_CAP_STYLE_ROUND;
+        case MilPenCap::Triangle: return D2D1_CAP_STYLE_TRIANGLE;
+        case MilPenCap::Flat:
+        default:                  return D2D1_CAP_STYLE_FLAT;
+        }
+    }
+
+    D2D1_LINE_JOIN ToD2DLineJoin(MilLineJoin::Enum join)
+    {
+        switch (join)
+        {
+        case MilLineJoin::Bevel: return D2D1_LINE_JOIN_BEVEL;
+        case MilLineJoin::Round: return D2D1_LINE_JOIN_ROUND;
+        case MilLineJoin::Miter:
+        default:                 return D2D1_LINE_JOIN_MITER;
+        }
+    }
+
+    D2D1_EXTEND_MODE ToD2DGradientExtendMode(MilGradientWrapMode::Enum wrap)
+    {
+        switch (wrap)
+        {
+        case MilGradientWrapMode::Tile:   return D2D1_EXTEND_MODE_WRAP;
+        case MilGradientWrapMode::Flip:   return D2D1_EXTEND_MODE_MIRROR;
+        case MilGradientWrapMode::Extend:
+        default:                          return D2D1_EXTEND_MODE_CLAMP;
+        }
+    }
+
+    void ToD2DBitmapExtendModes(
+        MilBitmapWrapMode::Enum wrap,
+        D2D1_EXTEND_MODE &extendX,
+        D2D1_EXTEND_MODE &extendY)
+    {
+        switch (wrap)
+        {
+        case MilBitmapWrapMode::Tile:
+            extendX = D2D1_EXTEND_MODE_WRAP;
+            extendY = D2D1_EXTEND_MODE_WRAP;
+            break;
+        case MilBitmapWrapMode::FlipX:
+            extendX = D2D1_EXTEND_MODE_MIRROR;
+            extendY = D2D1_EXTEND_MODE_WRAP;
+            break;
+        case MilBitmapWrapMode::FlipY:
+            extendX = D2D1_EXTEND_MODE_WRAP;
+            extendY = D2D1_EXTEND_MODE_MIRROR;
+            break;
+        case MilBitmapWrapMode::FlipXY:
+            extendX = D2D1_EXTEND_MODE_MIRROR;
+            extendY = D2D1_EXTEND_MODE_MIRROR;
+            break;
+        case MilBitmapWrapMode::Extend:
+        case MilBitmapWrapMode::Border:
+        default:
+            extendX = D2D1_EXTEND_MODE_CLAMP;
+            extendY = D2D1_EXTEND_MODE_CLAMP;
+            break;
+        }
+    }
+
+    D2D1_INTERPOLATION_MODE ToD2DInterpolationMode(MilBitmapInterpolationMode::Enum mode)
+    {
+        switch (mode)
+        {
+        case MilBitmapInterpolationMode::NearestNeighbor:
+            return D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
+        case MilBitmapInterpolationMode::Fant:
+            return D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC;
+        case MilBitmapInterpolationMode::TriLinear:
+        case MilBitmapInterpolationMode::Anisotropic:
+            return D2D1_INTERPOLATION_MODE_ANISOTROPIC;
+        case MilBitmapInterpolationMode::Linear:
+        default:
+            return D2D1_INTERPOLATION_MODE_LINEAR;
+        }
+    }
+
+    D2D1_BITMAP_INTERPOLATION_MODE ToD2DBrushInterpolationMode(MilBitmapInterpolationMode::Enum mode)
+    {
+        return (mode == MilBitmapInterpolationMode::NearestNeighbor)
+            ? D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+            : D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
+    }
+
+    bool InvertMatrix3x2(const D2D1_MATRIX_3X2_F &m, D2D1_MATRIX_3X2_F &inv)
+    {
+        double det = static_cast<double>(m._11) * m._22 - static_cast<double>(m._12) * m._21;
+        if (fabs(det) < 1e-12)
+        {
+            return false;
+        }
+        double invDet = 1.0 / det;
+        inv._11 = static_cast<FLOAT>( m._22 * invDet);
+        inv._12 = static_cast<FLOAT>(-m._12 * invDet);
+        inv._21 = static_cast<FLOAT>(-m._21 * invDet);
+        inv._22 = static_cast<FLOAT>( m._11 * invDet);
+        inv._31 = static_cast<FLOAT>((static_cast<double>(m._21) * m._32 - static_cast<double>(m._22) * m._31) * invDet);
+        inv._32 = static_cast<FLOAT>((static_cast<double>(m._12) * m._31 - static_cast<double>(m._11) * m._32) * invDet);
+        return true;
+    }
+
+    D2D1_MATRIX_3X2_F MultiplyMatrix3x2(const D2D1_MATRIX_3X2_F &a, const D2D1_MATRIX_3X2_F &b)
+    {
+        D2D1_MATRIX_3X2_F r;
+        r._11 = a._11 * b._11 + a._12 * b._21;
+        r._12 = a._11 * b._12 + a._12 * b._22;
+        r._21 = a._21 * b._11 + a._22 * b._21;
+        r._22 = a._21 * b._12 + a._22 * b._22;
+        r._31 = a._31 * b._11 + a._32 * b._21 + b._31;
+        r._32 = a._31 * b._12 + a._32 * b._22 + b._32;
+        return r;
+    }
+}
+
+CD3D12RenderTargetBase::CD3D12RenderTargetBase(DisplayId associatedDisplay)
+    : CBaseRenderTarget()
+    , m_associatedDisplay(associatedDisplay)
+    , m_fHasAlpha(true)
+    , m_fClearTypeHint(false)
+    , m_fInDraw(false)
+    , m_layerDepth(0)
+    , m_dpiX(96.0f)
+    , m_dpiY(96.0f)
+{
+    m_fmtTarget = MilPixelFormat::PBGRA32bpp;
+}
+
+CD3D12RenderTargetBase::~CD3D12RenderTargetBase()
+{
+    ReleaseRenderTargetSurface();
+}
+
+D2D1_COLOR_F CD3D12RenderTargetBase::MilColorFToD2D(const MilColorF &c, float alphaScale)
+{
+    return D2D1::ColorF(
+        ScRgbToSRgbChannel(c.r),
+        ScRgbToSRgbChannel(c.g),
+        ScRgbToSRgbChannel(c.b),
+        Clamp01(c.a * alphaScale));
+}
+
+D2D1_MATRIX_3X2_F CD3D12RenderTargetBase::MatrixToD2D(const CBaseMatrix &m)
+{
+    return D2D1::Matrix3x2F(
+        m.GetM11(), m.GetM12(),
+        m.GetM21(), m.GetM22(),
+        m.GetDx(),  m.GetDy());
+}
+
+HRESULT CD3D12RenderTargetBase::EnsureRenderTargetSurface(
+    UINT width,
+    UINT height,
+    MilPixelFormat::Enum fmtTarget,
+    bool fAllowAlpha)
+{
+    UINT safeW = std::max<UINT>(1u, width);
+    UINT safeH = std::max<UINT>(1u, height);
+
+    if (m_spRenderTargetTex && m_spD2DContext && m_spTargetBitmap &&
+        m_uWidth == safeW && m_uHeight == safeH &&
+        m_fmtTarget == fmtTarget && m_fHasAlpha == fAllowAlpha)
+    {
+        return S_OK;
+    }
+
+    ReleaseRenderTargetSurface();
+
+    CD3D12DeviceManager &mgr = CD3D12DeviceManager::GetInstance();
+    HRESULT hr = mgr.EnsureInitialized(GetWpfRenderBackend());
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    ComPtr<ID3D11Device> spD3D11 = mgr.GetD3D11Device();
+    if (!spD3D11)
+    {
+        return E_UNEXPECTED;
+    }
+
+    D3D11_TEXTURE2D_DESC texDesc = {};
+    texDesc.Width = safeW;
+    texDesc.Height = safeH;
+    texDesc.MipLevels = 1;
+    texDesc.ArraySize = 1;
+    texDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    texDesc.SampleDesc.Count = 1;
+    texDesc.SampleDesc.Quality = 0;
+    texDesc.Usage = D3D11_USAGE_DEFAULT;
+    texDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    texDesc.CPUAccessFlags = 0;
+    texDesc.MiscFlags = 0;
+
+    hr = spD3D11->CreateTexture2D(&texDesc, nullptr, &m_spRenderTargetTex);
+    if (FAILED(hr))
+    {
+        ReleaseRenderTargetSurface();
+        return hr;
+    }
+
+    hr = mgr.CreateD2DDeviceContext(m_spD2DContext);
+    if (FAILED(hr))
+    {
+        ReleaseRenderTargetSurface();
+        return hr;
+    }
+
+    // WPF passes coordinates already in target pixel space via WorldToDevice, so keep D2D at 96 DPI (1 DIP = 1 pixel).
+    m_spD2DContext->SetDpi(96.0f, 96.0f);
+    m_spD2DContext->SetUnitMode(D2D1_UNIT_MODE_PIXELS);
+
+    ComPtr<IDXGISurface> spDxgiSurface;
+    hr = m_spRenderTargetTex.As(&spDxgiSurface);
+    if (FAILED(hr))
+    {
+        ReleaseRenderTargetSurface();
+        return hr;
+    }
+
+    D2D1_BITMAP_PROPERTIES1 bmpProps = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_TARGET,
+        D2D1::PixelFormat(
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            fAllowAlpha ? D2D1_ALPHA_MODE_PREMULTIPLIED : D2D1_ALPHA_MODE_IGNORE),
+        96.0f,
+        96.0f);
+
+    hr = m_spD2DContext->CreateBitmapFromDxgiSurface(spDxgiSurface.Get(), &bmpProps, &m_spTargetBitmap);
+    if (FAILED(hr))
+    {
+        ReleaseRenderTargetSurface();
+        return hr;
+    }
+
+    m_spD2DContext->SetTarget(m_spTargetBitmap.Get());
+    m_spD2DContext->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 1), &m_spReusableSolidBrush);
+    m_spD2DContext->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 1), &m_spReusableStrokeSolidBrush);
+
+    m_uWidth = safeW;
+    m_uHeight = safeH;
+    m_rcBounds = CMILSurfaceRect(0, 0, static_cast<INT>(safeW), static_cast<INT>(safeH), XYWH_Parameters);
+    m_fmtTarget = fmtTarget;
+    m_fHasAlpha = fAllowAlpha;
+    m_fInDraw = false;
+    m_layerDepth = 0;
+
+    return S_OK;
+}
+
+void CD3D12RenderTargetBase::ReleaseRenderTargetSurface()
+{
+    if (m_spD2DContext)
+    {
+        if (m_fInDraw)
+        {
+            while (m_layerDepth > 0)
+            {
+                m_spD2DContext->PopLayer();
+                --m_layerDepth;
+            }
+            m_spD2DContext->EndDraw();
+            m_fInDraw = false;
+        }
+        m_spD2DContext->SetTarget(nullptr);
+    }
+
+    m_bitmapCache.clear();
+    m_spReusableStrokeSolidBrush.Reset();
+    m_spReusableSolidBrush.Reset();
+    m_spTargetBitmap.Reset();
+    m_spD2DContext.Reset();
+    m_spRenderTargetTex.Reset();
+    m_layerDepth = 0;
+    m_fInDraw = false;
+}
+
+HRESULT CD3D12RenderTargetBase::EnsureBeginDraw()
+{
+    if (!m_spD2DContext || !m_spTargetBitmap)
+    {
+        return E_UNEXPECTED;
+    }
+
+    if (!m_fInDraw)
+    {
+        m_spD2DContext->BeginDraw();
+        m_fInDraw = true;
+    }
+
+    return S_OK;
+}
+
+HRESULT CD3D12RenderTargetBase::FlushD2D()
+{
+    if (!m_spD2DContext || !m_fInDraw)
+    {
+        return S_OK;
+    }
+
+    while (m_layerDepth > 0)
+    {
+        m_spD2DContext->PopLayer();
+        --m_layerDepth;
+    }
+
+    HRESULT hr = m_spD2DContext->EndDraw();
+    m_fInDraw = false;
+
+    if (hr == D2DERR_RECREATE_TARGET)
+    {
+        CD3D12DeviceManager::GetInstance().RecoverFromDeviceLost();
+        hr = WGXERR_DISPLAYSTATEINVALID;
+    }
+
+    return hr;
+}
+
+bool CD3D12RenderTargetBase::PushContextClip(const CAliasedClip &aliasedClip)
+{
+    if (aliasedClip.IsNullClip())
+    {
+        return false;
+    }
+
+    CMilRectF rcClip;
+    aliasedClip.GetAsCMilRectF(&rcClip);
+    m_spD2DContext->SetTransform(D2D1::Matrix3x2F::Identity());
+    m_spD2DContext->PushAxisAlignedClip(
+        D2D1::RectF(rcClip.left, rcClip.top, rcClip.right, rcClip.bottom),
+        D2D1_ANTIALIAS_MODE_ALIASED);
+    return true;
+}
+
+void CD3D12RenderTargetBase::PopContextClip(bool fPushed)
+{
+    if (fPushed)
+    {
+        m_spD2DContext->PopAxisAlignedClip();
+    }
+}
+
+void CD3D12RenderTargetBase::ApplyRenderState(const CContextState *pContextState)
+{
+    if (!pContextState || !pContextState->RenderState)
+    {
+        m_spD2DContext->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        m_spD2DContext->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+        return;
+    }
+
+    const CRenderState *rs = pContextState->RenderState;
+
+    D2D1_ANTIALIAS_MODE aaMode =
+        (rs->AntiAliasMode == MilAntiAliasMode::None)
+            ? D2D1_ANTIALIAS_MODE_ALIASED
+            : D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
+    m_spD2DContext->SetAntialiasMode(aaMode);
+
+    D2D1_PRIMITIVE_BLEND blend =
+        (rs->CompositingMode == MilCompositingMode::SourceCopy)
+            ? D2D1_PRIMITIVE_BLEND_COPY
+            : D2D1_PRIMITIVE_BLEND_SOURCE_OVER;
+    m_spD2DContext->SetPrimitiveBlend(blend);
+}
+
+STDMETHODIMP CD3D12RenderTargetBase::Clear(
+    __in_ecount_opt(1) const MilColorF *pColor,
+    __in_ecount_opt(1) const CAliasedClip *pAliasedClip)
+{
+    if (!pColor)
+    {
+        return S_OK;
+    }
+
+    if (pAliasedClip && pAliasedClip->IsEmptyClip())
+    {
+        return S_OK;
+    }
+
+    HRESULT hr = EnsureBeginDraw();
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    bool fClipPushed = false;
+    if (pAliasedClip && !pAliasedClip->IsNullClip())
+    {
+        fClipPushed = PushContextClip(*pAliasedClip);
+    }
+
+    D2D1_COLOR_F clearColor = MilColorFToD2D(*pColor);
+    if (!HasAlpha())
+    {
+        clearColor.a = 1.0f;
+    }
+
+    m_spD2DContext->Clear(clearColor);
+
+    PopContextClip(fClipPushed);
+    OnContentModified();
+    return S_OK;
+}
+
+STDMETHODIMP CD3D12RenderTargetBase::Begin3D(
+    __in_ecount(1) MilRectF const &rcBounds,
+    MilAntiAliasMode::Enum AntiAliasMode,
+    bool fUseZBuffer,
+    FLOAT rZ)
+{
+    UNREFERENCED_PARAMETER(rcBounds);
+    UNREFERENCED_PARAMETER(AntiAliasMode);
+    UNREFERENCED_PARAMETER(fUseZBuffer);
+    UNREFERENCED_PARAMETER(rZ);
+    return S_OK;
+}
+
+STDMETHODIMP CD3D12RenderTargetBase::End3D()
+{
+    return S_OK;
+}
+
+HRESULT CD3D12RenderTargetBase::CreateD2DPathGeometry(
+    const IShapeData *pShape,
+    ComPtr<ID2D1PathGeometry> &spGeometry,
+    const D2D1_MATRIX_3X2_F *pWorldToDevice,
+    const D2D1_MATRIX_3X2_F *pDeviceToWorld,
+    CSnappingFrame *pSnapping)
+{
+    if (!pShape)
+    {
+        return E_INVALIDARG;
+    }
+
+    ComPtr<ID2D1Factory1> spFactory = CD3D12DeviceManager::GetInstance().GetD2DFactory();
+    if (!spFactory)
+    {
+        return E_UNEXPECTED;
+    }
+
+    HRESULT hr = spFactory->CreatePathGeometry(&spGeometry);
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    ComPtr<ID2D1GeometrySink> spSink;
+    hr = spGeometry->Open(&spSink);
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    spSink->SetFillMode(
+        (pShape->GetFillMode() == MilFillMode::Winding)
+            ? D2D1_FILL_MODE_WINDING
+            : D2D1_FILL_MODE_ALTERNATE);
+
+    UINT figureCount = pShape->GetFigureCount();
+    for (UINT i = 0; i < figureCount; ++i)
+    {
+        const IFigureData &fig = pShape->GetFigure(i);
+        if (fig.IsEmpty())
+        {
+            continue;
+        }
+
+        const MilPoint2F &ptStart = fig.GetStartPoint();
+        spSink->BeginFigure(
+            SnapPointToWorldSpace(ptStart, pWorldToDevice, pDeviceToWorld, pSnapping),
+            fig.IsFillable() ? D2D1_FIGURE_BEGIN_FILLED : D2D1_FIGURE_BEGIN_HOLLOW);
+
+        bool fHasGaps = fig.HasGaps();
+        if (fig.SetToFirstSegment())
+        {
+            do
+            {
+                D2D1_PATH_SEGMENT segFlags = D2D1_PATH_SEGMENT_NONE;
+                if (fHasGaps && fig.IsAtAGap())
+                {
+                    segFlags = static_cast<D2D1_PATH_SEGMENT>(segFlags | D2D1_PATH_SEGMENT_FORCE_UNSTROKED);
+                }
+                if (fig.IsAtASmoothJoin())
+                {
+                    segFlags = static_cast<D2D1_PATH_SEGMENT>(segFlags | D2D1_PATH_SEGMENT_FORCE_ROUND_LINE_JOIN);
+                }
+                spSink->SetSegmentFlags(segFlags);
+
+                BYTE bType = 0;
+                const MilPoint2F *pts = nullptr;
+                fig.GetCurrentSegment(bType, pts);
+
+                if (bType == MilCoreSeg::TypeLine)
+                {
+                    spSink->AddLine(SnapPointToWorldSpace(pts[0], pWorldToDevice, pDeviceToWorld, pSnapping));
+                }
+                else if (bType == MilCoreSeg::TypeBezier)
+                {
+                    spSink->AddBezier(D2D1::BezierSegment(
+                        SnapPointToWorldSpace(pts[0], pWorldToDevice, pDeviceToWorld, pSnapping),
+                        SnapPointToWorldSpace(pts[1], pWorldToDevice, pDeviceToWorld, pSnapping),
+                        SnapPointToWorldSpace(pts[2], pWorldToDevice, pDeviceToWorld, pSnapping)));
+                }
+            }
+            while (fig.SetToNextSegment());
+        }
+
+        spSink->EndFigure(fig.IsClosed() ? D2D1_FIGURE_END_CLOSED : D2D1_FIGURE_END_OPEN);
+    }
+
+    return spSink->Close();
+}
+
+HRESULT CD3D12RenderTargetBase::CreateD2DStrokeStyle(
+    const CPlainPen *pPen,
+    ComPtr<ID2D1StrokeStyle> &spStrokeStyle)
+{
+    if (!pPen)
+    {
+        return E_INVALIDARG;
+    }
+
+    ComPtr<ID2D1Factory1> spFactory = CD3D12DeviceManager::GetInstance().GetD2DFactory();
+    if (!spFactory)
+    {
+        return E_UNEXPECTED;
+    }
+
+    D2D1_STROKE_STYLE_PROPERTIES props = D2D1::StrokeStyleProperties(
+        ToD2DCapStyle(pPen->GetStartCap()),
+        ToD2DCapStyle(pPen->GetEndCap()),
+        ToD2DCapStyle(pPen->GetDashCap()),
+        ToD2DLineJoin(pPen->GetJoin()),
+        pPen->GetMiterLimit(),
+        D2D1_DASH_STYLE_SOLID,
+        pPen->GetDashOffset());
+
+    UINT dashCount = pPen->GetDashCount();
+    if (dashCount > 0)
+    {
+        props.dashStyle = D2D1_DASH_STYLE_CUSTOM;
+        std::vector<FLOAT> dashes(dashCount);
+        for (UINT i = 0; i < dashCount; ++i)
+        {
+            dashes[i] = pPen->GetDash(i);
+        }
+        return spFactory->CreateStrokeStyle(props, dashes.data(), dashCount, &spStrokeStyle);
+    }
+
+    return spFactory->CreateStrokeStyle(props, nullptr, 0, &spStrokeStyle);
+}
+
+HRESULT CD3D12RenderTargetBase::GetD2DBitmapForSource(
+    IWGXBitmapSource *pSource,
+    ComPtr<ID2D1Bitmap1> &spOutBitmap,
+    bool fAllowCache)
+{
+    if (!pSource || !m_spD2DContext)
+    {
+        return E_INVALIDARG;
+    }
+
+    // Fast path: zero-copy GPU texture sharing when source is a CD3D12BitmapRenderTarget's bitmap
+    ComPtr<ID3D12BackedBitmap> spBacked;
+    if (SUCCEEDED(pSource->QueryInterface(__uuidof(ID3D12BackedBitmap), &spBacked)))
+    {
+        spBacked->FlushSourceRenderTarget();
+        if (SUCCEEDED(spBacked->GetD2DBitmapForContext(m_spD2DContext.Get(), &spOutBitmap)) && spOutBitmap)
+        {
+            return S_OK;
+        }
+    }
+
+    UINT w = 0, h = 0;
+    HRESULT hr = pSource->GetSize(&w, &h);
+    if (FAILED(hr) || w == 0 || h == 0)
+    {
+        return FAILED(hr) ? hr : E_INVALIDARG;
+    }
+
+    // Check small per-RT bitmap cache keyed by source pointer + uniqueness token
+    UINT uniqueness = 0;
+    bool hasUniqueness = false;
+    ComPtr<IMILResourceCache> spResCache;
+    if (SUCCEEDED(pSource->QueryInterface(IID_IMILResourceCache, &spResCache)))
+    {
+        spResCache->GetUniquenessToken(&uniqueness);
+        hasUniqueness = true;
+    }
+
+    if (fAllowCache && hasUniqueness)
+    {
+        for (size_t i = 0; i < m_bitmapCache.size(); ++i)
+        {
+            if (m_bitmapCache[i].pKey == pSource &&
+                m_bitmapCache[i].uniqueness == uniqueness &&
+                m_bitmapCache[i].width == w &&
+                m_bitmapCache[i].height == h)
+            {
+                spOutBitmap = m_bitmapCache[i].spBitmap;
+                return S_OK;
+            }
+        }
+    }
+
+    MilPixelFormat::Enum fmt = MilPixelFormat::Undefined;
+    hr = pSource->GetPixelFormat(&fmt);
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    const UINT stride = w * 4;
+    const size_t totalBytes = static_cast<size_t>(stride) * h;
+    if (m_uploadScratch.size() < totalBytes)
+    {
+        m_uploadScratch.resize(totalBytes);
+    }
+
+    D2D1_ALPHA_MODE alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+    WICRect rcFull = { 0, 0, static_cast<INT>(w), static_cast<INT>(h) };
+
+    if (fmt == MilPixelFormat::PBGRA32bpp)
+    {
+        hr = pSource->CopyPixels(&rcFull, stride, static_cast<UINT>(totalBytes), m_uploadScratch.data());
+        alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+    }
+    else if (fmt == MilPixelFormat::BGR32bpp)
+    {
+        hr = pSource->CopyPixels(&rcFull, stride, static_cast<UINT>(totalBytes), m_uploadScratch.data());
+        alphaMode = D2D1_ALPHA_MODE_IGNORE;
+    }
+    else if (fmt == MilPixelFormat::BGRA32bpp)
+    {
+        hr = pSource->CopyPixels(&rcFull, stride, static_cast<UINT>(totalBytes), m_uploadScratch.data());
+        if (SUCCEEDED(hr))
+        {
+            BYTE *p = m_uploadScratch.data();
+            for (size_t i = 0; i < totalBytes; i += 4)
+            {
+                UINT a = p[i + 3];
+                if (a < 255)
+                {
+                    p[i + 0] = static_cast<BYTE>((p[i + 0] * a + 127) / 255);
+                    p[i + 1] = static_cast<BYTE>((p[i + 1] * a + 127) / 255);
+                    p[i + 2] = static_cast<BYTE>((p[i + 2] * a + 127) / 255);
+                }
+            }
+        }
+        alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+    }
+    else
+    {
+        // Generic WIC conversion path for BGR24, RGB24, Gray8, indexed, high-bit-depth formats, etc.
+        IWICBitmapSource *pWicSrc = nullptr;
+        IWICImagingFactory *pWicFactory = nullptr;
+        IWICFormatConverter *pConverter = nullptr;
+
+        hr = WrapInClosestBitmapInterface(pSource, &pWicSrc);
+        if (SUCCEEDED(hr))
+        {
+            hr = CoCreateInstance(
+                CLSID_WICImagingFactory,
+                nullptr,
+                CLSCTX_INPROC_SERVER,
+                IID_IWICImagingFactory,
+                reinterpret_cast<void **>(&pWicFactory));
+        }
+        if (SUCCEEDED(hr))
+        {
+            hr = pWicFactory->CreateFormatConverter(&pConverter);
+        }
+        if (SUCCEEDED(hr))
+        {
+            hr = pConverter->Initialize(
+                pWicSrc,
+                GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                nullptr,
+                0.0,
+                WICBitmapPaletteTypeCustom);
+        }
+        if (SUCCEEDED(hr))
+        {
+            hr = pConverter->CopyPixels(&rcFull, stride, static_cast<UINT>(totalBytes), m_uploadScratch.data());
+        }
+
+        ReleaseInterfaceNoNULL(pConverter);
+        ReleaseInterfaceNoNULL(pWicFactory);
+        ReleaseInterfaceNoNULL(pWicSrc);
+        alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+    }
+
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_NONE,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode),
+        96.0f,
+        96.0f);
+
+    hr = m_spD2DContext->CreateBitmap(
+        D2D1::SizeU(w, h),
+        m_uploadScratch.data(),
+        stride,
+        &props,
+        &spOutBitmap);
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    if (fAllowCache && hasUniqueness)
+    {
+        // Keep cache bounded to 64 entries per render target
+        for (size_t i = 0; i < m_bitmapCache.size(); ++i)
+        {
+            if (m_bitmapCache[i].pKey == pSource)
+            {
+                m_bitmapCache[i].uniqueness = uniqueness;
+                m_bitmapCache[i].width = w;
+                m_bitmapCache[i].height = h;
+                m_bitmapCache[i].spBitmap = spOutBitmap;
+                return S_OK;
+            }
+        }
+        if (m_bitmapCache.size() >= 64)
+        {
+            m_bitmapCache.erase(m_bitmapCache.begin());
+        }
+        m_bitmapCache.push_back({ pSource, uniqueness, w, h, spOutBitmap });
+    }
+
+    return S_OK;
+}
+
+HRESULT CD3D12RenderTargetBase::CreateD2DBrushFromMILBrush(
+    CMILBrush *pMilBrush,
+    CContextState *pContextState,
+    const D2D1_MATRIX_3X2_F &worldToDevice,
+    ComPtr<ID2D1Brush> &spOutBrush,
+    bool fUseAltSolidSlot)
+{
+    if (!pMilBrush || !m_spD2DContext)
+    {
+        return E_INVALIDARG;
+    }
+
+    switch (pMilBrush->GetType())
+    {
+    case BrushSolid:
+    {
+        auto *pSolid = static_cast<CMILBrushSolid *>(pMilBrush);
+        D2D1_COLOR_F col = MilColorFToD2D(pSolid->m_SolidColor);
+        ComPtr<ID2D1SolidColorBrush> &spSlot = fUseAltSolidSlot ? m_spReusableStrokeSolidBrush : m_spReusableSolidBrush;
+        if (spSlot)
+        {
+            spSlot->SetColor(col);
+            spSlot->SetOpacity(1.0f);
+            spOutBrush = spSlot;
+            return S_OK;
+        }
+        ComPtr<ID2D1SolidColorBrush> spSolid;
+        HRESULT hr = m_spD2DContext->CreateSolidColorBrush(col, &spSolid);
+        if (SUCCEEDED(hr))
+        {
+            spOutBrush = spSolid;
+        }
+        return hr;
+    }
+
+    case BrushGradientLinear:
+    case BrushGradientRadial:
+    {
+        auto *pGrad = static_cast<CMILBrushGradient *>(pMilBrush);
+        CGradientColorData *pColorData = pGrad->GetColorData();
+        UINT count = pColorData ? pColorData->GetCount() : 0;
+        if (count == 0)
+        {
+            ComPtr<ID2D1SolidColorBrush> spEmpty;
+            HRESULT hr = m_spD2DContext->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 0), &spEmpty);
+            if (SUCCEEDED(hr)) spOutBrush = spEmpty;
+            return hr;
+        }
+
+        const MilColorF *colors = pColorData->GetColorsPtr();
+        const FLOAT *positions = pColorData->GetPositionsPtr();
+        bool isLinearGamma = (pGrad->GetColorInterpolationMode() == MilColorInterpolationMode::ScRgbLinearInterpolation);
+
+        std::vector<D2D1_GRADIENT_STOP> stops(count);
+        for (UINT i = 0; i < count; ++i)
+        {
+            stops[i].position = positions[i];
+            stops[i].color = isLinearGamma
+                ? D2D1::ColorF(Clamp01(colors[i].r), Clamp01(colors[i].g), Clamp01(colors[i].b), Clamp01(colors[i].a))
+                : MilColorFToD2D(colors[i]);
+        }
+
+        ComPtr<ID2D1GradientStopCollection> spStops;
+        HRESULT hr = m_spD2DContext->CreateGradientStopCollection(
+            stops.data(),
+            count,
+            isLinearGamma ? D2D1_GAMMA_1_0 : D2D1_GAMMA_2_2,
+            ToD2DGradientExtendMode(pGrad->GetWrapMode()),
+            &spStops);
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+
+        MilPoint2F p0 = {}, p1 = {}, p2 = {};
+        pGrad->GetEndPoints(&p0, &p1, &p2);
+
+        // Affine basis mapping unit gradient space: (0,0)->p0, (1,0)->p1, (0,1)->p2
+        D2D1_MATRIX_3X2_F basis = D2D1::Matrix3x2F(
+            p1.X - p0.X, p1.Y - p0.Y,
+            p2.X - p0.X, p2.Y - p0.Y,
+            p0.X,        p0.Y);
+
+        if (pMilBrush->GetType() == BrushGradientLinear)
+        {
+            ComPtr<ID2D1LinearGradientBrush> spLin;
+            // If basis is degenerate in the perpendicular axis, fall back to direct start->end
+            double det = static_cast<double>(basis._11) * basis._22 - static_cast<double>(basis._12) * basis._21;
+            if (fabs(det) > 1e-9)
+            {
+                hr = m_spD2DContext->CreateLinearGradientBrush(
+                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(0.0f, 0.0f), D2D1::Point2F(1.0f, 0.0f)),
+                    D2D1::BrushProperties(1.0f, basis),
+                    spStops.Get(),
+                    &spLin);
+            }
+            else
+            {
+                hr = m_spD2DContext->CreateLinearGradientBrush(
+                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(p0.X, p0.Y), D2D1::Point2F(p1.X, p1.Y)),
+                    spStops.Get(),
+                    &spLin);
+            }
+            if (SUCCEEDED(hr)) spOutBrush = spLin;
+            return hr;
+        }
+        else
+        {
+            auto *pRadial = static_cast<CMILBrushRadialGradient *>(pMilBrush);
+            D2D1_POINT_2F originOffset = D2D1::Point2F(0.0f, 0.0f);
+            if (pRadial->HasSeparateOriginFromCenter())
+            {
+                const MilPoint2F &orig = pRadial->GetGradientOrigin();
+                D2D1_MATRIX_3X2_F invBasis;
+                if (InvertMatrix3x2(basis, invBasis))
+                {
+                    float dx = orig.X - p0.X;
+                    float dy = orig.Y - p0.Y;
+                    originOffset.x = dx * invBasis._11 + dy * invBasis._21;
+                    originOffset.y = dx * invBasis._12 + dy * invBasis._22;
+                }
+            }
+
+            ComPtr<ID2D1RadialGradientBrush> spRad;
+            hr = m_spD2DContext->CreateRadialGradientBrush(
+                D2D1::RadialGradientBrushProperties(D2D1::Point2F(0.0f, 0.0f), originOffset, 1.0f, 1.0f),
+                D2D1::BrushProperties(1.0f, basis),
+                spStops.Get(),
+                &spRad);
+            if (SUCCEEDED(hr)) spOutBrush = spRad;
+            return hr;
+        }
+    }
+
+    case BrushBitmap:
+    {
+        auto *pBmpBrush = static_cast<CMILBrushBitmap *>(pMilBrush);
+        IWGXBitmapSource *pTex = pBmpBrush->GetTextureNoAddRef();
+        if (!pTex)
+        {
+            return S_FALSE;
+        }
+
+        ComPtr<ID2D1Bitmap1> spD2DBmp;
+        HRESULT hr = GetD2DBitmapForSource(pTex, spD2DBmp);
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+
+        D2D1_EXTEND_MODE extX = D2D1_EXTEND_MODE_CLAMP;
+        D2D1_EXTEND_MODE extY = D2D1_EXTEND_MODE_CLAMP;
+        ToD2DBitmapExtendModes(pBmpBrush->GetWrapMode(), extX, extY);
+
+        D2D1_BITMAP_INTERPOLATION_MODE interpMode = D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
+        if (pContextState && pContextState->RenderState)
+        {
+            interpMode = ToD2DBrushInterpolationMode(pContextState->RenderState->InterpolationMode);
+        }
+
+        D2D1_MATRIX_3X2_F brushTransform = D2D1::Matrix3x2F::Identity();
+        if (pContextState)
+        {
+            CMatrix<CoordinateSpace::RealizationSampling, CoordinateSpace::Device> matBitmapToDevice;
+            pBmpBrush->GetBitmapToSampleSpaceTransform(
+                ReinterpretLocalRenderingAsBaseSampling(pContextState->WorldToDevice),
+                matBitmapToDevice);
+
+            D2D1_MATRIX_3X2_F d2dBmpToDevice = MatrixToD2D(matBitmapToDevice);
+            D2D1_MATRIX_3X2_F invWorldToDevice;
+            if (InvertMatrix3x2(worldToDevice, invWorldToDevice))
+            {
+                brushTransform = MultiplyMatrix3x2(d2dBmpToDevice, invWorldToDevice);
+            }
+            else
+            {
+                brushTransform = d2dBmpToDevice;
+            }
+        }
+
+        ComPtr<ID2D1BitmapBrush> spBmpD2D;
+        hr = m_spD2DContext->CreateBitmapBrush(
+            spD2DBmp.Get(),
+            D2D1::BitmapBrushProperties(extX, extY, interpMode),
+            D2D1::BrushProperties(Clamp01(pBmpBrush->GetOpacity()), brushTransform),
+            &spBmpD2D);
+        if (SUCCEEDED(hr))
+        {
+            spOutBrush = spBmpD2D;
+        }
+        return hr;
+    }
+
+    default:
+        return S_FALSE;
+    }
+}
+
+HRESULT CD3D12RenderTargetBase::RealizeD2DBrush(
+    CBrushRealizer *pBrushRealizer,
+    BrushContext *pBrushContext,
+    CContextState *pContextState,
+    const D2D1_MATRIX_3X2_F &worldToDevice,
+    ComPtr<ID2D1Brush> &spOutBrush,
+    bool fUseAltSolidSlot)
+{
+    if (!pBrushRealizer)
+    {
+        return S_FALSE;
+    }
+
+    HRESULT hr = pBrushRealizer->EnsureRealization(
+        CMILResourceCache::SwRealizationCacheIndex,
+        m_associatedDisplay,
+        pBrushContext,
+        pContextState,
+        this);
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    CMILBrush *pMilBrush = pBrushRealizer->GetRealizedBrushNoRef(false);
+    if (!pMilBrush)
+    {
+        return S_FALSE;
+    }
+
+    return CreateD2DBrushFromMILBrush(pMilBrush, pContextState, worldToDevice, spOutBrush, fUseAltSolidSlot);
+}
+
+HRESULT CD3D12RenderTargetBase::ExtractEffectsFromList(
+    IMILEffectList *pEffectList,
+    const D2D1_MATRIX_3X2_F &worldToDevice,
+    float &flOutAlphaScale,
+    ComPtr<ID2D1Brush> &spOutOpacityMask)
+{
+    flOutAlphaScale = 1.0f;
+    spOutOpacityMask.Reset();
+
+    if (!pEffectList || !m_spD2DContext)
+    {
+        return S_OK;
+    }
+
+    UINT count = 0;
+    HRESULT hr = pEffectList->GetCount(&count);
+    if (FAILED(hr) || count == 0)
+    {
+        return hr;
+    }
+
+    for (UINT i = 0; i < count; ++i)
+    {
+        CLSID clsid = {};
+        UINT cbSize = 0;
+        UINT cResources = 0;
+        hr = pEffectList->GetCLSID(i, &clsid);
+        if (FAILED(hr)) return hr;
+        hr = pEffectList->GetParameterSize(i, &cbSize);
+        if (FAILED(hr)) return hr;
+        hr = pEffectList->GetResourceCount(i, &cResources);
+        if (FAILED(hr)) return hr;
+
+        if (clsid == CLSID_MILEffectAlphaScale && cbSize == sizeof(AlphaScaleParams) && cResources == 0)
+        {
+            AlphaScaleParams alphaScale = {};
+            hr = pEffectList->GetParameters(i, cbSize, &alphaScale);
+            if (FAILED(hr)) return hr;
+            flOutAlphaScale *= Clamp01(alphaScale.scale);
+        }
+        else if (clsid == CLSID_MILEffectAlphaMask && cbSize == sizeof(AlphaMaskParams) && cResources == 1)
+        {
+            AlphaMaskParams alphaMask = {};
+            hr = pEffectList->GetParameters(i, cbSize, &alphaMask);
+            if (FAILED(hr)) return hr;
+
+            IUnknown *pUnk = nullptr;
+            hr = pEffectList->GetResources(i, 1, &pUnk);
+            if (FAILED(hr) || !pUnk) return hr;
+
+            ComPtr<IWGXBitmapSource> spMaskSrc;
+            hr = pUnk->QueryInterface(IID_IWGXBitmapSource, &spMaskSrc);
+            pUnk->Release();
+            if (FAILED(hr) || !spMaskSrc) return hr;
+
+            ComPtr<ID2D1Bitmap1> spMaskBmp;
+            hr = GetD2DBitmapForSource(spMaskSrc.Get(), spMaskBmp);
+            if (FAILED(hr) || !spMaskBmp) return hr;
+
+            D2D1_MATRIX_3X2_F maskToDevice = MultiplyMatrix3x2(
+                MatrixToD2D(alphaMask.matTransform),
+                worldToDevice);
+
+            ComPtr<ID2D1BitmapBrush> spMaskBrush;
+            hr = m_spD2DContext->CreateBitmapBrush(
+                spMaskBmp.Get(),
+                D2D1::BitmapBrushProperties(
+                    D2D1_EXTEND_MODE_CLAMP,
+                    D2D1_EXTEND_MODE_CLAMP,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR),
+                D2D1::BrushProperties(1.0f, maskToDevice),
+                &spMaskBrush);
+            if (FAILED(hr)) return hr;
+
+            spOutOpacityMask = spMaskBrush;
+        }
+    }
+
+    return S_OK;
+}
+
+STDMETHODIMP CD3D12RenderTargetBase::DrawPath(
+    __inout_ecount(1) CContextState *pContextState,
+    __inout_ecount_opt(1) BrushContext *pBrushContext,
+    __inout_ecount(1) IShapeData *pPath,
+    __inout_ecount_opt(1) CPlainPen *pPen,
+    __inout_ecount_opt(1) CBrushRealizer *pStrokeBrush,
+    __inout_ecount_opt(1) CBrushRealizer *pFillBrush)
+{
+    if (!pContextState || !pPath)
+    {
+        return E_INVALIDARG;
+    }
+
+    if (pContextState->AliasedClip.IsEmptyClip())
+    {
+        return S_OK;
+    }
+
+    if (!pFillBrush && !(pPen && pStrokeBrush))
+    {
+        return S_OK;
+    }
+
+    HRESULT hr = EnsureBeginDraw();
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    D2D1_MATRIX_3X2_F worldToDevice = MatrixToD2D(pContextState->WorldToDevice);
+
+    // Realize brushes and any attached brush effects (OpacityMask / AlphaScale) BEFORE pushing clip
+    ComPtr<ID2D1Brush> spFillD2D;
+    float flFillAlpha = 1.0f;
+    ComPtr<ID2D1Brush> spFillMask;
+    if (pFillBrush)
+    {
+        hr = RealizeD2DBrush(pFillBrush, pBrushContext, pContextState, worldToDevice, spFillD2D, false);
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+        if (spFillD2D)
+        {
+            IMILEffectList *pFillEffects = nullptr;
+            hr = pFillBrush->GetRealizedEffectsNoRef(&pFillEffects);
+            if (SUCCEEDED(hr) && pFillEffects)
+            {
+                hr = ExtractEffectsFromList(pFillEffects, worldToDevice, flFillAlpha, spFillMask);
+            }
+            if (FAILED(hr))
+            {
+                return hr;
+            }
+            if (!spFillMask && flFillAlpha < 1.0f)
+            {
+                spFillD2D->SetOpacity(spFillD2D->GetOpacity() * flFillAlpha);
+            }
+        }
+    }
+
+    ComPtr<ID2D1Brush> spStrokeD2D;
+    ComPtr<ID2D1StrokeStyle> spStrokeStyle;
+    float flStrokeAlpha = 1.0f;
+    ComPtr<ID2D1Brush> spStrokeMask;
+    if (pPen && pStrokeBrush)
+    {
+        hr = RealizeD2DBrush(pStrokeBrush, pBrushContext, pContextState, worldToDevice, spStrokeD2D, true);
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+        if (spStrokeD2D)
+        {
+            IMILEffectList *pStrokeEffects = nullptr;
+            hr = pStrokeBrush->GetRealizedEffectsNoRef(&pStrokeEffects);
+            if (SUCCEEDED(hr) && pStrokeEffects)
+            {
+                hr = ExtractEffectsFromList(pStrokeEffects, worldToDevice, flStrokeAlpha, spStrokeMask);
+            }
+            if (FAILED(hr))
+            {
+                return hr;
+            }
+            if (!spStrokeMask && flStrokeAlpha < 1.0f)
+            {
+                spStrokeD2D->SetOpacity(spStrokeD2D->GetOpacity() * flStrokeAlpha);
+            }
+
+            // Only allocate a stroke style when non-default caps/joins/dashes are used
+            bool needsStyle =
+                pPen->GetDashCount() > 0 ||
+                pPen->GetStartCap() != MilPenCap::Flat ||
+                pPen->GetEndCap() != MilPenCap::Flat ||
+                pPen->GetDashCap() != MilPenCap::Flat ||
+                pPen->GetJoin() != MilLineJoin::Miter ||
+                fabsf(pPen->GetMiterLimit() - 10.0f) > 1e-4f;
+            if (needsStyle)
+            {
+                hr = CreateD2DStrokeStyle(pPen, spStrokeStyle);
+                if (FAILED(hr))
+                {
+                    return hr;
+                }
+            }
+        }
+    }
+
+    if (!spFillD2D && !spStrokeD2D)
+    {
+        return S_OK;
+    }
+
+    // Apply WPF GuidelineSet / SnapsToDevicePixels snapping when active
+    CSnappingFrame *pSnapping = pContextState->m_pSnappingStack;
+    D2D1_MATRIX_3X2_F deviceToWorld = D2D1::Matrix3x2F::Identity();
+    const D2D1_MATRIX_3X2_F *pW2DForSnap = nullptr;
+    const D2D1_MATRIX_3X2_F *pD2WForSnap = nullptr;
+    if (pSnapping && !pSnapping->IsEmpty() && InvertMatrix3x2(worldToDevice, deviceToWorld))
+    {
+        pW2DForSnap = &worldToDevice;
+        pD2WForSnap = &deviceToWorld;
+    }
+    else
+    {
+        pSnapping = nullptr;
+    }
+
+    bool fClipPushed = PushContextClip(pContextState->AliasedClip);
+    ApplyRenderState(pContextState);
+
+    auto drawFill = [&](auto &&drawFn)
+    {
+        if (spFillMask)
+        {
+            m_spD2DContext->SetTransform(D2D1::Matrix3x2F::Identity());
+            m_spD2DContext->PushLayer(
+                D2D1::LayerParameters1(
+                    D2D1::InfiniteRect(),
+                    nullptr,
+                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    D2D1::IdentityMatrix(),
+                    flFillAlpha,
+                    spFillMask.Get(),
+                    D2D1_LAYER_OPTIONS1_NONE),
+                nullptr);
+            m_spD2DContext->SetTransform(worldToDevice);
+            drawFn();
+            m_spD2DContext->PopLayer();
+        }
+        else
+        {
+            m_spD2DContext->SetTransform(worldToDevice);
+            drawFn();
+        }
+    };
+
+    auto drawStroke = [&](auto &&drawFn)
+    {
+        if (spStrokeMask)
+        {
+            m_spD2DContext->SetTransform(D2D1::Matrix3x2F::Identity());
+            m_spD2DContext->PushLayer(
+                D2D1::LayerParameters1(
+                    D2D1::InfiniteRect(),
+                    nullptr,
+                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    D2D1::IdentityMatrix(),
+                    flStrokeAlpha,
+                    spStrokeMask.Get(),
+                    D2D1_LAYER_OPTIONS1_NONE),
+                nullptr);
+            m_spD2DContext->SetTransform(worldToDevice);
+            drawFn();
+            m_spD2DContext->PopLayer();
+        }
+        else
+        {
+            m_spD2DContext->SetTransform(worldToDevice);
+            drawFn();
+        }
+    };
+
+    // Fast path for single axis-aligned rectangles (zero ID2D1PathGeometry allocation)
+    if (pPath->GetFigureCount() == 1 && pPath->GetFigure(0).IsAxisAlignedRectangle())
+    {
+        const IFigureData &fig = pPath->GetFigure(0);
+        MilRectF rc = {};
+        fig.GetAsWellOrderedRectangle(rc);
+        D2D1_POINT_2F p0 = SnapPointToWorldSpace({ rc.left, rc.top }, pW2DForSnap, pD2WForSnap, pSnapping);
+        D2D1_POINT_2F p1 = SnapPointToWorldSpace({ rc.right, rc.bottom }, pW2DForSnap, pD2WForSnap, pSnapping);
+        D2D1_RECT_F d2dRect = D2D1::RectF(p0.x, p0.y, p1.x, p1.y);
+
+        if (spFillD2D && fig.IsFillable())
+        {
+            drawFill([&]() { m_spD2DContext->FillRectangle(d2dRect, spFillD2D.Get()); });
+        }
+        if (spStrokeD2D && fig.IsClosed() && !fig.HasGaps())
+        {
+            drawStroke([&]() { m_spD2DContext->DrawRectangle(d2dRect, spStrokeD2D.Get(), pPen->GetWidth(), spStrokeStyle.Get()); });
+        }
+        else if (spStrokeD2D)
+        {
+            ComPtr<ID2D1PathGeometry> spGeom;
+            if (SUCCEEDED(CreateD2DPathGeometry(pPath, spGeom, pW2DForSnap, pD2WForSnap, pSnapping)))
+            {
+                drawStroke([&]() { m_spD2DContext->DrawGeometry(spGeom.Get(), spStrokeD2D.Get(), pPen->GetWidth(), spStrokeStyle.Get()); });
+            }
+        }
+    }
+    else
+    {
+        ComPtr<ID2D1PathGeometry> spGeom;
+        hr = CreateD2DPathGeometry(pPath, spGeom, pW2DForSnap, pD2WForSnap, pSnapping);
+        if (SUCCEEDED(hr) && spGeom)
+        {
+            if (spFillD2D)
+            {
+                drawFill([&]() { m_spD2DContext->FillGeometry(spGeom.Get(), spFillD2D.Get()); });
+            }
+            if (spStrokeD2D)
+            {
+                drawStroke([&]() { m_spD2DContext->DrawGeometry(spGeom.Get(), spStrokeD2D.Get(), pPen->GetWidth(), spStrokeStyle.Get()); });
+            }
+        }
+    }
+
+    PopContextClip(fClipPushed);
+    OnContentModified();
+    return hr;
+}
+
+STDMETHODIMP CD3D12RenderTargetBase::DrawInfinitePath(
+    __inout_ecount(1) CContextState *pContextState,
+    __inout_ecount(1) BrushContext *pBrushContext,
+    __inout_ecount(1) CBrushRealizer *pFillBrush)
+{
+    if (!pContextState || !pFillBrush)
+    {
+        return E_INVALIDARG;
+    }
+
+    if (pContextState->AliasedClip.IsEmptyClip())
+    {
+        return S_OK;
+    }
+
+    HRESULT hr = EnsureBeginDraw();
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    D2D1_MATRIX_3X2_F worldToDevice = MatrixToD2D(pContextState->WorldToDevice);
+    ComPtr<ID2D1Brush> spFillD2D;
+    hr = RealizeD2DBrush(pFillBrush, pBrushContext, pContextState, worldToDevice, spFillD2D);
+    if (FAILED(hr) || !spFillD2D)
+    {
+        return hr;
+    }
+
+    float flAlpha = 1.0f;
+    ComPtr<ID2D1Brush> spMask;
+    {
+        IMILEffectList *pEffects = nullptr;
+        hr = pFillBrush->GetRealizedEffectsNoRef(&pEffects);
+        if (SUCCEEDED(hr) && pEffects)
+        {
+            hr = ExtractEffectsFromList(pEffects, worldToDevice, flAlpha, spMask);
+        }
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+    }
+    if (!spMask && flAlpha < 1.0f)
+    {
+        spFillD2D->SetOpacity(spFillD2D->GetOpacity() * flAlpha);
+    }
+
+    bool fClipPushed = PushContextClip(pContextState->AliasedClip);
+    ApplyRenderState(pContextState);
+
+    // Fill the entire target bounds in device space; transform brush by WorldToDevice so patterns stay aligned.
+    D2D1_MATRIX_3X2_F existingBrushXform;
+    spFillD2D->GetTransform(&existingBrushXform);
+    spFillD2D->SetTransform(MultiplyMatrix3x2(existingBrushXform, worldToDevice));
+
+    m_spD2DContext->SetTransform(D2D1::Matrix3x2F::Identity());
+    if (spMask)
+    {
+        m_spD2DContext->PushLayer(
+            D2D1::LayerParameters1(
+                D2D1::InfiniteRect(),
+                nullptr,
+                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                D2D1::IdentityMatrix(),
+                flAlpha,
+                spMask.Get(),
+                D2D1_LAYER_OPTIONS1_NONE),
+            nullptr);
+        m_spD2DContext->FillRectangle(
+            D2D1::RectF(0.0f, 0.0f, static_cast<FLOAT>(m_uWidth), static_cast<FLOAT>(m_uHeight)),
+            spFillD2D.Get());
+        m_spD2DContext->PopLayer();
+    }
+    else
+    {
+        m_spD2DContext->FillRectangle(
+            D2D1::RectF(0.0f, 0.0f, static_cast<FLOAT>(m_uWidth), static_cast<FLOAT>(m_uHeight)),
+            spFillD2D.Get());
+    }
+
+    spFillD2D->SetTransform(existingBrushXform);
+
+    PopContextClip(fClipPushed);
+    OnContentModified();
+    return S_OK;
+}
+
+STDMETHODIMP CD3D12RenderTargetBase::DrawBitmap(
+    __inout_ecount(1) CContextState *pContextState,
+    __inout_ecount(1) IWGXBitmapSource *pIBitmap,
+    __inout_ecount_opt(1) IMILEffectList *pIEffect)
+{
+    if (!pContextState || !pIBitmap)
+    {
+        return E_INVALIDARG;
+    }
+
+    if (pContextState->AliasedClip.IsEmptyClip())
+    {
+        return S_OK;
+    }
+
+    HRESULT hr = EnsureBeginDraw();
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    ComPtr<ID2D1Bitmap1> spBmp;
+    hr = GetD2DBitmapForSource(pIBitmap, spBmp);
+    if (FAILED(hr) || !spBmp)
+    {
+        return hr;
+    }
+
+    D2D1_MATRIX_3X2_F worldToDevice = MatrixToD2D(pContextState->WorldToDevice);
+    float flAlpha = 1.0f;
+    ComPtr<ID2D1Brush> spMask;
+    if (pIEffect)
+    {
+        hr = ExtractEffectsFromList(pIEffect, worldToDevice, flAlpha, spMask);
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+    }
+
+    UINT w = 0, h = 0;
+    pIBitmap->GetSize(&w, &h);
+
+    D2D1_RECT_F srcRect = D2D1::RectF(0.0f, 0.0f, static_cast<FLOAT>(w), static_cast<FLOAT>(h));
+    if (pContextState->RenderState && pContextState->RenderState->Options.SourceRectValid)
+    {
+        const MilPointAndSizeL &sr = pContextState->RenderState->SourceRect;
+        srcRect = D2D1::RectF(
+            static_cast<FLOAT>(sr.X),
+            static_cast<FLOAT>(sr.Y),
+            static_cast<FLOAT>(sr.X + sr.Width),
+            static_cast<FLOAT>(sr.Y + sr.Height));
+    }
+
+    D2D1_RECT_F destRect = srcRect;
+    D2D1_INTERPOLATION_MODE interp = D2D1_INTERPOLATION_MODE_LINEAR;
+    if (pContextState->RenderState)
+    {
+        interp = ToD2DInterpolationMode(pContextState->RenderState->InterpolationMode);
+    }
+
+    bool fClipPushed = PushContextClip(pContextState->AliasedClip);
+    ApplyRenderState(pContextState);
+
+    if (spMask)
+    {
+        m_spD2DContext->SetTransform(D2D1::Matrix3x2F::Identity());
+        m_spD2DContext->PushLayer(
+            D2D1::LayerParameters1(
+                D2D1::InfiniteRect(),
+                nullptr,
+                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                D2D1::IdentityMatrix(),
+                flAlpha,
+                spMask.Get(),
+                D2D1_LAYER_OPTIONS1_NONE),
+            nullptr);
+        m_spD2DContext->SetTransform(worldToDevice);
+        m_spD2DContext->DrawBitmap(spBmp.Get(), &destRect, 1.0f, interp, &srcRect, nullptr);
+        m_spD2DContext->PopLayer();
+    }
+    else
+    {
+        m_spD2DContext->SetTransform(worldToDevice);
+        m_spD2DContext->DrawBitmap(spBmp.Get(), &destRect, flAlpha, interp, &srcRect, nullptr);
+    }
+
+    PopContextClip(fClipPushed);
+    OnContentModified();
+    return S_OK;
+}
+
+STDMETHODIMP CD3D12RenderTargetBase::DrawGlyphs(
+    __inout_ecount(1) DrawGlyphsParameters &pars)
+{
+    if (!pars.pContextState || !pars.pGlyphRun || !pars.pBrushRealizer)
+    {
+        return E_INVALIDARG;
+    }
+
+    if (pars.pContextState->AliasedClip.IsEmptyClip())
+    {
+        return S_OK;
+    }
+
+    CGlyphRunResource *pGlyphRun = pars.pGlyphRun;
+    UINT16 glyphCount = pGlyphRun->GetGlyphCount();
+    if (glyphCount == 0)
+    {
+        return S_OK;
+    }
+
+    IDWriteFont *pDWriteFont = pGlyphRun->GetIDWriteFontNoRef();
+    if (!pDWriteFont)
+    {
+        return S_OK;
+    }
+
+    HRESULT hr = EnsureBeginDraw();
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    D2D1_MATRIX_3X2_F worldToDevice = MatrixToD2D(pars.pContextState->WorldToDevice);
+    ComPtr<ID2D1Brush> spBrush;
+    hr = RealizeD2DBrush(pars.pBrushRealizer, pars.pBrushContext, pars.pContextState, worldToDevice, spBrush);
+    if (FAILED(hr) || !spBrush)
+    {
+        return hr;
+    }
+
+    float flAlpha = 1.0f;
+    ComPtr<ID2D1Brush> spMask;
+    {
+        IMILEffectList *pEffects = nullptr;
+        hr = pars.pBrushRealizer->GetRealizedEffectsNoRef(&pEffects);
+        if (SUCCEEDED(hr) && pEffects)
+        {
+            hr = ExtractEffectsFromList(pEffects, worldToDevice, flAlpha, spMask);
+        }
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+    }
+    if (!spMask && flAlpha < 1.0f)
+    {
+        spBrush->SetOpacity(spBrush->GetOpacity() * flAlpha);
+    }
+
+    ComPtr<IDWriteFontFace> spFontFace;
+    hr = pDWriteFont->CreateFontFace(&spFontFace);
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    DWRITE_GLYPH_RUN run = {};
+    run.fontFace = spFontFace.Get();
+    run.fontEmSize = pGlyphRun->GetFontSize();
+    run.glyphCount = glyphCount;
+    run.glyphIndices = pGlyphRun->GetGlyphIndices();
+    run.glyphAdvances = pGlyphRun->GetGlyphAdvances();
+    run.glyphOffsets = reinterpret_cast<const DWRITE_GLYPH_OFFSET *>(pGlyphRun->GetGlyphOffsets());
+    run.isSideways = pGlyphRun->IsSideways() ? TRUE : FALSE;
+    run.bidiLevel = pGlyphRun->GetBidiLevel();
+
+    D2D1_TEXT_ANTIALIAS_MODE textAA = D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE;
+    if (pars.pContextState->RenderState)
+    {
+        switch (pars.pContextState->RenderState->TextRenderingMode)
+        {
+        case MilTextRenderingMode::Aliased:
+            textAA = D2D1_TEXT_ANTIALIAS_MODE_ALIASED;
+            break;
+        case MilTextRenderingMode::ClearType:
+            textAA = (m_fClearTypeHint || !HasAlpha())
+                ? D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE
+                : D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE;
+            break;
+        case MilTextRenderingMode::Grayscale:
+            textAA = D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE;
+            break;
+        case MilTextRenderingMode::Auto:
+        default:
+            textAA = (m_fClearTypeHint || !HasAlpha())
+                ? D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE
+                : D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE;
+            break;
+        }
+    }
+
+    bool fClipPushed = PushContextClip(pars.pContextState->AliasedClip);
+    ApplyRenderState(pars.pContextState);
+    m_spD2DContext->SetTextAntialiasMode(textAA);
+
+    const MilPoint2F &origin = pGlyphRun->GetOrigin();
+    if (spMask)
+    {
+        m_spD2DContext->SetTransform(D2D1::Matrix3x2F::Identity());
+        m_spD2DContext->PushLayer(
+            D2D1::LayerParameters1(
+                D2D1::InfiniteRect(),
+                nullptr,
+                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                D2D1::IdentityMatrix(),
+                flAlpha,
+                spMask.Get(),
+                D2D1_LAYER_OPTIONS1_NONE),
+            nullptr);
+        m_spD2DContext->SetTransform(worldToDevice);
+        m_spD2DContext->DrawGlyphRun(
+            D2D1::Point2F(origin.X, origin.Y),
+            &run,
+            spBrush.Get(),
+            pGlyphRun->GetMeasuringMode());
+        m_spD2DContext->PopLayer();
+    }
+    else
+    {
+        m_spD2DContext->SetTransform(worldToDevice);
+        m_spD2DContext->DrawGlyphRun(
+            D2D1::Point2F(origin.X, origin.Y),
+            &run,
+            spBrush.Get(),
+            pGlyphRun->GetMeasuringMode());
+    }
+
+    PopContextClip(fClipPushed);
+    OnContentModified();
+    return S_OK;
+}
+
+STDMETHODIMP CD3D12RenderTargetBase::ComposeEffect(
+    __inout_ecount(1) CContextState *pContextState,
+    __in_ecount(1) CMILMatrix *pScaleTransform,
+    __inout_ecount(1) CMilEffectDuce *pEffect,
+    UINT uIntermediateWidth,
+    UINT uIntermediateHeight,
+    __in_opt IMILRenderTargetBitmap *pImplicitInputRTB)
+{
+    if (!pContextState || !pEffect)
+    {
+        return E_INVALIDARG;
+    }
+
+    // M1 bridge: execute CMilEffectDuce::ApplyEffectSw into a temporary CSwRenderTargetBitmap
+    // and composite the resulting pixels onto our D2D target. M3 replaces this with native GPU
+    // D2D1 GaussianBlur/Shadow + vendored D3D9on12 ShaderConverter for ShaderEffect.
+    if (m_uWidth == 0 || m_uHeight == 0)
+    {
+        return S_OK;
+    }
+
+    IWGXBitmap *pIImplicitInput = nullptr;
+    IMILRenderTargetBitmap *pSwRTB = nullptr;
+    IWGXBitmap *pEffectOutput = nullptr;
+    HRESULT hr = S_OK;
+
+    if (pImplicitInputRTB)
+    {
+        CMetaBitmapRenderTarget *pMetaRT = nullptr;
+        if (SUCCEEDED(pImplicitInputRTB->QueryInterface(
+                IID_CMetaBitmapRenderTarget,
+                reinterpret_cast<void **>(&pMetaRT))) && pMetaRT)
+        {
+            IMILRenderTargetBitmap *pSubRT = nullptr;
+            hr = pMetaRT->GetCompatibleSubRenderTargetNoRef(
+                CMILResourceCache::SwRealizationCacheIndex,
+                m_associatedDisplay,
+                &pSubRT);
+            if (SUCCEEDED(hr) && pSubRT)
+            {
+                hr = pSubRT->GetBitmap(&pIImplicitInput);
+            }
+            pMetaRT->Release();
+        }
+        else
+        {
+            hr = pImplicitInputRTB->GetBitmap(&pIImplicitInput);
+        }
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+    }
+
+    hr = CSwRenderTargetBitmap::Create(
+        m_uWidth,
+        m_uHeight,
+        MilPixelFormat::PBGRA32bpp,
+        96.0f,
+        96.0f,
+        DisplayId::None,
+        &pSwRTB
+        DBG_STEP_RENDERING_COMMA_PARAM(NULL));
+
+    if (SUCCEEDED(hr) && pSwRTB)
+    {
+        static const MilColorF kTransparent = { 0.0f, 0.0f, 0.0f, 0.0f };
+        pSwRTB->Clear(&kTransparent, nullptr);
+
+        CSwRenderTargetBitmap *pSwBitmapRT = static_cast<CSwRenderTargetBitmap *>(pSwRTB);
+        hr = pEffect->ApplyEffectSw(
+            pContextState,
+            pSwBitmapRT,
+            pScaleTransform,
+            uIntermediateWidth,
+            uIntermediateHeight,
+            pIImplicitInput);
+
+        if (SUCCEEDED(hr))
+        {
+            hr = pSwRTB->GetBitmap(&pEffectOutput);
+        }
+
+        if (SUCCEEDED(hr) && pEffectOutput)
+        {
+            hr = EnsureBeginDraw();
+            if (SUCCEEDED(hr))
+            {
+                ComPtr<ID2D1Bitmap1> spEffectD2D;
+                hr = GetD2DBitmapForSource(pEffectOutput, spEffectD2D, /*fAllowCache*/ false);
+                if (SUCCEEDED(hr) && spEffectD2D)
+                {
+                    D2D1_RECT_F fullRect = D2D1::RectF(
+                        0.0f, 0.0f,
+                        static_cast<FLOAT>(m_uWidth),
+                        static_cast<FLOAT>(m_uHeight));
+                    m_spD2DContext->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+                    m_spD2DContext->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+                    m_spD2DContext->SetTransform(D2D1::Matrix3x2F::Identity());
+                    m_spD2DContext->DrawBitmap(
+                        spEffectD2D.Get(),
+                        &fullRect,
+                        1.0f,
+                        D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                        &fullRect,
+                        nullptr);
+                }
+            }
+        }
+    }
+
+    ReleaseInterfaceNoNULL(pEffectOutput);
+    ReleaseInterfaceNoNULL(pSwRTB);
+    ReleaseInterfaceNoNULL(pIImplicitInput);
+    OnContentModified();
+    return hr;
+}
+
+STDMETHODIMP CD3D12RenderTargetBase::DrawMesh3D(
+    __inout_ecount(1) CContextState *pContextState,
+    __inout_ecount_opt(1) BrushContext *pBrushContext,
+    __inout_ecount(1) CMILMesh3D *pMesh3D,
+    __inout_ecount_opt(1) CMILShader *pShader,
+    __inout_ecount_opt(1) IMILEffectList *pIEffect)
+{
+    // Full native D3D12 3D pipeline lands in Milestone 4.
+    UNREFERENCED_PARAMETER(pContextState);
+    UNREFERENCED_PARAMETER(pBrushContext);
+    UNREFERENCED_PARAMETER(pMesh3D);
+    UNREFERENCED_PARAMETER(pShader);
+    UNREFERENCED_PARAMETER(pIEffect);
+    return S_OK;
+}
+
+STDMETHODIMP CD3D12RenderTargetBase::DrawVideo(
+    __inout_ecount(1) CContextState *pContextState,
+    __inout_ecount_opt(1) IAVSurfaceRenderer *pSurfaceRenderer,
+    __inout_ecount_opt(1) IWGXBitmapSource *pIBitmapSource,
+    __inout_ecount_opt(1) IMILEffectList *pIEffect)
+{
+    UNREFERENCED_PARAMETER(pSurfaceRenderer);
+    if (pIBitmapSource)
+    {
+        return DrawBitmap(pContextState, pIBitmapSource, pIEffect);
+    }
+    return S_OK;
+}
+
+STDMETHODIMP CD3D12RenderTargetBase::BeginLayer(
+    __in_ecount(1) MilRectF const &LayerBounds,
+    MilAntiAliasMode::Enum AntiAliasMode,
+    __in_ecount_opt(1) IShapeData const *pGeometricMask,
+    __in_ecount_opt(1) CMILMatrix const *pGeometricMaskToTarget,
+    FLOAT flAlphaScale,
+    __in_ecount_opt(1) CBrushRealizer *pAlphaMask)
+{
+    HRESULT hr = EnsureBeginDraw();
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    ComPtr<ID2D1PathGeometry> spMaskGeom;
+    if (pGeometricMask)
+    {
+        hr = CreateD2DPathGeometry(pGeometricMask, spMaskGeom);
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+    }
+
+    D2D1_MATRIX_3X2_F maskTransform = D2D1::Matrix3x2F::Identity();
+    if (pGeometricMaskToTarget)
+    {
+        maskTransform = MatrixToD2D(*pGeometricMaskToTarget);
+    }
+
+    ComPtr<ID2D1Brush> spOpacityBrush;
+    if (pAlphaMask)
+    {
+        // Opacity mask brush is already realized in target space or carries its own realization.
+        CMILBrush *pMilBrush = pAlphaMask->GetRealizedBrushNoRef(false);
+        if (pMilBrush)
+        {
+            CreateD2DBrushFromMILBrush(pMilBrush, nullptr, D2D1::Matrix3x2F::Identity(), spOpacityBrush);
+        }
+    }
+
+    // Direct2D forbids INITIALIZE_FROM_BACKGROUND when opacity < 1 or an opacityBrush is set,
+    // because multiplying the copied background by alpha and blending it again corrupts colors.
+    D2D1_LAYER_OPTIONS1 layerOptions =
+        ((m_fClearTypeHint || !HasAlpha()) && flAlphaScale >= 1.0f && !spOpacityBrush)
+            ? D2D1_LAYER_OPTIONS1_INITIALIZE_FROM_BACKGROUND
+            : D2D1_LAYER_OPTIONS1_NONE;
+
+    D2D1_LAYER_PARAMETERS1 params = D2D1::LayerParameters1(
+        D2D1::RectF(LayerBounds.left, LayerBounds.top, LayerBounds.right, LayerBounds.bottom),
+        spMaskGeom.Get(),
+        (AntiAliasMode == MilAntiAliasMode::None) ? D2D1_ANTIALIAS_MODE_ALIASED : D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+        maskTransform,
+        Clamp01(flAlphaScale),
+        spOpacityBrush.Get(),
+        layerOptions);
+
+    m_spD2DContext->SetTransform(D2D1::Matrix3x2F::Identity());
+    m_spD2DContext->PushLayer(params, nullptr);
+    ++m_layerDepth;
+    return S_OK;
+}
+
+STDMETHODIMP CD3D12RenderTargetBase::EndLayer()
+{
+    if (m_spD2DContext && m_fInDraw && m_layerDepth > 0)
+    {
+        m_spD2DContext->PopLayer();
+        --m_layerDepth;
+        OnContentModified();
+    }
+    return S_OK;
+}
+
+STDMETHODIMP_(void) CD3D12RenderTargetBase::EndAndIgnoreAllLayers()
+{
+    if (m_spD2DContext && m_fInDraw)
+    {
+        while (m_layerDepth > 0)
+        {
+            m_spD2DContext->PopLayer();
+            --m_layerDepth;
+        }
+    }
+}
+
+STDMETHODIMP CD3D12RenderTargetBase::GetType(__out DWORD *pRenderTargetType)
+{
+    if (!pRenderTargetType)
+    {
+        return E_INVALIDARG;
+    }
+    *pRenderTargetType = HWRasterRenderTarget;
+    return S_OK;
+}
+
+STDMETHODIMP CD3D12RenderTargetBase::SetClearTypeHint(__in bool forceClearType)
+{
+    m_fClearTypeHint = forceClearType;
+    return S_OK;
+}
+
+UINT CD3D12RenderTargetBase::GetRealizationCacheIndex()
+{
+    return CMILResourceCache::SwRealizationCacheIndex;
+}
+
+STDMETHODIMP CD3D12RenderTargetBase::GetNumQueuedPresents(__out_ecount(1) UINT *puNumQueuedPresents)
+{
+    if (!puNumQueuedPresents)
+    {
+        return E_INVALIDARG;
+    }
+    *puNumQueuedPresents = 0;
+    return S_OK;
+}
+
+STDMETHODIMP CD3D12RenderTargetBase::CreateRenderTargetBitmap(
+    UINT width,
+    UINT height,
+    IntermediateRTUsage usageInfo,
+    MilRTInitialization::Flags dwFlags,
+    __deref_out_ecount(1) IMILRenderTargetBitmap **ppIRenderTargetBitmap,
+    __in_opt DynArray<bool> const *pActiveDisplays)
+{
+    UNREFERENCED_PARAMETER(usageInfo);
+    UNREFERENCED_PARAMETER(pActiveDisplays);
+
+    SetUsedToCreateHardwareRT();
+
+    return CD3D12BitmapRenderTarget::Create(
+        width,
+        height,
+        MilPixelFormat::PBGRA32bpp,
+        m_dpiX,
+        m_dpiY,
+        dwFlags,
+        ppIRenderTargetBitmap);
+}
+
+STDMETHODIMP CD3D12RenderTargetBase::ReadEnabledDisplays(
+    __inout DynArray<bool> *pEnabledDisplays)
+{
+    if (pEnabledDisplays)
+    {
+        for (UINT i = 0; i < pEnabledDisplays->GetCount(); ++i)
+        {
+            (*pEnabledDisplays)[i] = true;
+        }
+    }
+    return S_OK;
+}

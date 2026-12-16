@@ -1,0 +1,759 @@
+// Licensed to the .NET Foundation under one or more agreements.
+// The .NET Foundation licenses this file to you under the MIT license.
+// See the LICENSE file in the project root for more information.
+
+#include "precomp.hpp"
+#include "D3D12DeviceManager.h"
+
+using Microsoft::WRL::ComPtr;
+
+CD3D12DeviceManager &CD3D12DeviceManager::GetInstance()
+{
+    static CD3D12DeviceManager s_instance;
+    return s_instance;
+}
+
+CD3D12DeviceManager::CD3D12DeviceManager()
+    : m_fInitialized(false)
+    , m_fIsWarp(false)
+    , m_backend(WpfRenderBackend::D3D12)
+    , m_ulDisplayUniqueness(1)
+    , m_fenceValue(0)
+    , m_hFenceEvent(nullptr)
+    , m_wucThreadId(0)
+{
+    InitializeCriticalSection(&m_cs);
+    InitializeCriticalSection(&m_wucCs);
+}
+
+CD3D12DeviceManager::~CD3D12DeviceManager()
+{
+    // Avoid GPU waits or cross-thread WinRT teardown under OS loader lock during process exit.
+    if (m_hFenceEvent)
+    {
+        CloseHandle(m_hFenceEvent);
+        m_hFenceEvent = nullptr;
+    }
+    DeleteCriticalSection(&m_wucCs);
+    DeleteCriticalSection(&m_cs);
+}
+
+bool CD3D12DeviceManager::IsInitialized() const
+{
+    EnterCriticalSection(&m_cs);
+    bool initialized = m_fInitialized;
+    LeaveCriticalSection(&m_cs);
+    return initialized;
+}
+
+HRESULT CD3D12DeviceManager::EnsureInitialized(WpfRenderBackend backend)
+{
+    EnterCriticalSection(&m_cs);
+
+    HRESULT hr = S_OK;
+    if (!m_fInitialized)
+    {
+        hr = InitializeLocked(backend);
+    }
+    else if (m_spD3D12Device && FAILED(m_spD3D12Device->GetDeviceRemovedReason()))
+    {
+        ReleaseDeviceObjectsLocked();
+        hr = InitializeLocked(backend);
+    }
+
+    LeaveCriticalSection(&m_cs);
+    return hr;
+}
+
+HRESULT CD3D12DeviceManager::InitializeLocked(WpfRenderBackend backend)
+{
+    HRESULT hr = S_OK;
+
+    ReleaseDeviceObjectsLocked();
+
+    m_backend = backend;
+    m_fIsWarp = false;
+
+    // 1. Create DXGI 1.4+ factory
+    hr = CreateDXGIFactory2(0, IID_PPV_ARGS(&m_spDxgiFactory));
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    // 2. Select adapter and create WPF-owned ID3D12Device
+    ComPtr<IDXGIAdapter1> spSelectedAdapter;
+    bool forceWarp = (backend == WpfRenderBackend::D3D12Warp);
+
+    if (!forceWarp)
+    {
+        ComPtr<IDXGIFactory6> spFactory6;
+        if (SUCCEEDED(m_spDxgiFactory.As(&spFactory6)))
+        {
+            for (UINT i = 0; ; ++i)
+            {
+                ComPtr<IDXGIAdapter1> spCandidate;
+                if (FAILED(spFactory6->EnumAdapterByGpuPreference(
+                        i,
+                        DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                        IID_PPV_ARGS(&spCandidate))))
+                {
+                    break;
+                }
+
+                DXGI_ADAPTER_DESC1 desc = {};
+                if (SUCCEEDED(spCandidate->GetDesc1(&desc)) &&
+                    (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0)
+                {
+                    if (SUCCEEDED(D3D12CreateDevice(
+                            spCandidate.Get(),
+                            D3D_FEATURE_LEVEL_11_0,
+                            IID_PPV_ARGS(&m_spD3D12Device))))
+                    {
+                        spSelectedAdapter = spCandidate;
+                        break;
+                    }
+                }
+            }
+        }
+        else
+        {
+            for (UINT i = 0; ; ++i)
+            {
+                ComPtr<IDXGIAdapter1> spCandidate;
+                if (FAILED(m_spDxgiFactory->EnumAdapters1(i, &spCandidate)))
+                {
+                    break;
+                }
+
+                DXGI_ADAPTER_DESC1 desc = {};
+                if (SUCCEEDED(spCandidate->GetDesc1(&desc)) &&
+                    (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0)
+                {
+                    if (SUCCEEDED(D3D12CreateDevice(
+                            spCandidate.Get(),
+                            D3D_FEATURE_LEVEL_11_0,
+                            IID_PPV_ARGS(&m_spD3D12Device))))
+                    {
+                        spSelectedAdapter = spCandidate;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback to OS WARP12 software adapter (unified GPU/CPU path)
+    if (!m_spD3D12Device)
+    {
+        ComPtr<IDXGIAdapter> spWarpAdapter;
+        hr = m_spDxgiFactory->EnumWarpAdapter(IID_PPV_ARGS(&spWarpAdapter));
+        if (FAILED(hr))
+        {
+            ReleaseDeviceObjectsLocked();
+            return hr;
+        }
+
+        hr = D3D12CreateDevice(
+            spWarpAdapter.Get(),
+            D3D_FEATURE_LEVEL_11_0,
+            IID_PPV_ARGS(&m_spD3D12Device));
+        if (FAILED(hr))
+        {
+            ReleaseDeviceObjectsLocked();
+            return hr;
+        }
+
+        m_fIsWarp = true;
+    }
+
+    // 3. Create primary DIRECT command queue
+    D3D12_COMMAND_QUEUE_DESC queueDesc = {};
+    queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    queueDesc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+    queueDesc.Flags = D3D12_COMMAND_QUEUE_FLAG_NONE;
+    queueDesc.NodeMask = 0;
+
+    hr = m_spD3D12Device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&m_spCommandQueue));
+    if (FAILED(hr))
+    {
+        ReleaseDeviceObjectsLocked();
+        return hr;
+    }
+
+    // 4. Create fence for synchronization and clean shutdown
+    hr = m_spD3D12Device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&m_spFence));
+    if (FAILED(hr))
+    {
+        ReleaseDeviceObjectsLocked();
+        return hr;
+    }
+
+    m_fenceValue = 0;
+    m_hFenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!m_hFenceEvent)
+    {
+        hr = HRESULT_FROM_WIN32(GetLastError());
+        ReleaseDeviceObjectsLocked();
+        return hr;
+    }
+
+    // 5. Create D3D11On12 bridge device on top of the WPF-owned D3D12 device and queue
+    IUnknown *pQueues[] = { m_spCommandQueue.Get() };
+    D3D_FEATURE_LEVEL requestedLevels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+    UINT d3d11Flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+
+    hr = D3D11On12CreateDevice(
+        m_spD3D12Device.Get(),
+        d3d11Flags,
+        requestedLevels,
+        ARRAYSIZE(requestedLevels),
+        pQueues,
+        1,
+        0,
+        &m_spD3D11Device,
+        &m_spD3D11Context,
+        nullptr);
+    if (FAILED(hr))
+    {
+        ReleaseDeviceObjectsLocked();
+        return hr;
+    }
+
+    hr = m_spD3D11Device.As(&m_spD3D11On12Device);
+    if (FAILED(hr))
+    {
+        ReleaseDeviceObjectsLocked();
+        return hr;
+    }
+
+    // WPF renders HWNDs on the composition thread while RenderTargetBitmap.Render() runs on UI threads;
+    // both share this D3D11On12 immediate context through D2D1 and direct staging copies.
+    ComPtr<ID3D10Multithread> spMultithread;
+    if (SUCCEEDED(m_spD3D11Device.As(&spMultithread)) && spMultithread)
+    {
+        spMultithread->SetMultithreadProtected(TRUE);
+    }
+
+    // 6. Create multithreaded Direct2D 1.1+ factory and D2D device bound to the D3D11On12 DXGI device
+    D2D1_FACTORY_OPTIONS d2dOptions = {};
+    hr = D2D1CreateFactory(
+        D2D1_FACTORY_TYPE_MULTI_THREADED,
+        __uuidof(ID2D1Factory1),
+        &d2dOptions,
+        reinterpret_cast<void **>(m_spD2DFactory.GetAddressOf()));
+    if (FAILED(hr))
+    {
+        ReleaseDeviceObjectsLocked();
+        return hr;
+    }
+
+    ComPtr<IDXGIDevice> spDxgiDevice;
+    hr = m_spD3D11Device.As(&spDxgiDevice);
+    if (FAILED(hr))
+    {
+        ReleaseDeviceObjectsLocked();
+        return hr;
+    }
+
+    hr = m_spD2DFactory->CreateDevice(spDxgiDevice.Get(), &m_spD2DDevice);
+    if (FAILED(hr))
+    {
+        ReleaseDeviceObjectsLocked();
+        return hr;
+    }
+
+    // 7. Create shared DirectWrite factory
+    hr = DWriteCreateFactory(
+        DWRITE_FACTORY_TYPE_SHARED,
+        __uuidof(IDWriteFactory),
+        reinterpret_cast<IUnknown **>(m_spDWriteFactory.GetAddressOf()));
+    if (FAILED(hr))
+    {
+        ReleaseDeviceObjectsLocked();
+        return hr;
+    }
+
+    m_fInitialized = true;
+    ++m_ulDisplayUniqueness;
+    return S_OK;
+}
+
+void CD3D12DeviceManager::ReleaseDeviceObjectsLocked()
+{
+    if (m_spD3D11Context)
+    {
+        m_spD3D11Context->ClearState();
+        m_spD3D11Context->Flush();
+    }
+
+    if (m_spCommandQueue && m_spFence && m_hFenceEvent)
+    {
+        ++m_fenceValue;
+        if (SUCCEEDED(m_spCommandQueue->Signal(m_spFence.Get(), m_fenceValue)))
+        {
+            if (m_spFence->GetCompletedValue() < m_fenceValue)
+            {
+                if (SUCCEEDED(m_spFence->SetEventOnCompletion(m_fenceValue, m_hFenceEvent)))
+                {
+                    WaitForSingleObject(m_hFenceEvent, 2000);
+                }
+            }
+        }
+    }
+
+    m_spDWriteFactory.Reset();
+    m_spD2DDevice.Reset();
+    m_spD2DFactory.Reset();
+    m_spD3D11On12Device.Reset();
+    m_spD3D11Context.Reset();
+    m_spD3D11Device.Reset();
+    m_spFence.Reset();
+    m_spCommandQueue.Reset();
+    m_spD3D12Device.Reset();
+    m_spDxgiFactory.Reset();
+
+    if (m_hFenceEvent)
+    {
+        CloseHandle(m_hFenceEvent);
+        m_hFenceEvent = nullptr;
+    }
+
+    m_fenceValue = 0;
+    m_fInitialized = false;
+}
+
+void CD3D12DeviceManager::Shutdown()
+{
+    EnterCriticalSection(&m_cs);
+    ReleaseDeviceObjectsLocked();
+    LeaveCriticalSection(&m_cs);
+}
+
+HRESULT CD3D12DeviceManager::CheckDeviceHealth()
+{
+    EnterCriticalSection(&m_cs);
+    HRESULT hr = S_OK;
+    if (!m_fInitialized || !m_spD3D12Device)
+    {
+        hr = DXGI_ERROR_DEVICE_REMOVED;
+    }
+    else
+    {
+        hr = m_spD3D12Device->GetDeviceRemovedReason();
+    }
+    LeaveCriticalSection(&m_cs);
+    return hr;
+}
+
+HRESULT CD3D12DeviceManager::RecoverFromDeviceLost()
+{
+    EnterCriticalSection(&m_cs);
+    WpfRenderBackend backend = m_backend;
+    ReleaseDeviceObjectsLocked();
+    HRESULT hr = InitializeLocked(backend);
+    LeaveCriticalSection(&m_cs);
+    return hr;
+}
+
+HRESULT CD3D12DeviceManager::FlushAndWaitForGpu()
+{
+    EnterCriticalSection(&m_cs);
+
+    HRESULT hr = S_OK;
+    if (m_spD3D11Context)
+    {
+        m_spD3D11Context->Flush();
+    }
+
+    if (m_spCommandQueue && m_spFence && m_hFenceEvent)
+    {
+        ++m_fenceValue;
+        hr = m_spCommandQueue->Signal(m_spFence.Get(), m_fenceValue);
+        if (SUCCEEDED(hr) && m_spFence->GetCompletedValue() < m_fenceValue)
+        {
+            hr = m_spFence->SetEventOnCompletion(m_fenceValue, m_hFenceEvent);
+            if (SUCCEEDED(hr))
+            {
+                WaitForSingleObject(m_hFenceEvent, INFINITE);
+            }
+        }
+    }
+
+    LeaveCriticalSection(&m_cs);
+    return hr;
+}
+
+ComPtr<IDXGIFactory4> CD3D12DeviceManager::GetDxgiFactory() const
+{
+    EnterCriticalSection(&m_cs);
+    ComPtr<IDXGIFactory4> sp = m_spDxgiFactory;
+    LeaveCriticalSection(&m_cs);
+    return sp;
+}
+
+ComPtr<ID3D12Device> CD3D12DeviceManager::GetD3D12Device() const
+{
+    EnterCriticalSection(&m_cs);
+    ComPtr<ID3D12Device> sp = m_spD3D12Device;
+    LeaveCriticalSection(&m_cs);
+    return sp;
+}
+
+ComPtr<ID3D12CommandQueue> CD3D12DeviceManager::GetCommandQueue() const
+{
+    EnterCriticalSection(&m_cs);
+    ComPtr<ID3D12CommandQueue> sp = m_spCommandQueue;
+    LeaveCriticalSection(&m_cs);
+    return sp;
+}
+
+ComPtr<ID3D11Device> CD3D12DeviceManager::GetD3D11Device() const
+{
+    EnterCriticalSection(&m_cs);
+    ComPtr<ID3D11Device> sp = m_spD3D11Device;
+    LeaveCriticalSection(&m_cs);
+    return sp;
+}
+
+ComPtr<ID3D11DeviceContext> CD3D12DeviceManager::GetD3D11Context() const
+{
+    EnterCriticalSection(&m_cs);
+    ComPtr<ID3D11DeviceContext> sp = m_spD3D11Context;
+    LeaveCriticalSection(&m_cs);
+    return sp;
+}
+
+ComPtr<ID3D11On12Device> CD3D12DeviceManager::GetD3D11On12Device() const
+{
+    EnterCriticalSection(&m_cs);
+    ComPtr<ID3D11On12Device> sp = m_spD3D11On12Device;
+    LeaveCriticalSection(&m_cs);
+    return sp;
+}
+
+ComPtr<ID2D1Factory1> CD3D12DeviceManager::GetD2DFactory() const
+{
+    EnterCriticalSection(&m_cs);
+    ComPtr<ID2D1Factory1> sp = m_spD2DFactory;
+    LeaveCriticalSection(&m_cs);
+    return sp;
+}
+
+ComPtr<ID2D1Device> CD3D12DeviceManager::GetD2DDevice() const
+{
+    EnterCriticalSection(&m_cs);
+    ComPtr<ID2D1Device> sp = m_spD2DDevice;
+    LeaveCriticalSection(&m_cs);
+    return sp;
+}
+
+ComPtr<IDWriteFactory> CD3D12DeviceManager::GetDWriteFactory() const
+{
+    EnterCriticalSection(&m_cs);
+    ComPtr<IDWriteFactory> sp = m_spDWriteFactory;
+    LeaveCriticalSection(&m_cs);
+    return sp;
+}
+
+HRESULT CD3D12DeviceManager::CreateD2DDeviceContext(ComPtr<ID2D1DeviceContext> &spContext)
+{
+    ComPtr<ID2D1Device> spD2DDevice = GetD2DDevice();
+    if (!spD2DDevice)
+    {
+        return E_UNEXPECTED;
+    }
+
+    return spD2DDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &spContext);
+}
+
+HRESULT CD3D12DeviceManager::WrapD3D12ResourceForD3D11(
+    ID3D12Resource *pD3D12Resource,
+    UINT bindFlags,
+    D3D12_RESOURCE_STATES inState,
+    D3D12_RESOURCE_STATES outState,
+    ComPtr<ID3D11Texture2D> &spOutTexture
+    )
+{
+    if (!pD3D12Resource)
+    {
+        return E_INVALIDARG;
+    }
+
+    ComPtr<ID3D11On12Device> sp11On12 = GetD3D11On12Device();
+    if (!sp11On12)
+    {
+        return E_UNEXPECTED;
+    }
+
+    D3D11_RESOURCE_FLAGS flags = {};
+    flags.BindFlags = bindFlags;
+
+    return sp11On12->CreateWrappedResource(
+        pD3D12Resource,
+        &flags,
+        inState,
+        outState,
+        IID_PPV_ARGS(&spOutTexture));
+}
+
+namespace
+{
+    typedef HRESULT(WINAPI *PFN_CreateDispatcherQueueController)(
+        DispatcherQueueOptions options,
+        ABI::Windows::System::IDispatcherQueueController **dispatcherQueueController);
+
+    typedef HRESULT(WINAPI *PFN_RoActivateInstance)(
+        HSTRING activatableClassId,
+        IInspectable **instance);
+
+    typedef HRESULT(WINAPI *PFN_WindowsCreateStringReference)(
+        PCWSTR sourceString,
+        UINT32 length,
+        HSTRING_HEADER *hstringHeader,
+        HSTRING *string);
+
+    HRESULT ActivateWucCompositorOnCurrentThread(
+        ComPtr<ABI::Windows::UI::Composition::ICompositor> &spCompositor)
+    {
+        HMODULE hCombase = GetModuleHandleW(L"combase.dll");
+        if (!hCombase)
+        {
+            hCombase = LoadLibraryW(L"combase.dll");
+        }
+        if (!hCombase)
+        {
+            return HRESULT_FROM_WIN32(GetLastError());
+        }
+
+        auto pfnActivate = reinterpret_cast<PFN_RoActivateInstance>(
+            GetProcAddress(hCombase, "RoActivateInstance"));
+        auto pfnCreateStrRef = reinterpret_cast<PFN_WindowsCreateStringReference>(
+            GetProcAddress(hCombase, "WindowsCreateStringReference"));
+        if (!pfnActivate || !pfnCreateStrRef)
+        {
+            return E_NOINTERFACE;
+        }
+
+        static const wchar_t kClassName[] = L"Windows.UI.Composition.Compositor";
+        HSTRING_HEADER header = {};
+        HSTRING hClassName = nullptr;
+        HRESULT hr = pfnCreateStrRef(
+            kClassName,
+            static_cast<UINT32>(ARRAYSIZE(kClassName) - 1),
+            &header,
+            &hClassName);
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+
+        ComPtr<IInspectable> spInspectable;
+        hr = pfnActivate(hClassName, &spInspectable);
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+
+        return spInspectable.As(&spCompositor);
+    }
+
+    class CWucTaskHandler : public ABI::Windows::System::IDispatcherQueueHandler
+    {
+    public:
+        CWucTaskHandler(
+            CD3D12DeviceManager *pMgr,
+            CD3D12DeviceManager::PFN_WucCallback pfn,
+            void *pCtx,
+            HANDLE hDoneEvent)
+            : m_refCount(1)
+            , m_pMgr(pMgr)
+            , m_pfn(pfn)
+            , m_pCtx(pCtx)
+            , m_hDoneEvent(hDoneEvent)
+            , m_hrResult(E_FAIL)
+        {
+        }
+
+        HRESULT GetResult() const { return m_hrResult; }
+
+        STDMETHODIMP QueryInterface(REFIID riid, void **ppv) override
+        {
+            if (!ppv) return E_POINTER;
+            if (riid == IID_IUnknown || riid == __uuidof(ABI::Windows::System::IDispatcherQueueHandler))
+            {
+                *ppv = static_cast<ABI::Windows::System::IDispatcherQueueHandler *>(this);
+                AddRef();
+                return S_OK;
+            }
+            *ppv = nullptr;
+            return E_NOINTERFACE;
+        }
+
+        STDMETHODIMP_(ULONG) AddRef() override
+        {
+            return static_cast<ULONG>(InterlockedIncrement(&m_refCount));
+        }
+
+        STDMETHODIMP_(ULONG) Release() override
+        {
+            ULONG count = static_cast<ULONG>(InterlockedDecrement(&m_refCount));
+            if (count == 0)
+            {
+                delete this;
+            }
+            return count;
+        }
+
+        STDMETHODIMP Invoke() override
+        {
+            m_hrResult = m_pMgr->ExecuteOnCurrentWucThread(m_pfn, m_pCtx);
+            SetEvent(m_hDoneEvent);
+            return S_OK;
+        }
+
+    private:
+        volatile LONG m_refCount;
+        CD3D12DeviceManager *m_pMgr;
+        CD3D12DeviceManager::PFN_WucCallback m_pfn;
+        void *m_pCtx;
+        HANDLE m_hDoneEvent;
+        HRESULT m_hrResult;
+    };
+}
+
+HRESULT CD3D12DeviceManager::EnsureWucDispatcherLocked()
+{
+    if (m_spWucDispatcherQueue)
+    {
+        return S_OK;
+    }
+
+    HMODULE hCoreMsg = LoadLibraryW(L"CoreMessaging.dll");
+    if (!hCoreMsg)
+    {
+        return HRESULT_FROM_WIN32(GetLastError());
+    }
+
+    auto pfnCreate = reinterpret_cast<PFN_CreateDispatcherQueueController>(
+        GetProcAddress(hCoreMsg, "CreateDispatcherQueueController"));
+    if (!pfnCreate)
+    {
+        return E_NOINTERFACE;
+    }
+
+    // Dedicated CoreMessaging thread automatically pumps Win32/CoreMessaging messages
+    // so Windows.UI.Composition commits flush promptly to DWM even though WPF's
+    // CPartitionThread uses WaitForSingleObjectEx without a message loop.
+    DispatcherQueueOptions options = {};
+    options.dwSize = sizeof(DispatcherQueueOptions);
+    options.threadType = DQTYPE_THREAD_DEDICATED;
+    options.apartmentType = DQTAT_COM_STA;
+
+    HRESULT hr = pfnCreate(options, &m_spWucDispatcherController);
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    hr = m_spWucDispatcherController->get_DispatcherQueue(&m_spWucDispatcherQueue);
+    if (FAILED(hr))
+    {
+        m_spWucDispatcherController.Reset();
+        return hr;
+    }
+
+    return S_OK;
+}
+
+HRESULT CD3D12DeviceManager::EnsureWucCompositorOnWucThread()
+{
+    if (m_spWucCompositor)
+    {
+        return S_OK;
+    }
+
+    return ActivateWucCompositorOnCurrentThread(m_spWucCompositor);
+}
+
+HRESULT CD3D12DeviceManager::ExecuteOnCurrentWucThread(PFN_WucCallback pfnCallback, void *pContext)
+{
+    EnterCriticalSection(&m_wucCs);
+    m_wucThreadId = GetCurrentThreadId();
+    LeaveCriticalSection(&m_wucCs);
+
+    HRESULT hr = EnsureWucCompositorOnWucThread();
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    return pfnCallback(m_spWucCompositor.Get(), pContext);
+}
+
+HRESULT CD3D12DeviceManager::RunOnWucThread(PFN_WucCallback pfnCallback, void *pContext)
+{
+    if (!pfnCallback)
+    {
+        return E_INVALIDARG;
+    }
+
+    ComPtr<ABI::Windows::System::IDispatcherQueue> spQueue;
+    DWORD wucThreadId = 0;
+    {
+        EnterCriticalSection(&m_wucCs);
+        HRESULT hr = EnsureWucDispatcherLocked();
+        if (SUCCEEDED(hr))
+        {
+            spQueue = m_spWucDispatcherQueue;
+            wucThreadId = m_wucThreadId;
+        }
+        LeaveCriticalSection(&m_wucCs);
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+    }
+
+    // Already on the dedicated WUC thread: execute directly to avoid self-deadlock.
+    if (wucThreadId != 0 && GetCurrentThreadId() == wucThreadId)
+    {
+        return ExecuteOnCurrentWucThread(pfnCallback, pContext);
+    }
+
+    HANDLE hDone = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!hDone)
+    {
+        return HRESULT_FROM_WIN32(GetLastError());
+    }
+
+    auto *pHandler = new CWucTaskHandler(this, pfnCallback, pContext, hDone);
+    if (!pHandler)
+    {
+        CloseHandle(hDone);
+        return E_OUTOFMEMORY;
+    }
+
+    boolean enqueued = FALSE;
+    HRESULT hr = spQueue->TryEnqueue(pHandler, &enqueued);
+    if (SUCCEEDED(hr) && enqueued)
+    {
+        DWORD waitRes = WaitForSingleObject(hDone, 10000);
+        if (waitRes == WAIT_OBJECT_0)
+        {
+            hr = pHandler->GetResult();
+        }
+        else
+        {
+            hr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        }
+    }
+    else if (SUCCEEDED(hr))
+    {
+        hr = E_FAIL;
+    }
+
+    pHandler->Release();
+    CloseHandle(hDone);
+    return hr;
+}

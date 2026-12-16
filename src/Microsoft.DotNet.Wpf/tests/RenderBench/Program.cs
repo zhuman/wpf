@@ -96,9 +96,43 @@ namespace WpfRenderBench
                 if (!File.Exists(fullPath))
                     throw new FileNotFoundException($"Specified --wpfgfx DLL not found: {fullPath}", fullPath);
 
-                // Preloading wpfgfx_cor3.dll into the process causes PresentationCore's DllImport("wpfgfx_cor3.dll")
-                // to bind to this exact binary instead of the shared framework copy!
-                NativeLibrary.Load(fullPath);
+                IntPtr customWpfGfxHandle = NativeLibrary.Load(fullPath);
+
+                static IntPtr ResolveWpfGfx(string libraryName, System.Reflection.Assembly assembly, DllImportSearchPath? searchPath, IntPtr handle)
+                {
+                    if (string.Equals(libraryName, "wpfgfx_cor3.dll", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(libraryName, "wpfgfx_cor3", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return handle;
+                    }
+                    return IntPtr.Zero;
+                }
+
+                // Register resolver on WPF assemblies before any P/Invoke executes so CoreCLR does NOT
+                // load a second copy of wpfgfx_cor3.dll from the Microsoft.WindowsDesktop.App directory.
+                var registered = new HashSet<System.Reflection.Assembly>();
+                void RegisterForAssembly(System.Reflection.Assembly asm)
+                {
+                    if (registered.Add(asm))
+                    {
+                        try
+                        {
+                            NativeLibrary.SetDllImportResolver(asm, (name, a, sp) => ResolveWpfGfx(name, a, sp, customWpfGfxHandle));
+                        }
+                        catch (InvalidOperationException)
+                        {
+                            // Already has a resolver
+                        }
+                    }
+                }
+
+                // Pre-load assembly metadata (no P/Invoke runs during Assembly.Load)
+                foreach (string asmName in new[] { "PresentationCore", "WindowsBase", "PresentationFramework" })
+                {
+                    try { RegisterForAssembly(System.Reflection.Assembly.Load(asmName)); } catch { }
+                }
+
+                AppDomain.CurrentDomain.AssemblyLoad += (_, e) => RegisterForAssembly(e.LoadedAssembly);
             }
         }
 
@@ -156,19 +190,25 @@ namespace WpfRenderBench
 
             // Force wpfgfx initialization by reading RenderCapability.Tier
             int tier = RenderCapability.Tier >> 16;
-            string loadedGfx = FindLoadedModule("wpfgfx_cor3.dll");
+            var allLoadedGfx = FindAllLoadedModules("wpfgfx_cor3.dll");
+            string loadedGfx = allLoadedGfx.FirstOrDefault() ?? "(not loaded)";
 
             Console.WriteLine($"=== WpfRenderBench ===");
             Console.WriteLine($"Backend          : {backend} (DOTNET_WPF_RENDER_BACKEND={Environment.GetEnvironmentVariable("DOTNET_WPF_RENDER_BACKEND")})");
             Console.WriteLine($"ProcessRenderMode: {RenderOptions.ProcessRenderMode}");
             Console.WriteLine($"Rendering Tier   : {tier}");
-            Console.WriteLine($"Loaded wpfgfx    : {loadedGfx}");
+            Console.WriteLine($"Loaded wpfgfx    : {string.Join(" ; ", allLoadedGfx)}");
             Console.WriteLine($"Output Dir       : {Path.GetFullPath(outputDir)}");
 
-            if (!string.IsNullOrEmpty(wpfgfxPath) &&
-                !string.Equals(Path.GetFullPath(wpfgfxPath), Path.GetFullPath(loadedGfx), StringComparison.OrdinalIgnoreCase))
+            if (!string.IsNullOrEmpty(wpfgfxPath))
             {
-                Console.Error.WriteLine($"WARNING: Expected wpfgfx at '{Path.GetFullPath(wpfgfxPath)}' but loaded '{loadedGfx}'!");
+                string expected = Path.GetFullPath(wpfgfxPath);
+                if (allLoadedGfx.Count != 1 ||
+                    !string.Equals(expected, Path.GetFullPath(loadedGfx), StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException(
+                        $"Expected ONLY '{expected}' to be loaded, but found {allLoadedGfx.Count} copy(ies): {string.Join(", ", allLoadedGfx)}");
+                }
             }
 
             var report = new RunReport
@@ -378,15 +418,21 @@ namespace WpfRenderBench
             app.Run(win);
         }
 
-        private static string FindLoadedModule(string dllName)
+        private static List<string> FindAllLoadedModules(string dllName)
         {
+            var result = new List<string>();
             using var proc = Process.GetCurrentProcess();
             foreach (ProcessModule mod in proc.Modules)
             {
                 if (string.Equals(Path.GetFileName(mod.FileName), dllName, StringComparison.OrdinalIgnoreCase))
-                    return mod.FileName;
+                    result.Add(mod.FileName);
             }
-            return "(not loaded)";
+            return result;
+        }
+
+        private static string FindLoadedModule(string dllName)
+        {
+            return FindAllLoadedModules(dllName).FirstOrDefault() ?? "(not loaded)";
         }
 
         private static string FormatMarkdownReport(RunReport r)

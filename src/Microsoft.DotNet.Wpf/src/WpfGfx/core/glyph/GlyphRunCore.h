@@ -80,6 +80,13 @@ public:
 
     // font rendering em size in MIL units
     double GetMUSize() const {return m_muSize;}
+    float GetFontSize() const { return m_muSize; }
+
+    IDWriteFont *GetIDWriteFontNoRef() const { return m_pIDWriteFont; }
+    const float *GetGlyphAdvances() const { return m_pGlyphAdvances; }
+    const float *GetGlyphOffsets() const { return m_pGlyphOffsets; }
+    DWRITE_MEASURING_MODE GetMeasuringMode() const { return m_measuringMethod; }
+    UINT16 GetBidiLevel() const { return m_bidiLevel; }
 
     // glyph run logical baseline origin in MIL units
     MilPoint2F const & GetOrigin() const {return m_origin;}

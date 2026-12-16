@@ -14,6 +14,7 @@
 
 #include "precomp.hpp"
 #include "osversionhelper.h"
+#include "d3d12\D3D12Backend.h"
 
 MtDefine(CMILFactory, MILApi, "CMILFactory");
 MtDefine(BitmapDataClient, Mem, "BitmapMemClient");
@@ -206,6 +207,16 @@ CMILFactory::QueryCurrentGraphicsAccelerationCaps(
     __out_ecount(1) MilGraphicsAccelerationCaps *pCaps
     )
 {
+    if (IsD3D12BackendEnabled())
+    {
+        D3D12QueryGraphicsAccelerationCaps(
+            fReturnCommonMinimum,
+            pulDisplayUniqueness,
+            pCaps
+            );
+        return;
+    }
+
     HRESULT hr = S_OK;
 
     const CDisplaySet *pDisplaySet = NULL;
@@ -287,7 +298,21 @@ CMILFactory::CreateBitmapRenderTarget(
 
     if (SUCCEEDED(hr))
     {
-        if ( !(dwFlags & MilRTInitialization::HardwareOnly) )
+        if (IsD3D12BackendEnabled() &&
+            (format == MilPixelFormat::PBGRA32bpp) &&
+            !(dwFlags & MilRTInitialization::SoftwareOnly))
+        {
+            MIL_THR(D3D12CreateBitmapRenderTarget(
+                width,
+                height,
+                format,
+                dpiX,
+                dpiY,
+                dwFlags,
+                ppIRenderTargetBitmap
+                ));
+        }
+        else if ( !(dwFlags & MilRTInitialization::HardwareOnly) )
         {
             MIL_THR(CSwRenderTargetBitmap::Create(
                 width,
@@ -403,6 +428,19 @@ CMILFactory::UpdateDisplayState(
     __out_ecount(1) int  *pDisplayCount
     )
 {
+    if (IsD3D12BackendEnabled())
+    {
+        // Ensure g_DisplayManager has a valid CDisplaySet for ClearType / display-settings
+        // queries inside CDrawingContext::Initialize before dispatching to the D3D12 backend.
+        const CDisplaySet *pDisplaySet = NULL;
+        IGNORE_HR(GetCurrentDisplaySet(&pDisplaySet));
+        ReleaseInterfaceNoNULL(pDisplaySet);
+
+        HRESULT hrD3D12 = D3D12UpdateDisplayState(pDisplayStateChanged, pDisplayCount);
+        m_hrLastDisplaySetUpdate = hrD3D12;
+        RRETURN(hrD3D12);
+    }
+
     HRESULT hr = S_OK;
 
     const CDisplaySet *pNewDisplaySet = NULL;
@@ -639,6 +677,19 @@ CMILFactory::CreateDesktopRenderTarget(
     if (NULL == ppIRenderTarget)
     {
         IFC(E_INVALIDARG);
+    }
+
+    if (IsD3D12BackendEnabled() &&
+        !(dwFlags & MilRTInitialization::SoftwareOnly) &&
+        !(dwFlags & MilRTInitialization::Null))
+    {
+        IFC(D3D12CreateDesktopRenderTarget(
+            hwnd,
+            eWindowLayerType,
+            dwFlags,
+            ppIRenderTarget
+            ));
+        goto Cleanup;
     }
 
     //
