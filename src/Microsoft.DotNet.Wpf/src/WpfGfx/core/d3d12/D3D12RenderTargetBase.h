@@ -46,6 +46,16 @@ public:
 
     STDMETHOD(End3D)() override;
 
+    DisplayId GetAssociatedDisplay() const { return m_associatedDisplay; }
+
+    HRESULT RasterizeBrushToD3D11Texture(
+        CMILBrush *pMilBrush,
+        CContextState *pContextState,
+        UINT width,
+        UINT height,
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> &spOutTex
+        );
+
     // IRenderTargetInternal
     STDMETHOD(DrawBitmap)(
         __inout_ecount(1) CContextState *pContextState,
@@ -221,6 +231,24 @@ protected:
         bool fAllowCache = true
         );
 
+    HRESULT UploadVideoFrameToStreamingBitmap(
+        IWGXBitmapSource *pSource,
+        Microsoft::WRL::ComPtr<ID2D1Bitmap1> &spOutBitmap,
+        UINT &uOutWidth,
+        UINT &uOutHeight
+        );
+
+    HRESULT DrawD2DBitmapInternal(
+        CContextState *pContextState,
+        ID2D1Bitmap1 *pBitmap,
+        UINT uBmpWidth,
+        UINT uBmpHeight,
+        IMILEffectList *pIEffect
+        );
+
+    HRESULT Ensure3DSurfaces(UINT desiredSamples);
+    void Release3DSurfaces();
+
     HRESULT ResolveImplicitInputBitmap(
         IMILRenderTargetBitmap *pImplicitInputRTB,
         IWGXBitmap **ppOutBitmap
@@ -375,4 +403,33 @@ protected:
     std::vector<FillRealizationEntry> m_fillRealizationCache;
     std::vector<StrokeRealizationEntry> m_strokeRealizationCache;
     std::vector<BYTE> m_uploadScratch;
+
+    // Native D3D11On12 3D Viewport rendering state & surfaces (Milestone 4)
+    bool m_fIn3D;
+    bool m_f3DCleared;
+    bool m_f3DHasContent;
+    bool m_f3DUseZBuffer;
+    bool m_f3DResolvedBoundInD2D;
+    FLOAT m_fl3DClearZ;
+    D3D11_RECT m_rc3DBounds;
+    UINT m_u3DDesiredSampleCount;
+    UINT m_u3DSampleCount;
+    UINT m_u3DTargetWidth;
+    UINT m_u3DTargetHeight;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_sp3DMsaaColorTex;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_sp3DResolvedColorTex;
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> m_sp3DColorRtv;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_sp3DDepthTex;
+    Microsoft::WRL::ComPtr<ID3D11DepthStencilView> m_sp3DDepthDsv;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> m_sp3DResolvedD2DBitmap;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_sp3DBrushScratchTex;
+    UINT m_u3DBrushScratchWidth;
+    UINT m_u3DBrushScratchHeight;
+
+    // Reusable streaming video bitmap (updated in-place via CopyFromMemory for 60fps MediaElement)
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> m_spVideoStreamingBitmap;
+    UINT m_uVideoBmpWidth;
+    UINT m_uVideoBmpHeight;
+    D2D1_ALPHA_MODE m_videoBmpAlphaMode;
+    bool m_fVideoBitmapUsedSinceFlush;
 };

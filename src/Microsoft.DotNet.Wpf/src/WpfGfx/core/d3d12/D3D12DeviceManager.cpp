@@ -5,6 +5,7 @@
 #include "precomp.hpp"
 #include "D3D12DeviceManager.h"
 #include "D3D12ShaderEffectPipeline.h"
+#include "D3D12Mesh3DPipeline.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -312,6 +313,14 @@ HRESULT CD3D12DeviceManager::InitializeLocked(WpfRenderBackend backend)
         m_spShaderEffectPipeline.reset();
     }
 
+    // 9. Create native GPU 3D mesh pipeline (D3D11On12 SM 5.0 shaders + VB/IB & texture caches)
+    m_spMesh3DPipeline = std::make_unique<CD3D12Mesh3DPipeline>();
+    hr = m_spMesh3DPipeline->EnsureInitialized(m_spD3D11Device.Get(), m_spD3D11Context.Get());
+    if (FAILED(hr))
+    {
+        m_spMesh3DPipeline.reset();
+    }
+
     m_fInitialized = true;
     ++m_ulDisplayUniqueness;
     return S_OK;
@@ -321,6 +330,12 @@ void CD3D12DeviceManager::ReleaseDeviceObjectsLocked()
 {
     m_d2dContextPool.clear();
     m_rtTexturePool.clear();
+
+    if (m_spMesh3DPipeline)
+    {
+        m_spMesh3DPipeline->Reset();
+        m_spMesh3DPipeline.reset();
+    }
 
     if (m_spShaderEffectPipeline)
     {
@@ -562,6 +577,14 @@ CD3D12ShaderEffectPipeline *CD3D12DeviceManager::GetShaderEffectPipeline()
 {
     EnterCriticalSection(&m_cs);
     CD3D12ShaderEffectPipeline *p = m_spShaderEffectPipeline.get();
+    LeaveCriticalSection(&m_cs);
+    return p;
+}
+
+CD3D12Mesh3DPipeline *CD3D12DeviceManager::GetMesh3DPipeline()
+{
+    EnterCriticalSection(&m_cs);
+    CD3D12Mesh3DPipeline *p = m_spMesh3DPipeline.get();
     LeaveCriticalSection(&m_cs);
     return p;
 }

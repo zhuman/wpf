@@ -5,6 +5,7 @@
 #include "precomp.hpp"
 #include "D3D12DeviceManager.h"
 #include "D3D12GeometryCache.h"
+#include "D3D12Mesh3DPipeline.h"
 #include "D3D12ShaderEffectPipeline.h"
 #include "D3D12RenderTargetBase.h"
 #include "D3D12BitmapRenderTarget.h"
@@ -197,6 +198,23 @@ CD3D12RenderTargetBase::CD3D12RenderTargetBase(DisplayId associatedDisplay)
     , m_lastTextAAMode(D2D1_TEXT_ANTIALIAS_MODE_DEFAULT)
     , m_dpiX(96.0f)
     , m_dpiY(96.0f)
+    , m_fIn3D(false)
+    , m_f3DCleared(false)
+    , m_f3DHasContent(false)
+    , m_f3DUseZBuffer(true)
+    , m_f3DResolvedBoundInD2D(false)
+    , m_fl3DClearZ(1.0f)
+    , m_rc3DBounds{}
+    , m_u3DDesiredSampleCount(4)
+    , m_u3DSampleCount(0)
+    , m_u3DTargetWidth(0)
+    , m_u3DTargetHeight(0)
+    , m_u3DBrushScratchWidth(0)
+    , m_u3DBrushScratchHeight(0)
+    , m_uVideoBmpWidth(0)
+    , m_uVideoBmpHeight(0)
+    , m_videoBmpAlphaMode(D2D1_ALPHA_MODE_PREMULTIPLIED)
+    , m_fVideoBitmapUsedSinceFlush(false)
 {
     m_fmtTarget = MilPixelFormat::PBGRA32bpp;
 }
@@ -347,6 +365,11 @@ void CD3D12RenderTargetBase::ReleaseRenderTargetSurface()
         m_spD2DContext->SetTarget(nullptr);
     }
 
+    Release3DSurfaces();
+    m_spVideoStreamingBitmap.Reset();
+    m_uVideoBmpWidth = 0;
+    m_uVideoBmpHeight = 0;
+    m_fVideoBitmapUsedSinceFlush = false;
     m_shaderEffectOutputPool.clear();
     m_spDropShadowOffsetEffect.Reset();
     m_spDropShadowEffect.Reset();
@@ -430,6 +453,8 @@ HRESULT CD3D12RenderTargetBase::FlushD2D()
     HRESULT hr = m_spD2DContext->EndDraw();
     m_fInDraw = false;
     m_fStateValid = false;
+    m_f3DResolvedBoundInD2D = false;
+    m_fVideoBitmapUsedSinceFlush = false;
 
     CD3D12DeviceManager &mgr = CD3D12DeviceManager::GetInstance();
     if (m_uEffectsComposedSinceFlush > 0 || mgr.IsWarp())
@@ -568,21 +593,347 @@ STDMETHODIMP CD3D12RenderTargetBase::Clear(
     return S_OK;
 }
 
+void CD3D12RenderTargetBase::Release3DSurfaces()
+{
+    m_sp3DResolvedD2DBitmap.Reset();
+    m_sp3DDepthDsv.Reset();
+    m_sp3DDepthTex.Reset();
+    m_sp3DColorRtv.Reset();
+    m_sp3DMsaaColorTex.Reset();
+    m_sp3DResolvedColorTex.Reset();
+    m_sp3DBrushScratchTex.Reset();
+    m_u3DSampleCount = 0;
+    m_u3DTargetWidth = 0;
+    m_u3DTargetHeight = 0;
+    m_u3DBrushScratchWidth = 0;
+    m_u3DBrushScratchHeight = 0;
+    m_f3DResolvedBoundInD2D = false;
+    m_fIn3D = false;
+    m_f3DCleared = false;
+    m_f3DHasContent = false;
+}
+
+HRESULT CD3D12RenderTargetBase::Ensure3DSurfaces(UINT desiredSamples)
+{
+    if (m_uWidth == 0 || m_uHeight == 0 || !m_spD2DContext)
+    {
+        return E_UNEXPECTED;
+    }
+
+    ComPtr<ID3D11Device> spD3D11 = CD3D12DeviceManager::GetInstance().GetD3D11Device();
+    if (!spD3D11)
+    {
+        return E_UNEXPECTED;
+    }
+
+    UINT sampleCount = 1u;
+    if (desiredSamples > 1u)
+    {
+        static const UINT kCandidates[] = { 4u, 2u };
+        for (UINT cand : kCandidates)
+        {
+            if (cand > desiredSamples) continue;
+            UINT qColor = 0, qDepth = 0;
+            if (SUCCEEDED(spD3D11->CheckMultisampleQualityLevels(DXGI_FORMAT_B8G8R8A8_UNORM, cand, &qColor)) &&
+                qColor > 0 &&
+                SUCCEEDED(spD3D11->CheckMultisampleQualityLevels(DXGI_FORMAT_D24_UNORM_S8_UINT, cand, &qDepth)) &&
+                qDepth > 0)
+            {
+                sampleCount = cand;
+                break;
+            }
+        }
+    }
+
+    if (m_sp3DResolvedColorTex &&
+        m_sp3DColorRtv &&
+        m_sp3DDepthDsv &&
+        m_sp3DResolvedD2DBitmap &&
+        m_u3DTargetWidth == m_uWidth &&
+        m_u3DTargetHeight == m_uHeight &&
+        m_u3DSampleCount == sampleCount)
+    {
+        return S_OK;
+    }
+
+    if (m_f3DResolvedBoundInD2D && m_spD2DContext && m_fInDraw)
+    {
+        m_spD2DContext->Flush();
+        m_f3DResolvedBoundInD2D = false;
+    }
+
+    m_sp3DResolvedD2DBitmap.Reset();
+    m_sp3DDepthDsv.Reset();
+    m_sp3DDepthTex.Reset();
+    m_sp3DColorRtv.Reset();
+    m_sp3DMsaaColorTex.Reset();
+    m_sp3DResolvedColorTex.Reset();
+    m_u3DSampleCount = 0;
+    m_u3DTargetWidth = 0;
+    m_u3DTargetHeight = 0;
+
+    // 1x resolved BGRA8 color texture (bound as D2D bitmap for compositing onto m_spD2DContext)
+    D3D11_TEXTURE2D_DESC resolvedDesc = {};
+    resolvedDesc.Width = m_uWidth;
+    resolvedDesc.Height = m_uHeight;
+    resolvedDesc.MipLevels = 1;
+    resolvedDesc.ArraySize = 1;
+    resolvedDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    resolvedDesc.SampleDesc.Count = 1;
+    resolvedDesc.SampleDesc.Quality = 0;
+    resolvedDesc.Usage = D3D11_USAGE_DEFAULT;
+    resolvedDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+    HRESULT hr = spD3D11->CreateTexture2D(&resolvedDesc, nullptr, &m_sp3DResolvedColorTex);
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    ComPtr<IDXGISurface> spDxgiSurface;
+    hr = m_sp3DResolvedColorTex.As(&spDxgiSurface);
+    if (SUCCEEDED(hr))
+    {
+        D2D1_BITMAP_PROPERTIES1 bmpProps = D2D1::BitmapProperties1(
+            D2D1_BITMAP_OPTIONS_NONE,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+            96.0f,
+            96.0f);
+        hr = m_spD2DContext->CreateBitmapFromDxgiSurface(
+            spDxgiSurface.Get(), &bmpProps, &m_sp3DResolvedD2DBitmap);
+    }
+
+    if (SUCCEEDED(hr))
+    {
+        if (sampleCount > 1u)
+        {
+            D3D11_TEXTURE2D_DESC msaaDesc = resolvedDesc;
+            msaaDesc.SampleDesc.Count = sampleCount;
+            msaaDesc.BindFlags = D3D11_BIND_RENDER_TARGET;
+            hr = spD3D11->CreateTexture2D(&msaaDesc, nullptr, &m_sp3DMsaaColorTex);
+            if (SUCCEEDED(hr))
+            {
+                hr = spD3D11->CreateRenderTargetView(m_sp3DMsaaColorTex.Get(), nullptr, &m_sp3DColorRtv);
+            }
+        }
+        else
+        {
+            hr = spD3D11->CreateRenderTargetView(m_sp3DResolvedColorTex.Get(), nullptr, &m_sp3DColorRtv);
+        }
+    }
+
+    if (SUCCEEDED(hr))
+    {
+        D3D11_TEXTURE2D_DESC depthDesc = {};
+        depthDesc.Width = m_uWidth;
+        depthDesc.Height = m_uHeight;
+        depthDesc.MipLevels = 1;
+        depthDesc.ArraySize = 1;
+        depthDesc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+        depthDesc.SampleDesc.Count = sampleCount;
+        depthDesc.SampleDesc.Quality = 0;
+        depthDesc.Usage = D3D11_USAGE_DEFAULT;
+        depthDesc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+        hr = spD3D11->CreateTexture2D(&depthDesc, nullptr, &m_sp3DDepthTex);
+        if (SUCCEEDED(hr))
+        {
+            hr = spD3D11->CreateDepthStencilView(m_sp3DDepthTex.Get(), nullptr, &m_sp3DDepthDsv);
+        }
+    }
+
+    if (FAILED(hr))
+    {
+        m_sp3DResolvedD2DBitmap.Reset();
+        m_sp3DDepthDsv.Reset();
+        m_sp3DDepthTex.Reset();
+        m_sp3DColorRtv.Reset();
+        m_sp3DMsaaColorTex.Reset();
+        m_sp3DResolvedColorTex.Reset();
+        return hr;
+    }
+
+    m_u3DSampleCount = sampleCount;
+    m_u3DTargetWidth = m_uWidth;
+    m_u3DTargetHeight = m_uHeight;
+    return S_OK;
+}
+
+HRESULT CD3D12RenderTargetBase::RasterizeBrushToD3D11Texture(
+    CMILBrush *pMilBrush,
+    CContextState *pContextState,
+    UINT width,
+    UINT height,
+    ComPtr<ID3D11Texture2D> &spOutTex)
+{
+    spOutTex.Reset();
+    if (!pMilBrush || !m_spD2DContext || width == 0 || height == 0)
+    {
+        return E_INVALIDARG;
+    }
+
+    CD3D12DeviceManager &mgr = CD3D12DeviceManager::GetInstance();
+    ComPtr<ID3D11Device> spD3D11 = mgr.GetD3D11Device();
+    if (!spD3D11)
+    {
+        return E_UNEXPECTED;
+    }
+
+    if (!m_sp3DBrushScratchTex ||
+        m_u3DBrushScratchWidth != width ||
+        m_u3DBrushScratchHeight != height)
+    {
+        m_sp3DBrushScratchTex.Reset();
+        D3D11_TEXTURE2D_DESC td = {};
+        td.Width = width;
+        td.Height = height;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        HRESULT hrTex = spD3D11->CreateTexture2D(&td, nullptr, &m_sp3DBrushScratchTex);
+        if (FAILED(hrTex))
+        {
+            return hrTex;
+        }
+        m_u3DBrushScratchWidth = width;
+        m_u3DBrushScratchHeight = height;
+    }
+
+    // Create the D2D brush on m_spD2DContext (device-level resource shared across contexts on same ID2D1Device)
+    ComPtr<ID2D1Brush> spD2DBrush;
+    HRESULT hr = CreateD2DBrushFromMILBrush(
+        pMilBrush,
+        pContextState,
+        D2D1::Matrix3x2F::Identity(),
+        spD2DBrush,
+        false,
+        false);
+    if (FAILED(hr) || !spD2DBrush)
+    {
+        return hr;
+    }
+
+    // Acquire a pooled D2D context so we never disturb m_spD2DContext's active BeginDraw/BeginLayer stack
+    ComPtr<ID2D1DeviceContext> spTempCtx;
+    ULONG tempGen = 0;
+    hr = mgr.AcquireD2DDeviceContext(spTempCtx, tempGen);
+    if (FAILED(hr) || !spTempCtx)
+    {
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+
+    ComPtr<IDXGISurface> spSurf;
+    ComPtr<ID2D1Bitmap1> spTargetBmp;
+    hr = m_sp3DBrushScratchTex.As(&spSurf);
+    if (SUCCEEDED(hr))
+    {
+        D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+            D2D1_BITMAP_OPTIONS_TARGET,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+            96.0f,
+            96.0f);
+        hr = spTempCtx->CreateBitmapFromDxgiSurface(spSurf.Get(), &props, &spTargetBmp);
+    }
+
+    if (SUCCEEDED(hr) && spTargetBmp)
+    {
+        spTempCtx->SetTarget(spTargetBmp.Get());
+        spTempCtx->BeginDraw();
+        spTempCtx->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+        spTempCtx->SetTransform(D2D1::Matrix3x2F::Scale(
+            static_cast<FLOAT>(width),
+            static_cast<FLOAT>(height)));
+        spTempCtx->FillRectangle(D2D1::RectF(0.0f, 0.0f, 1.0f, 1.0f), spD2DBrush.Get());
+        hr = spTempCtx->EndDraw();
+        spTempCtx->SetTarget(nullptr);
+    }
+
+    mgr.ReleaseD2DDeviceContext(tempGen, std::move(spTempCtx));
+
+    if (SUCCEEDED(hr))
+    {
+        spOutTex = m_sp3DBrushScratchTex;
+    }
+    return hr;
+}
+
 STDMETHODIMP CD3D12RenderTargetBase::Begin3D(
     __in_ecount(1) MilRectF const &rcBounds,
     MilAntiAliasMode::Enum AntiAliasMode,
     bool fUseZBuffer,
     FLOAT rZ)
 {
-    UNREFERENCED_PARAMETER(rcBounds);
-    UNREFERENCED_PARAMETER(AntiAliasMode);
-    UNREFERENCED_PARAMETER(fUseZBuffer);
-    UNREFERENCED_PARAMETER(rZ);
+    LONG left   = static_cast<LONG>(floorf(rcBounds.left));
+    LONG top    = static_cast<LONG>(floorf(rcBounds.top));
+    LONG right  = static_cast<LONG>(ceilf(rcBounds.right));
+    LONG bottom = static_cast<LONG>(ceilf(rcBounds.bottom));
+
+    if (left < 0) left = 0;
+    if (top < 0) top = 0;
+    if (right > static_cast<LONG>(m_uWidth)) right = static_cast<LONG>(m_uWidth);
+    if (bottom > static_cast<LONG>(m_uHeight)) bottom = static_cast<LONG>(m_uHeight);
+
+    m_fIn3D = true;
+    m_f3DCleared = false;
+    m_f3DHasContent = false;
+    m_f3DUseZBuffer = fUseZBuffer;
+    m_fl3DClearZ = rZ;
+    m_rc3DBounds = { left, top, right, bottom };
+    m_u3DDesiredSampleCount = (AntiAliasMode == MilAntiAliasMode::None) ? 1u : 4u;
     return S_OK;
 }
 
 STDMETHODIMP CD3D12RenderTargetBase::End3D()
 {
+    if (!m_fIn3D)
+    {
+        return S_OK;
+    }
+    m_fIn3D = false;
+
+    if (!m_f3DHasContent || !m_sp3DResolvedD2DBitmap ||
+        m_rc3DBounds.left >= m_rc3DBounds.right ||
+        m_rc3DBounds.top >= m_rc3DBounds.bottom)
+    {
+        return S_OK;
+    }
+
+    CD3D12Mesh3DPipeline *pPipeline = CD3D12DeviceManager::GetInstance().GetMesh3DPipeline();
+    if (m_u3DSampleCount > 1u && m_sp3DMsaaColorTex && m_sp3DResolvedColorTex && pPipeline)
+    {
+        pPipeline->ResolveMsaaToResolved(m_sp3DResolvedColorTex.Get(), m_sp3DMsaaColorTex.Get());
+    }
+
+    HRESULT hr = EnsureBeginDraw();
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    // Composite premultiplied 3D buffer onto m_spD2DContext inside any active BeginLayer clip/opacity
+    m_spD2DContext->SetTransform(D2D1::Matrix3x2F::Identity());
+    m_spD2DContext->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+    m_spD2DContext->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+    m_fStateValid = false;
+
+    const D2D1_RECT_F rc = D2D1::RectF(
+        static_cast<FLOAT>(m_rc3DBounds.left),
+        static_cast<FLOAT>(m_rc3DBounds.top),
+        static_cast<FLOAT>(m_rc3DBounds.right),
+        static_cast<FLOAT>(m_rc3DBounds.bottom));
+
+    m_spD2DContext->DrawBitmap(
+        m_sp3DResolvedD2DBitmap.Get(),
+        &rc,
+        1.0f,
+        D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+        &rc,
+        nullptr);
+
+    m_f3DResolvedBoundInD2D = true;
+    OnContentModified();
     return S_OK;
 }
 
@@ -1680,32 +2031,190 @@ STDMETHODIMP CD3D12RenderTargetBase::DrawInfinitePath(
     return S_OK;
 }
 
-STDMETHODIMP CD3D12RenderTargetBase::DrawBitmap(
-    __inout_ecount(1) CContextState *pContextState,
-    __inout_ecount(1) IWGXBitmapSource *pIBitmap,
-    __inout_ecount_opt(1) IMILEffectList *pIEffect)
+HRESULT CD3D12RenderTargetBase::UploadVideoFrameToStreamingBitmap(
+    IWGXBitmapSource *pSource,
+    ComPtr<ID2D1Bitmap1> &spOutBitmap,
+    UINT &uOutWidth,
+    UINT &uOutHeight)
 {
-    if (!pContextState || !pIBitmap)
+    spOutBitmap.Reset();
+    uOutWidth = 0;
+    uOutHeight = 0;
+
+    if (!pSource || !m_spD2DContext)
     {
         return E_INVALIDARG;
     }
 
-    if (pContextState->AliasedClip.IsEmptyClip())
+    UINT w = 0, h = 0;
+    HRESULT hr = pSource->GetSize(&w, &h);
+    if (FAILED(hr) || w == 0 || h == 0)
     {
-        return S_OK;
+        return FAILED(hr) ? hr : S_FALSE;
     }
 
-    HRESULT hr = EnsureBeginDraw();
+    // Zero-copy fast path if the video frame is already D3D12-backed
+    ComPtr<ID3D12BackedBitmap> spBacked;
+    if (SUCCEEDED(pSource->QueryInterface(__uuidof(ID3D12BackedBitmap), &spBacked)) && spBacked)
+    {
+        spBacked->FlushSourceRenderTarget();
+        if (SUCCEEDED(spBacked->GetD2DBitmapForContext(m_spD2DContext.Get(), &spOutBitmap)) && spOutBitmap)
+        {
+            uOutWidth = w;
+            uOutHeight = h;
+            return S_OK;
+        }
+    }
+
+    MilPixelFormat::Enum fmt = MilPixelFormat::Undefined;
+    hr = pSource->GetPixelFormat(&fmt);
     if (FAILED(hr))
     {
         return hr;
     }
 
-    ComPtr<ID2D1Bitmap1> spBmp;
-    hr = GetD2DBitmapForSource(pIBitmap, spBmp);
-    if (FAILED(hr) || !spBmp)
+    const UINT stride = w * 4u;
+    const size_t totalBytes = static_cast<size_t>(stride) * h;
+    if (m_uploadScratch.size() < totalBytes)
+    {
+        m_uploadScratch.resize(totalBytes);
+    }
+
+    D2D1_ALPHA_MODE alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+    WICRect rcFull = { 0, 0, static_cast<INT>(w), static_cast<INT>(h) };
+
+    if (fmt == MilPixelFormat::PBGRA32bpp)
+    {
+        hr = pSource->CopyPixels(&rcFull, stride, static_cast<UINT>(totalBytes), m_uploadScratch.data());
+        alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+    }
+    else if (fmt == MilPixelFormat::BGR32bpp)
+    {
+        hr = pSource->CopyPixels(&rcFull, stride, static_cast<UINT>(totalBytes), m_uploadScratch.data());
+        alphaMode = D2D1_ALPHA_MODE_IGNORE;
+    }
+    else if (fmt == MilPixelFormat::BGRA32bpp)
+    {
+        hr = pSource->CopyPixels(&rcFull, stride, static_cast<UINT>(totalBytes), m_uploadScratch.data());
+        if (SUCCEEDED(hr))
+        {
+            BYTE *p = m_uploadScratch.data();
+            for (size_t i = 0; i < totalBytes; i += 4)
+            {
+                const UINT a = p[i + 3];
+                if (a < 255)
+                {
+                    p[i + 0] = static_cast<BYTE>((p[i + 0] * a + 127) / 255);
+                    p[i + 1] = static_cast<BYTE>((p[i + 1] * a + 127) / 255);
+                    p[i + 2] = static_cast<BYTE>((p[i + 2] * a + 127) / 255);
+                }
+            }
+        }
+        alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+    }
+    else
+    {
+        IWICBitmapSource *pWicSrc = nullptr;
+        IWICImagingFactory *pWicFactory = nullptr;
+        IWICFormatConverter *pConverter = nullptr;
+        hr = WrapInClosestBitmapInterface(pSource, &pWicSrc);
+        if (SUCCEEDED(hr))
+        {
+            hr = CoCreateInstance(
+                CLSID_WICImagingFactory,
+                nullptr,
+                CLSCTX_INPROC_SERVER,
+                IID_IWICImagingFactory,
+                reinterpret_cast<void **>(&pWicFactory));
+        }
+        if (SUCCEEDED(hr))
+        {
+            hr = pWicFactory->CreateFormatConverter(&pConverter);
+        }
+        if (SUCCEEDED(hr))
+        {
+            hr = pConverter->Initialize(
+                pWicSrc,
+                GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                nullptr,
+                0.0,
+                WICBitmapPaletteTypeCustom);
+        }
+        if (SUCCEEDED(hr))
+        {
+            hr = pConverter->CopyPixels(&rcFull, stride, static_cast<UINT>(totalBytes), m_uploadScratch.data());
+        }
+        ReleaseInterfaceNoNULL(pConverter);
+        ReleaseInterfaceNoNULL(pWicFactory);
+        ReleaseInterfaceNoNULL(pWicSrc);
+        alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+    }
+
+    if (FAILED(hr))
     {
         return hr;
+    }
+
+    // Reuse streaming GPU bitmap in-place across 60fps video frames to avoid per-frame VRAM churn
+    if (m_spVideoStreamingBitmap &&
+        m_uVideoBmpWidth == w &&
+        m_uVideoBmpHeight == h &&
+        m_videoBmpAlphaMode == alphaMode)
+    {
+        if (m_fVideoBitmapUsedSinceFlush && m_fInDraw)
+        {
+            m_spD2DContext->Flush();
+            m_fVideoBitmapUsedSinceFlush = false;
+        }
+        const D2D1_RECT_U rcDest = D2D1::RectU(0, 0, w, h);
+        hr = m_spVideoStreamingBitmap->CopyFromMemory(&rcDest, m_uploadScratch.data(), stride);
+    }
+    else
+    {
+        m_spVideoStreamingBitmap.Reset();
+        m_uVideoBmpWidth = 0;
+        m_uVideoBmpHeight = 0;
+        m_fVideoBitmapUsedSinceFlush = false;
+
+        D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+            D2D1_BITMAP_OPTIONS_NONE,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode),
+            96.0f,
+            96.0f);
+        hr = m_spD2DContext->CreateBitmap(
+            D2D1::SizeU(w, h),
+            m_uploadScratch.data(),
+            stride,
+            &props,
+            &m_spVideoStreamingBitmap);
+        if (SUCCEEDED(hr))
+        {
+            m_uVideoBmpWidth = w;
+            m_uVideoBmpHeight = h;
+            m_videoBmpAlphaMode = alphaMode;
+        }
+    }
+
+    if (SUCCEEDED(hr))
+    {
+        spOutBitmap = m_spVideoStreamingBitmap;
+        uOutWidth = w;
+        uOutHeight = h;
+    }
+    return hr;
+}
+
+HRESULT CD3D12RenderTargetBase::DrawD2DBitmapInternal(
+    CContextState *pContextState,
+    ID2D1Bitmap1 *pBitmap,
+    UINT uBmpWidth,
+    UINT uBmpHeight,
+    IMILEffectList *pIEffect)
+{
+    if (!pContextState || !pBitmap)
+    {
+        return E_INVALIDARG;
     }
 
     D2D1_MATRIX_3X2_F worldToDevice = MatrixToD2D(pContextState->WorldToDevice);
@@ -1713,17 +2222,14 @@ STDMETHODIMP CD3D12RenderTargetBase::DrawBitmap(
     ComPtr<ID2D1Brush> spMask;
     if (pIEffect)
     {
-        hr = ExtractEffectsFromList(pIEffect, worldToDevice, flAlpha, spMask);
+        HRESULT hr = ExtractEffectsFromList(pIEffect, worldToDevice, flAlpha, spMask);
         if (FAILED(hr))
         {
             return hr;
         }
     }
 
-    UINT w = 0, h = 0;
-    pIBitmap->GetSize(&w, &h);
-
-    D2D1_RECT_F srcRect = D2D1::RectF(0.0f, 0.0f, static_cast<FLOAT>(w), static_cast<FLOAT>(h));
+    D2D1_RECT_F srcRect = D2D1::RectF(0.0f, 0.0f, static_cast<FLOAT>(uBmpWidth), static_cast<FLOAT>(uBmpHeight));
     if (pContextState->RenderState && pContextState->RenderState->Options.SourceRectValid)
     {
         const MilPointAndSizeL &sr = pContextState->RenderState->SourceRect;
@@ -1758,18 +2264,51 @@ STDMETHODIMP CD3D12RenderTargetBase::DrawBitmap(
                 D2D1_LAYER_OPTIONS1_NONE),
             nullptr);
         m_spD2DContext->SetTransform(worldToDevice);
-        m_spD2DContext->DrawBitmap(spBmp.Get(), &destRect, 1.0f, interp, &srcRect, nullptr);
+        m_spD2DContext->DrawBitmap(pBitmap, &destRect, 1.0f, interp, &srcRect, nullptr);
         m_spD2DContext->PopLayer();
     }
     else
     {
         m_spD2DContext->SetTransform(worldToDevice);
-        m_spD2DContext->DrawBitmap(spBmp.Get(), &destRect, flAlpha, interp, &srcRect, nullptr);
+        m_spD2DContext->DrawBitmap(pBitmap, &destRect, flAlpha, interp, &srcRect, nullptr);
     }
 
     PopContextClip(fClipPushed);
     OnContentModified();
     return S_OK;
+}
+
+STDMETHODIMP CD3D12RenderTargetBase::DrawBitmap(
+    __inout_ecount(1) CContextState *pContextState,
+    __inout_ecount(1) IWGXBitmapSource *pIBitmap,
+    __inout_ecount_opt(1) IMILEffectList *pIEffect)
+{
+    if (!pContextState || !pIBitmap)
+    {
+        return E_INVALIDARG;
+    }
+
+    if (pContextState->AliasedClip.IsEmptyClip())
+    {
+        return S_OK;
+    }
+
+    HRESULT hr = EnsureBeginDraw();
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    ComPtr<ID2D1Bitmap1> spBmp;
+    hr = GetD2DBitmapForSource(pIBitmap, spBmp);
+    if (FAILED(hr) || !spBmp)
+    {
+        return hr;
+    }
+
+    UINT w = 0, h = 0;
+    pIBitmap->GetSize(&w, &h);
+    return DrawD2DBitmapInternal(pContextState, spBmp.Get(), w, h, pIEffect);
 }
 
 STDMETHODIMP CD3D12RenderTargetBase::DrawGlyphs(
@@ -2635,13 +3174,76 @@ STDMETHODIMP CD3D12RenderTargetBase::DrawMesh3D(
     __inout_ecount_opt(1) CMILShader *pShader,
     __inout_ecount_opt(1) IMILEffectList *pIEffect)
 {
-    // Full native D3D12 3D pipeline lands in Milestone 4.
-    UNREFERENCED_PARAMETER(pContextState);
-    UNREFERENCED_PARAMETER(pBrushContext);
-    UNREFERENCED_PARAMETER(pMesh3D);
-    UNREFERENCED_PARAMETER(pShader);
+    if (!m_fIn3D || !pContextState || !pMesh3D || !pShader)
+    {
+        return S_OK;
+    }
+
+    if (m_rc3DBounds.left >= m_rc3DBounds.right ||
+        m_rc3DBounds.top >= m_rc3DBounds.bottom ||
+        pContextState->AliasedClip.IsEmptyClip())
+    {
+        return S_OK;
+    }
+
+    HRESULT hr = EnsureBeginDraw();
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    CD3D12Mesh3DPipeline *pPipeline = CD3D12DeviceManager::GetInstance().GetMesh3DPipeline();
+    if (!pPipeline)
+    {
+        return S_OK;
+    }
+
+    hr = Ensure3DSurfaces(m_u3DDesiredSampleCount);
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    if (!m_f3DCleared)
+    {
+        if (m_f3DResolvedBoundInD2D && m_spD2DContext && m_fInDraw)
+        {
+            m_spD2DContext->Flush();
+            m_f3DResolvedBoundInD2D = false;
+        }
+        hr = pPipeline->Clear3DTargets(
+            m_sp3DColorRtv.Get(),
+            m_f3DUseZBuffer ? m_sp3DDepthDsv.Get() : nullptr,
+            m_f3DUseZBuffer,
+            m_fl3DClearZ);
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+        m_f3DCleared = true;
+    }
+
     UNREFERENCED_PARAMETER(pIEffect);
-    return S_OK;
+    hr = pPipeline->DrawMesh3D(
+        this,
+        pContextState,
+        pBrushContext,
+        pMesh3D,
+        pShader,
+        m_sp3DColorRtv.Get(),
+        m_f3DUseZBuffer ? m_sp3DDepthDsv.Get() : nullptr,
+        m_uWidth,
+        m_uHeight,
+        m_rc3DBounds,
+        m_f3DUseZBuffer,
+        m_u3DSampleCount > 1u);
+
+    if (SUCCEEDED(hr))
+    {
+        m_f3DHasContent = true;
+        OnContentModified();
+    }
+    return hr;
 }
 
 STDMETHODIMP CD3D12RenderTargetBase::DrawVideo(
@@ -2650,12 +3252,77 @@ STDMETHODIMP CD3D12RenderTargetBase::DrawVideo(
     __inout_ecount_opt(1) IWGXBitmapSource *pIBitmapSource,
     __inout_ecount_opt(1) IMILEffectList *pIEffect)
 {
-    UNREFERENCED_PARAMETER(pSurfaceRenderer);
-    if (pIBitmapSource)
+    if (!pContextState)
     {
-        return DrawBitmap(pContextState, pIBitmapSource, pIEffect);
+        return E_INVALIDARG;
     }
-    return S_OK;
+
+    if (pContextState->AliasedClip.IsEmptyClip())
+    {
+        return S_OK;
+    }
+
+    HRESULT hr = S_OK;
+    IWGXBitmapSource *pFrameBitmap = nullptr;
+    bool fEndRenderRequired = false;
+
+    if (pIBitmapSource == nullptr && pSurfaceRenderer != nullptr)
+    {
+        // Request decoded video frame from MediaPlayer / EVR (mirrors CSwRenderTargetSurface::DrawVideo)
+        hr = pSurfaceRenderer->BeginRender(nullptr, &pFrameBitmap);
+        if (SUCCEEDED(hr))
+        {
+            fEndRenderRequired = true;
+            pIBitmapSource = pFrameBitmap;
+        }
+    }
+
+    if (SUCCEEDED(hr) && pIBitmapSource != nullptr)
+    {
+        hr = EnsureBeginDraw();
+        if (SUCCEEDED(hr))
+        {
+            bool fSavedPrefilter = false;
+            if (pContextState->RenderState)
+            {
+                fSavedPrefilter = pContextState->RenderState->PrefilterEnable;
+                pContextState->RenderState->PrefilterEnable = false;
+            }
+
+            ComPtr<ID2D1Bitmap1> spVideoBmp;
+            UINT w = 0, h = 0;
+            hr = UploadVideoFrameToStreamingBitmap(pIBitmapSource, spVideoBmp, w, h);
+            if (SUCCEEDED(hr) && spVideoBmp && w > 0 && h > 0)
+            {
+                hr = DrawD2DBitmapInternal(pContextState, spVideoBmp.Get(), w, h, pIEffect);
+                if (spVideoBmp.Get() == m_spVideoStreamingBitmap.Get())
+                {
+                    m_fVideoBitmapUsedSinceFlush = true;
+                }
+            }
+            else if (hr == S_FALSE)
+            {
+                hr = S_OK;
+            }
+
+            if (pContextState->RenderState)
+            {
+                pContextState->RenderState->PrefilterEnable = fSavedPrefilter;
+            }
+        }
+    }
+
+    if (fEndRenderRequired && pSurfaceRenderer != nullptr)
+    {
+        HRESULT hrEnd = pSurfaceRenderer->EndRender();
+        if (SUCCEEDED(hr) && FAILED(hrEnd))
+        {
+            hr = hrEnd;
+        }
+    }
+
+    ReleaseInterfaceNoNULL(pFrameBitmap);
+    return hr;
 }
 
 STDMETHODIMP CD3D12RenderTargetBase::BeginLayer(

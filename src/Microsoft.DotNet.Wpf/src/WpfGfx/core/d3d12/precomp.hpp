@@ -20,6 +20,7 @@
 #include "sw\sw.h"
 #include "hw\hw.h"
 #include "resources\resources.h"
+#include "av\internal.h"
 #include "meta\meta.h"
 #include "D3D12Backend.h"
 

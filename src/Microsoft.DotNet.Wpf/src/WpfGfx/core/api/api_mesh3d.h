@@ -161,6 +161,7 @@ public:
         if (index < m_cVertices)
         {
             m_pvec3Vertices[index] = position;
+            ++m_uGeometryVersion;
             hr = S_OK;
         }
 
@@ -168,6 +169,12 @@ public:
     }
 
     // NON-API Functions:
+
+    UINT64 GetMeshId() const
+        { return m_uMeshId; }
+
+    UINT64 GetGeometryVersion() const
+        { return m_uGeometryVersion; }
 
     UINT GetNumIndices() const
         { return m_cIndices; }
@@ -216,6 +223,9 @@ private:
     size_t m_cbSpecularColors;
 
     bool m_fIsColorCacheValid;
+
+    UINT64 m_uMeshId;
+    UINT64 m_uGeometryVersion;
 
 #ifdef DBG
     BOOL m_fDBGPositionsSet;

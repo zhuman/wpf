@@ -22,9 +22,11 @@ MtExtern(CMILLightData);
 
 class CHwShaderPipelineBuilder;
 class CHwPipelineShader;
+class CD3D12Mesh3DPipeline;
 
 class CMILLightData
 {
+    friend class CD3D12Mesh3DPipeline;
 public:
     
     CMILLightData() { Reset(); }

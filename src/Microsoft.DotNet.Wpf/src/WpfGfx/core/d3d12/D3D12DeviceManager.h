@@ -5,6 +5,7 @@
 #pragma once
 
 class CD3D12ShaderEffectPipeline;
+class CD3D12Mesh3DPipeline;
 
 class CD3D12DeviceManager
 {
@@ -35,6 +36,7 @@ public:
     Microsoft::WRL::ComPtr<ID2D1Device> GetD2DDevice() const;
     Microsoft::WRL::ComPtr<IDWriteFactory> GetDWriteFactory() const;
     CD3D12ShaderEffectPipeline *GetShaderEffectPipeline();
+    CD3D12Mesh3DPipeline *GetMesh3DPipeline();
 
     CRITICAL_SECTION &GetDeviceLock() { return m_cs; }
 
@@ -124,6 +126,7 @@ private:
     Microsoft::WRL::ComPtr<ID2D1Device> m_spD2DDevice;
     Microsoft::WRL::ComPtr<IDWriteFactory> m_spDWriteFactory;
     std::unique_ptr<CD3D12ShaderEffectPipeline> m_spShaderEffectPipeline;
+    std::unique_ptr<CD3D12Mesh3DPipeline> m_spMesh3DPipeline;
 
     struct PooledRTTexture
     {

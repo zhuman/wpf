@@ -56,6 +56,7 @@
     <ClCompile Include="D3D12Backend.cpp" />
     <ClCompile Include="D3D12DeviceManager.cpp" />
     <ClCompile Include="D3D12GeometryCache.cpp" />
+    <ClCompile Include="D3D12Mesh3DPipeline.cpp" />
     <ClCompile Include="D3D12ShaderEffectPipeline.cpp" />
     <ClCompile Include="D3D12WucHost.cpp" />
     <ClCompile Include="D3D12RenderTargetBase.cpp" />
@@ -124,6 +125,8 @@
     <ClInclude Include="D3D12Backend.h" />
     <ClInclude Include="D3D12DeviceManager.h" />
     <ClInclude Include="D3D12GeometryCache.h" />
+    <ClInclude Include="D3D12Mesh3DPipeline.h" />
+    <ClInclude Include="D3D12Mesh3DShaders.h" />
     <ClInclude Include="D3D12ShaderConvBridge.h" />
     <ClInclude Include="D3D12ShaderEffectPipeline.h" />
     <ClInclude Include="D3D12WucHost.h" />
