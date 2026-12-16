@@ -716,8 +716,6 @@ CInteropDeviceBitmap::CreateFrontBuffer()
                 hSharedHandle,
                 pDBCS
                 ));
-
-            m_luidDevice = pD3DDevice->GetD3DAdapterLUID();
         }
 
         fSucceeded = true;
@@ -811,7 +809,7 @@ CInteropDeviceBitmap::UpdateFrontBuffer()
         IFC(m_poDeviceBitmapInfo->m_pbcs->UpdateSurface(
             m_cUserDirtyRects,
             m_rgUserDirtyRects,
-            m_pIUserSurface
+            m_userSurface
             ));
 
         // Update bitmap validity and dirty it for cross adapter purposes

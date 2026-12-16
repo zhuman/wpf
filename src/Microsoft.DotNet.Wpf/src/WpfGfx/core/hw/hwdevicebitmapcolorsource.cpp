@@ -21,6 +21,7 @@
 
 #include "precomp.hpp"
 
+using namespace Microsoft::WRL;
 
 MtDefine(CHwDeviceBitmapColorSource, MILRender, "CHwDeviceBitmapColorSource");
 
@@ -609,6 +610,41 @@ CHwDeviceBitmapColorSource::UpdateSurface(
 Cleanup:
 
     RRETURN(hr);
+}
+
+HRESULT CHwDeviceBitmapColorSource::UpdateSurface(
+    __in UINT cDirtyRects,
+    __in_ecount(cDirtyRects) const CMilRectU* prgDirtyRects,
+    __in_ecount(1) ID3DUserProvidedSharedSurface* pISrcSurface)
+{
+    Assert(cDirtyRects > 0);
+
+    ENTER_DEVICE_FOR_SCOPE(*m_pDevice);
+
+    ComPtr<IDirect3DDevice9On12> device9on12;
+    ComPtr<IDirect3DSurface9> surface9;
+
+    m_pDevice->GetUnderlyingDevice9on12(&device9on12);
+    (void)pISrcSurface->GetUserSurfaceNoRef()->QueryInterface(IID_PPV_ARGS(&surface9));
+
+    if (device9on12 && pISrcSurface->IsOnD3D12())
+    {
+        RETURN_IF_FAILED(UpdateSurfaceSharedHandleD3D9on12(cDirtyRects, prgDirtyRects, pISrcSurface));
+    }
+    else if (pISrcSurface->IsLegacyD3D9SharingSupported() && m_hSharedHandle && surface9)
+    {
+        RETURN_IF_FAILED(UpdateSurfaceSharedHandle(cDirtyRects, prgDirtyRects, surface9.Get()));
+    }
+    else if (pISrcSurface->IsSoftwareFallbackSupported() && surface9)
+    {
+        RETURN_IF_FAILED(UpdateSurfaceSoftware(cDirtyRects, prgDirtyRects, surface9.Get()));
+    }
+    else
+    {
+        RRETURN(WGXERR_D3DI_INVALIDSURFACEUSAGE);
+    }
+
+    return S_OK;
 }
 
 //+-----------------------------------------------------------------------------

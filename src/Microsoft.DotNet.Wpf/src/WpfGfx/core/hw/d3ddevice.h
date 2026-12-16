@@ -757,8 +757,12 @@ public:
 
     void GetUnderlyingDevice9on12(_COM_Outptr_ IDirect3DDevice9On12** ppDevice)
     {
-        *ppDevice = m_pD3DDeviceOn12;
-        m_pD3DDeviceOn12->AddRef();
+        *ppDevice = nullptr;
+        if (m_pD3DDeviceOn12)
+        {
+            *ppDevice = m_pD3DDeviceOn12;
+            m_pD3DDeviceOn12->AddRef();
+        }
     }
 
 #if DBG==1
