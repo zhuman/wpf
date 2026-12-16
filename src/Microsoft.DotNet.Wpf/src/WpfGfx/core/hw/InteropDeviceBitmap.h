@@ -40,9 +40,20 @@ public:
         __deref_out CInteropDeviceBitmap **ppInteropDeviceBitmap
         );
 
+    static HRESULT CreateFromSharedHandles(
+        __in HANDLE hSurfaceHandle,
+        __in_opt HANDLE hFenceHandle,
+        __in_range(0, DBL_MAX) double dpiX,
+        __in_range(0, DBL_MAX) double dpiY,
+        UINT uVersion,
+        __in FrontBufferAvailableCallbackPtr pfnAvailable,
+        bool isSoftwareFallbackEnabled,
+        __deref_out CInteropDeviceBitmap **ppInteropDeviceBitmap
+        );
+
     HRESULT AddUserDirtyRect(__in const CMilRectU &rc);
 
-    HRESULT Present();
+    HRESULT Present(UINT64 fenceValue = 0);
 
     void Detach();
 
@@ -87,17 +98,33 @@ protected:
         );
 
 private:
-    
+    static HRESULT CreateInternal(
+        __in std::shared_ptr<ID3DUserProvidedSharedSurface> userSurface,
+        __in_range(0, DBL_MAX) double dpiX,
+        __in_range(0, DBL_MAX) double dpiY,
+        UINT uVersion,
+        __in FrontBufferAvailableCallbackPtr pfnAvailable,
+        bool isSoftwareFallbackEnabled,
+        __deref_out CInteropDeviceBitmap **ppInteropDeviceBitmap
+        );
+
     static FrontBufferUpdateMethod GetUpdateMethod(
         const ID3DUserProvidedSharedSurface* userSurface
         );
-    
-    HRESULT UpdateFrontBuffer();
+
+    static HRESULT GetDisplayFromUserSurface(
+        __in ID3DUserProvidedSharedSurface* pUserSurface,
+        LUID adapterLuid,
+        __deref_out const CDisplay **ppDisplay
+        );
+
+    HRESULT UpdateFrontBuffer(UINT64 fenceValue);
 
     HRESULT CreateFrontBuffer();
-    HRESULT GetDisplayFromUserDevice(__deref_out const CDisplay **ppDisplay); 
+    HRESULT GetDisplayFromUserDevice(__deref_out const CDisplay **ppDisplay);
 
     void NotifyAdapterStatusInternal(UINT uAdapter, bool fIsValid);
+    void HandleAdapterStatusChange(bool fIsValid);
 
     HRESULT CopyToSoftwareBitmap(__deref_inout IWGXBitmap **ppBitmap);
 

@@ -8,6 +8,7 @@ using MS.Internal;
 using MS.Internal.KnownBoxes;
 using MS.Win32.PresentationCore;
 using System.ComponentModel;
+using System.Runtime.InteropServices;
 using System.Windows.Media;
 using System.Windows.Media.Composition;
 using System.Windows.Media.Imaging;
@@ -132,18 +133,44 @@ namespace System.Windows.Interop
             }
 
             // In case the user passed in something like "(D3DResourceType)-1"
-            if (backBufferType != D3DResourceType.IDirect3DSurface9)
+            if (backBufferType != D3DResourceType.IDirect3DSurface9 &&
+                backBufferType != D3DResourceType.Direct3D11On12Texture &&
+                backBufferType != D3DResourceType.SurfaceAndFenceHandles)
             {
                 throw new ArgumentOutOfRangeException(nameof(backBufferType));
             }
 
-            // Early-out if the current back buffer equals the new one. If the front buffer
-            // is not available and software fallback is not enabled, _pUserSurfaceUnsafe 
-            // will be null and this check will fail. We don't want a null backBuffer to 
-            // early-out when the front buffer isn't available.
-            if (backBuffer != IntPtr.Zero && backBuffer == _pUserSurfaceUnsafe)
+            D3DSurfaceAndFenceHandles sharedHandles = default;
+            if (backBufferType == D3DResourceType.SurfaceAndFenceHandles)
             {
-                return;
+                if (backBuffer != IntPtr.Zero)
+                {
+                    unsafe
+                    {
+                        sharedHandles = *(D3DSurfaceAndFenceHandles*)backBuffer.ToPointer();
+                    }
+
+                    if (sharedHandles.SurfaceHandle != IntPtr.Zero &&
+                        _backBufferType == D3DResourceType.SurfaceAndFenceHandles &&
+                        sharedHandles.SurfaceHandle == _surfaceHandleUnsafe &&
+                        sharedHandles.FenceHandle == _fenceHandleUnsafe)
+                    {
+                        return;
+                    }
+                }
+            }
+            else
+            {
+                // Early-out if the current back buffer equals the new one. If the front buffer
+                // is not available and software fallback is not enabled, _pUserSurfaceUnsafe
+                // will be null and this check will fail. We don't want a null backBuffer to
+                // early-out when the front buffer isn't available.
+                if (backBuffer != IntPtr.Zero &&
+                    backBufferType == _backBufferType &&
+                    backBuffer == _pUserSurfaceUnsafe)
+                {
+                    return;
+                }
             }
             
             SafeMILHandle newBitmap = null;
@@ -154,17 +181,38 @@ namespace System.Windows.Interop
             // in a null _pInteropDeviceBitmap at the end
             if (backBuffer != IntPtr.Zero)
             {
-                HRESULT.Check(UnsafeNativeMethods.InteropDeviceBitmap.Create(
-                    backBuffer,
-                    _dpiX,
-                    _dpiY,
-                    ++_version,
-                    _availableCallback,
-                    enableSoftwareFallback,
-                    out newBitmap,
-                    out newPixelWidth,
-                    out newPixelHeight
-                    ));
+                if (backBufferType == D3DResourceType.SurfaceAndFenceHandles)
+                {
+                    if (sharedHandles.SurfaceHandle != IntPtr.Zero)
+                    {
+                        HRESULT.Check(UnsafeNativeMethods.InteropDeviceBitmap.CreateFromSharedHandles(
+                            sharedHandles.SurfaceHandle,
+                            sharedHandles.FenceHandle,
+                            _dpiX,
+                            _dpiY,
+                            ++_version,
+                            _availableCallback,
+                            enableSoftwareFallback,
+                            out newBitmap,
+                            out newPixelWidth,
+                            out newPixelHeight
+                            ));
+                    }
+                }
+                else
+                {
+                    HRESULT.Check(UnsafeNativeMethods.InteropDeviceBitmap.Create(
+                        backBuffer,
+                        _dpiX,
+                        _dpiY,
+                        ++_version,
+                        _availableCallback,
+                        enableSoftwareFallback,
+                        out newBitmap,
+                        out newPixelWidth,
+                        out newPixelHeight
+                        ));
+                }
             }
 
             //
@@ -185,6 +233,7 @@ namespace System.Windows.Interop
                 
                 // 3. We are no longer dirty
                 _isDirty = false;
+                _fenceValue = 0;
 
                 // Note: We don't need to do anything to the event because we're under
                 //       the protection of Lock
@@ -193,7 +242,19 @@ namespace System.Windows.Interop
             // If anything about the new surface were unacceptible, we would have recieved
             // a bad HRESULT from Create() so everything must be good
             _pInteropDeviceBitmap = newBitmap;
-            _pUserSurfaceUnsafe = backBuffer;
+            _backBufferType = backBufferType;
+            if (backBufferType == D3DResourceType.SurfaceAndFenceHandles)
+            {
+                _pUserSurfaceUnsafe = IntPtr.Zero;
+                _surfaceHandleUnsafe = sharedHandles.SurfaceHandle;
+                _fenceHandleUnsafe = sharedHandles.FenceHandle;
+            }
+            else
+            {
+                _pUserSurfaceUnsafe = backBuffer;
+                _surfaceHandleUnsafe = IntPtr.Zero;
+                _fenceHandleUnsafe = IntPtr.Zero;
+            }
             _pixelWidth = newPixelWidth;
             _pixelHeight = newPixelHeight;
             _isSoftwareFallbackEnabled = enableSoftwareFallback;
@@ -253,11 +314,28 @@ namespace System.Windows.Interop
         /// </summary>
         public void Unlock()
         {
+            Unlock(0);
+        }
+
+        /// <summary>
+        ///     Unlocks the D3DImage with a GPU fence value that the compositor must wait on
+        ///     before copying the dirty regions from the back buffer to the front buffer.
+        ///
+        ///     Can only be called while locked.
+        /// </summary>
+        [CLSCompliant(false)]
+        public void Unlock(ulong fenceValue)
+        {
             WritePreamble();
             
             if (_lockCount == 0)
             {
                 throw new InvalidOperationException(SR.Image_MustBeLocked);
+            }
+
+            if (fenceValue != 0)
+            {
+                _fenceValue = fenceValue;
             }
 
             --_lockCount;
@@ -543,8 +621,24 @@ namespace System.Windows.Interop
             _dpiY = source._dpiY;
             
             Lock();
-            // If we've lost the front buffer, _pUserSurface unsafe will be null
-            SetBackBuffer(D3DResourceType.IDirect3DSurface9, source._pUserSurfaceUnsafe);
+            // If we've lost the front buffer, the cached surface pointer/handles will be zero
+            if (source._backBufferType == D3DResourceType.SurfaceAndFenceHandles &&
+                source._surfaceHandleUnsafe != IntPtr.Zero)
+            {
+                unsafe
+                {
+                    D3DSurfaceAndFenceHandles handles = new()
+                    {
+                        SurfaceHandle = source._surfaceHandleUnsafe,
+                        FenceHandle = source._fenceHandleUnsafe
+                    };
+                    SetBackBuffer(source._backBufferType, (IntPtr)(&handles), source._isSoftwareFallbackEnabled);
+                }
+            }
+            else
+            {
+                SetBackBuffer(source._backBufferType, source._pUserSurfaceUnsafe, source._isSoftwareFallbackEnabled);
+            }
             Unlock();
         }
 
@@ -643,6 +737,8 @@ namespace System.Windows.Interop
                     // the same surface pointer is still a no-op. The user is responsible for calling SetBackBuffer 
                     // again (possibly with a null value) to force the release of this pointer.
                     img._pUserSurfaceUnsafe = IntPtr.Zero;
+                    img._surfaceHandleUnsafe = IntPtr.Zero;
+                    img._fenceHandleUnsafe = IntPtr.Zero;
                 }
             }
         
@@ -704,6 +800,7 @@ namespace System.Windows.Interop
                 }
                 
                 data.hEvent = (ulong)hDuplicate.ToPointer();
+                data.FenceValue = _fenceValue;
 
                 // Send packed command structure
 
@@ -722,6 +819,7 @@ namespace System.Windows.Interop
             }
 
             _isDirty = false;
+            _fenceValue = 0;
 
             // Block on next Lock
             _canWriteEvent.Reset();
@@ -901,6 +999,19 @@ namespace System.Windows.Interop
         // Pointer to the user's surface that IS NOT ADDREF'D (hence the unsafe). Used
         // only for cloning purposes. This can be IntPtr.Zero!
         private IntPtr _pUserSurfaceUnsafe;
+        private IntPtr _surfaceHandleUnsafe;
+        private IntPtr _fenceHandleUnsafe;
+        private D3DResourceType _backBufferType;
+
+        // Fence value passed via Unlock(ulong) to be waited on before copying the next Present.
+        private ulong _fenceValue;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct D3DSurfaceAndFenceHandles
+        {
+            internal IntPtr SurfaceHandle;
+            internal IntPtr FenceHandle;
+        }
 
         // Whether or not the user wanted software fallback for the last back buffer.
         private bool _isSoftwareFallbackEnabled;

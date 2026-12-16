@@ -108,7 +108,8 @@ public:
     virtual HRESULT UpdateSurface(
         __in UINT cDirtyRects,
         __in_ecount(cDirtyRects) const CMilRectU* prgDirtyRects,
-        __in_ecount(1) ID3DUserProvidedSharedSurface* pISrcSurface
+        __in_ecount(1) ID3DUserProvidedSharedSurface* pISrcSurface,
+        UINT64 fenceValue = 0
         );
     
     virtual __out_opt CD3DSurface *GetValidTransferSurfaceNoRef();
@@ -166,7 +167,8 @@ private:
     HRESULT UpdateSurfaceSharedHandleD3D9on12(
         UINT cDirtyRects,
         __in_ecount(cDirtyRects) const CMilRectU* prgDirtyRects,
-        __in_ecount(1) ID3DUserProvidedSharedSurface* pISrcSurface
+        __in_ecount(1) ID3DUserProvidedSharedSurface* pISrcSurface,
+        UINT64 fenceValue
         );
 
     HRESULT UpdateSurfaceSoftware(

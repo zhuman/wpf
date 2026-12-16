@@ -64,6 +64,26 @@ public:
     static HRESULT Startup();
     static void Shutdown();
 
+    //
+    // Look up the WPF-owned primary DIRECT command queue associated with a
+    // WPF-owned ID3D12Device passed to Direct3DCreate9On12Ex.
+    //
+    static HRESULT GetOwnedD3D12DirectQueue(
+        _In_ ID3D12Device *pD3D12Device,
+        _COM_Outptr_ ID3D12CommandQueue **ppDirectQueue
+        );
+
+    //
+    // Open NT shared handles for a D3D12 resource and optional D3D12 fence on
+    // the matching WPF-owned ID3D12Device.
+    //
+    static HRESULT OpenSharedD3D12Handles(
+        _In_ HANDLE hSurfaceHandle,
+        _In_opt_ HANDLE hFenceHandle,
+        _COM_Outptr_ ID3D12Resource **ppResource,
+        _COM_Outptr_result_maybenull_ ID3D12Fence **ppFence
+        );
+
 private:
     // This class is not supposed to be used by anything
     // except CDisplaySet and CDisplayManager.

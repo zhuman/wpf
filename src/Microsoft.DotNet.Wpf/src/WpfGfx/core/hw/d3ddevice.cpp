@@ -251,6 +251,9 @@ CD3DDeviceLevel1::CD3DDeviceLevel1(
 
     m_pD3DDevice = NULL;
     m_pD3DDeviceEx = NULL;
+    m_pD3DDeviceOn12 = NULL;
+    m_pD3D12Device = NULL;
+    m_pD3D12DirectQueue = NULL;
 
     m_RenderTargetTestStatusX8R8G8B8.hrTest = WGXERR_NOTINITIALIZED;
     m_RenderTargetTestStatusX8R8G8B8.hrTestGetDC = WGXERR_NOTINITIALIZED;
@@ -320,6 +323,10 @@ CD3DDeviceLevel1::Init(
 
     Assert(m_pD3DDevice == NULL);
     Assert(m_pD3DDeviceEx == NULL);
+    Assert(m_pD3DDeviceOn12 == NULL);
+    Assert(m_pD3D12Device == NULL);
+    Assert(m_pD3D12DirectQueue == NULL);
+    Assert(!m_pD3D12CopyManager);
 
     IDirect3D9* pd3d9 = NULL;
 
@@ -427,6 +434,16 @@ CD3DDeviceLevel1::Init(
 
     IGNORE_HR(m_pD3DDevice->QueryInterface(IID_IDirect3DDevice9Ex, (void**)&m_pD3DDeviceEx));
     IGNORE_HR(m_pD3DDevice->QueryInterface(IID_PPV_ARGS(&m_pD3DDeviceOn12)));
+
+    if (m_pD3DDeviceOn12)
+    {
+        if (SUCCEEDED(m_pD3DDeviceOn12->GetD3D12Device(IID_PPV_ARGS(&m_pD3D12Device))) && m_pD3D12Device)
+        {
+            IGNORE_HR(CD3DModuleLoader::GetOwnedD3D12DirectQueue(m_pD3D12Device, &m_pD3D12DirectQueue));
+        }
+
+        IGNORE_HR(CD3D12CopyManager::Create(m_pD3DDeviceOn12, m_pD3D12DirectQueue, m_pD3D12CopyManager));
+    }
 
     m_ManagedPool = IsExtendedDevice() ? D3DPOOL_MANAGED_INTERNAL : D3DPOOL_MANAGED;
 
@@ -580,8 +597,12 @@ Cleanup:
 
     if (FAILED(hr))
     {
-        ReleaseInterface(m_pD3DDevice);
+        m_pD3D12CopyManager.reset();
+        ReleaseInterface(m_pD3D12DirectQueue);
+        ReleaseInterface(m_pD3D12Device);
+        ReleaseInterface(m_pD3DDeviceOn12);
         ReleaseInterface(m_pD3DDeviceEx);
+        ReleaseInterface(m_pD3DDevice);
     }
     RRETURN(HandleDIE(hr));
 }
@@ -849,6 +870,8 @@ CD3DDeviceLevel1::~CD3DDeviceLevel1()
                                           // ReleaseUseOfRenderTarget does
                                           // nothing.
 
+    m_pD3D12CopyManager.reset();
+
     ReleaseInterface(m_pHwIndexBuffer);
     ReleaseInterface(m_pHwVertexBuffer);
 
@@ -858,6 +881,9 @@ CD3DDeviceLevel1::~CD3DDeviceLevel1()
     // use at this point
     Assert(m_pDepthStencilBufferForCurrentRTNoRef == NULL);
 
+    ReleaseInterface(m_pD3D12DirectQueue);
+    ReleaseInterface(m_pD3D12Device);
+    ReleaseInterface(m_pD3DDeviceOn12);
     ReleaseInterface(m_pD3DDevice);
 
 #if DBG

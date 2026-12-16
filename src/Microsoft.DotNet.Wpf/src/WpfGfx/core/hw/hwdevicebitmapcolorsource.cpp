@@ -615,7 +615,8 @@ Cleanup:
 HRESULT CHwDeviceBitmapColorSource::UpdateSurface(
     __in UINT cDirtyRects,
     __in_ecount(cDirtyRects) const CMilRectU* prgDirtyRects,
-    __in_ecount(1) ID3DUserProvidedSharedSurface* pISrcSurface)
+    __in_ecount(1) ID3DUserProvidedSharedSurface* pISrcSurface,
+    UINT64 fenceValue)
 {
     Assert(cDirtyRects > 0);
 
@@ -627,11 +628,23 @@ HRESULT CHwDeviceBitmapColorSource::UpdateSurface(
     m_pDevice->GetUnderlyingDevice9on12(&device9on12);
     (void)pISrcSurface->GetUserSurfaceNoRef()->QueryInterface(IID_PPV_ARGS(&surface9));
 
-    if (device9on12 && pISrcSurface->IsOnD3D12())
+    if (device9on12 && m_pDevice->GetD3D12CopyManagerNoRef() && pISrcSurface->IsOnD3D12())
     {
-        RETURN_IF_FAILED(UpdateSurfaceSharedHandleD3D9on12(cDirtyRects, prgDirtyRects, pISrcSurface));
+        HRESULT hrCopy = UpdateSurfaceSharedHandleD3D9on12(cDirtyRects, prgDirtyRects, pISrcSurface, fenceValue);
+        if (SUCCEEDED(hrCopy))
+        {
+            return S_OK;
+        }
+
+        // If the user's D3D9on12 surface lives on a different ID3D12Device than WPF's
+        // owned D3D12 device, fall back to legacy D3D9 shared-handle or software copy.
+        if (hrCopy != D3DERR_INVALIDDEVICE || !surface9)
+        {
+            RRETURN(hrCopy);
+        }
     }
-    else if (pISrcSurface->IsLegacyD3D9SharingSupported() && m_hSharedHandle && surface9)
+
+    if (pISrcSurface->IsLegacyD3D9SharingSupported() && m_hSharedHandle && surface9)
     {
         RETURN_IF_FAILED(UpdateSurfaceSharedHandle(cDirtyRects, prgDirtyRects, surface9.Get()));
     }
@@ -790,35 +803,38 @@ HRESULT
 CHwDeviceBitmapColorSource::UpdateSurfaceSharedHandleD3D9on12(
     UINT cDirtyRects,
     __in_ecount(cDirtyRects) const CMilRectU* prgDirtyRects,
-    __in_ecount(1) ID3DUserProvidedSharedSurface* pISrcSurface
+    __in_ecount(1) ID3DUserProvidedSharedSurface* pISrcSurface,
+    UINT64 fenceValue
     )
 {
     using namespace Microsoft::WRL;
 
-    HRESULT hr = S_OK;
-
-    Assert(m_hSharedHandle);
-
-    if (pISrcSurface->IsOnD3D12())
+    CD3D12CopyManager* pCopyManager = m_pDevice->GetD3D12CopyManagerNoRef();
+    if (pCopyManager && pISrcSurface->IsOnD3D12())
     {
         ComPtr<IDirect3DSurface9> pIDestSurface;
 
-        // The source device is also 9on12, so we can use fences to synchronize rather than needing to synchronize on the CPU
+        // Both surfaces can synchronize on D3D12 queues using fences without a CPU readback stall.
         RETURN_IF_FAILED(m_pVidMemOnlyTexture->GetID3DSurfaceLevel(0, &pIDestSurface));
 
-        RETURN_IF_FAILED(pISrcSurface->CopyDirtyRegions(cDirtyRects, prgDirtyRects, pIDestSurface.Get()));
-    }
-    else
-    {
-        // Attempt to fallback to legacy D3D9 surface sharing, if this is a D3D9 surface
-        ComPtr<IDirect3DSurface9> pISrcSurface9;
-        if (FAILED(pISrcSurface->GetUserSurfaceNoRef()->QueryInterface(IID_PPV_ARGS(&pISrcSurface9))))
-        {
-            RRETURN(WGXERR_D3DI_INVALIDSURFACEDEVICE);
-        }
+        RETURN_IF_FAILED(pISrcSurface->CopyDirtyRegions(
+            pCopyManager,
+            cDirtyRects,
+            prgDirtyRects,
+            pIDestSurface.Get(),
+            fenceValue));
 
-        RETURN_IF_FAILED(UpdateSurfaceSharedHandle(cDirtyRects, prgDirtyRects, pISrcSurface9.Get()));
+        return S_OK;
     }
+
+    // Attempt to fallback to legacy D3D9 surface sharing, if this is a D3D9 surface
+    ComPtr<IDirect3DSurface9> pISrcSurface9;
+    if (!m_hSharedHandle || FAILED(pISrcSurface->GetUserSurfaceNoRef()->QueryInterface(IID_PPV_ARGS(&pISrcSurface9))))
+    {
+        RRETURN(WGXERR_D3DI_INVALIDSURFACEDEVICE);
+    }
+
+    RETURN_IF_FAILED(UpdateSurfaceSharedHandle(cDirtyRects, prgDirtyRects, pISrcSurface9.Get()));
 
     return S_OK;
 }

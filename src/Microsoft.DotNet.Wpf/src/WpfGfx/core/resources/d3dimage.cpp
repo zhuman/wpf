@@ -263,7 +263,7 @@ CMilD3DImageDuce::ProcessPresent(
 
     if (m_pInteropDeviceBitmap)
     {
-        IFC(m_pInteropDeviceBitmap->Present());
+        IFC(m_pInteropDeviceBitmap->Present(pCmd->FenceValue));
 
         // Fetch the last software copy of the user's surface. This will be NULL unless
         // both the front buffer is unavailable and software fallback has been enabled.

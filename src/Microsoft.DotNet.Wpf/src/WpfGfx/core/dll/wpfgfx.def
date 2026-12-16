@@ -122,6 +122,7 @@ EXPORTS
     MIL3DCalcProjected2DBounds
 
     InteropDeviceBitmap_Create
+    InteropDeviceBitmap_CreateFromSharedHandles
     InteropDeviceBitmap_Detach
     InteropDeviceBitmap_AddDirtyRect
     InteropDeviceBitmap_GetAsSoftwareBitmap

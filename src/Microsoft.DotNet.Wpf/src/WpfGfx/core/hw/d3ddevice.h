@@ -19,9 +19,12 @@
 //
 //------------------------------------------------------------------------------
 
+#include <memory>
+
 class CD3DSwapChain;
 class CD3DDeviceVertexBuffer;
 class CD3DDeviceIndexBuffer;
+class CD3D12CopyManager;
 interface IMediaDeviceConsumer;
 
 MtExtern(CD3DDeviceLevel1);
@@ -755,7 +758,7 @@ public:
         return m_resourceManager.IsInAUseContext();
     }
 
-    void GetUnderlyingDevice9on12(_COM_Outptr_ IDirect3DDevice9On12** ppDevice)
+    void GetUnderlyingDevice9on12(_COM_Outptr_result_maybenull_ IDirect3DDevice9On12** ppDevice) const
     {
         *ppDevice = nullptr;
         if (m_pD3DDeviceOn12)
@@ -763,6 +766,31 @@ public:
             *ppDevice = m_pD3DDeviceOn12;
             m_pD3DDeviceOn12->AddRef();
         }
+    }
+
+    void GetUnderlyingD3D12Device(_COM_Outptr_result_maybenull_ ID3D12Device** ppDevice) const
+    {
+        *ppDevice = nullptr;
+        if (m_pD3D12Device)
+        {
+            *ppDevice = m_pD3D12Device;
+            m_pD3D12Device->AddRef();
+        }
+    }
+
+    void GetUnderlyingD3D12DirectQueue(_COM_Outptr_result_maybenull_ ID3D12CommandQueue** ppQueue) const
+    {
+        *ppQueue = nullptr;
+        if (m_pD3D12DirectQueue)
+        {
+            *ppQueue = m_pD3D12DirectQueue;
+            m_pD3D12DirectQueue->AddRef();
+        }
+    }
+
+    CD3D12CopyManager* GetD3D12CopyManagerNoRef() const
+    {
+        return m_pD3D12CopyManager.get();
     }
 
 #if DBG==1
@@ -956,6 +984,9 @@ private:
     IDirect3DDevice9 *m_pD3DDevice;
     IDirect3DDevice9Ex *m_pD3DDeviceEx;
     IDirect3DDevice9On12 *m_pD3DDeviceOn12;
+    ID3D12Device *m_pD3D12Device;
+    ID3D12CommandQueue *m_pD3D12DirectQueue;
+    std::shared_ptr<CD3D12CopyManager> m_pD3D12CopyManager;
 
     TargetFormatTestStatus m_RenderTargetTestStatusX8R8G8B8;
     TargetFormatTestStatus m_RenderTargetTestStatusA8R8G8B8;

@@ -2054,6 +2054,7 @@ struct MILCMD_D3DIMAGE_PRESENT
     MILCMD Type;
     HMIL_RESOURCE Handle;
     UINT64 hEvent;
+    UINT64 FenceValue;
 };
 
 struct MILCMD_BITMAP_SOURCE

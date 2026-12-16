@@ -748,6 +748,15 @@ Cleanup:
 
 HRESULT CD3DDeviceManager::GetAdapterIdFromLuid(LUID adapterLuid, _Out_ INT* adapterId)
 {
+    if (!adapterId)
+    {
+        RRETURN(E_INVALIDARG);
+    }
+
+    *adapterId = -1;
+
+    CGuard<CCriticalSection> oGuard(m_csManagement);
+
     if (!m_pID3D)
     {
         RRETURN(E_ILLEGAL_METHOD_CALL);
@@ -758,13 +767,13 @@ HRESULT CD3DDeviceManager::GetAdapterIdFromLuid(LUID adapterLuid, _Out_ INT* ada
 
     for (UINT adapterIndex = 0; adapterIndex < pID3D9Ex->GetAdapterCount(); ++adapterIndex)
     {
-        LUID otherLuid;
+        LUID otherLuid = {};
         RETURN_IF_FAILED(pID3D9Ex->GetAdapterLUID(adapterIndex, &otherLuid));
 
         if (otherLuid.HighPart == adapterLuid.HighPart &&
             otherLuid.LowPart == adapterLuid.LowPart)
         {
-            *adapterId = adapterIndex;
+            *adapterId = static_cast<INT>(adapterIndex);
             return S_OK;
         }
     }

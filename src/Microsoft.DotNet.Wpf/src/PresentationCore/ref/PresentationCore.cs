@@ -4806,10 +4806,14 @@ namespace System.Windows.Interop
         public void SetBackBuffer(System.Windows.Interop.D3DResourceType backBufferType, System.IntPtr backBuffer, bool enableSoftwareFallback) { }
         public bool TryLock(System.Windows.Duration timeout) { throw null; }
         public void Unlock() { }
+        [System.CLSCompliantAttribute(false)]
+        public void Unlock(ulong fenceValue) { }
     }
     public enum D3DResourceType
     {
         IDirect3DSurface9 = 0,
+        Direct3D11On12Texture = 1,
+        SurfaceAndFenceHandles = 2,
     }
     public partial class HwndSource : System.Windows.PresentationSource, System.IDisposable, System.Windows.Interop.IKeyboardInputSink, System.Windows.Interop.IWin32Window
     {

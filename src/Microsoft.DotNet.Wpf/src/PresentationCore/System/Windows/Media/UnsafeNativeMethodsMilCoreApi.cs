@@ -1135,6 +1135,20 @@ namespace MS.Win32.PresentationCore
                 out uint pixelHeight
                 );
 
+            [DllImport(DllImport.MilCore, EntryPoint = "InteropDeviceBitmap_CreateFromSharedHandles")]
+            internal static extern int CreateFromSharedHandles(
+                IntPtr hSurfaceHandle,
+                IntPtr hFenceHandle,
+                double dpiX,
+                double dpiY,
+                uint version,
+                FrontBufferAvailableCallback pfnCallback,
+                bool isSoftwareFallbackEnabled,
+                out SafeMILHandle ppInteropDeviceBitmap,
+                out uint pixelWidth,
+                out uint pixelHeight
+                );
+
             [DllImport(DllImport.MilCore, EntryPoint = "InteropDeviceBitmap_Detach")]
             internal static extern void Detach(
                 SafeMILHandle pInteropDeviceBitmap

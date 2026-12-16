@@ -965,7 +965,7 @@
         /* Use a local HRESULT in case hr is not a variable */ \
         const HRESULT __hr = (hr); \
         MILCHECK_RETURNVALUE(__hr, S_OK, S_OK, S_OK); \
-        if (FAILED(hr)) return __hr; \
+        if (FAILED(__hr)) return __hr; \
     } while (UNCONDITIONAL_EXPR(0))
 
 #define FAIL_FAST_IF_FAILED(hr) \
@@ -973,5 +973,5 @@
         /* Use a local HRESULT in case hr is not a variable */ \
         const HRESULT __hr = (hr); \
         MILCHECK_RETURNVALUE(__hr, S_OK, S_OK, S_OK); \
-        if (FAILED(hr)) RaiseFailFastException(nullptr, nullptr, FAIL_FAST_GENERATE_EXCEPTION_ADDRESS); \
+        if (FAILED(__hr)) RaiseFailFastException(nullptr, nullptr, FAIL_FAST_GENERATE_EXCEPTION_ADDRESS); \
     } while (UNCONDITIONAL_EXPR(0))
