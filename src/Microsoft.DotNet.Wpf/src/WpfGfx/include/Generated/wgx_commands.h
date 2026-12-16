@@ -273,6 +273,14 @@ typedef struct
 {
     MILCMD Type;
     HMIL_RESOURCE Handle;
+    MilColorFontMode::Enum mode;
+    UINT32 colorPaletteIndex;
+} MILCMD_VISUAL_SETCOLORFONTMODE;
+
+typedef struct
+{
+    MILCMD Type;
+    HMIL_RESOURCE Handle;
     HMIL_RESOURCE hContent;
 } MILCMD_VISUAL_SETCONTENT;
 

@@ -29,10 +29,19 @@ namespace MS.Internal.Shaping
     internal class TypefaceMap
     {
         private FontFamily[]                     _fontFamilies;
+        private FontFamily[]                     _primaryFontFamilyOnly;
+        private FontFamily[]                     _fallbackFontFamilyOnly;
         private FontStyle                        _canonicalStyle;
         private FontWeight                       _canonicalWeight;
         private FontStretch                      _canonicalStretch;
         private bool                             _nullFont;
+        private readonly bool                    _isColorFontEnabled;
+        private GlyphTypeface                    _primaryGlyphTypeface;
+        private bool                             _primaryGlyphTypefaceInitialized;
+        private GlyphTypeface                    _systemColorEmojiTypeface;
+        private bool                             _systemColorEmojiTypefaceInitialized;
+        private GlyphTypeface                    _monochromeSymbolTypeface;
+        private bool                             _monochromeSymbolTypefaceInitialized;
 
         private IList<ScaledShapeTypeface>       _cachedScaledTypefaces = new List<ScaledShapeTypeface>(InitialScaledGlyphableTypefaceCount);
         private IDictionary<CultureInfo, IntMap> _intMaps               = new Dictionary<CultureInfo, IntMap>();
@@ -47,7 +56,8 @@ namespace MS.Internal.Shaping
             FontStyle            canonicalStyle,
             FontWeight           canonicalWeight,
             FontStretch          canonicalStretch,
-            bool                 nullFont
+            bool                 nullFont,
+            bool                 isColorFontEnabled = false
             )
         {
             Invariant.Assert(fontFamily != null);
@@ -56,10 +66,17 @@ namespace MS.Internal.Shaping
                  new FontFamily[] { fontFamily }
                : new FontFamily[] { fontFamily, fallbackFontFamily };
 
-             _canonicalStyle   = canonicalStyle;
-             _canonicalWeight  = canonicalWeight;
-             _canonicalStretch = canonicalStretch;
-             _nullFont         = nullFont;
+             _canonicalStyle     = canonicalStyle;
+             _canonicalWeight    = canonicalWeight;
+             _canonicalStretch   = canonicalStretch;
+             _nullFont           = nullFont;
+             _isColorFontEnabled = isColorFontEnabled;
+
+             if (fallbackFontFamily != null)
+             {
+                 _primaryFontFamilyOnly  = new FontFamily[] { fontFamily };
+                 _fallbackFontFamilyOnly = new FontFamily[] { fallbackFontFamily };
+             }
         }
 
         /// <summary>
@@ -234,7 +251,9 @@ namespace MS.Internal.Shaping
         {
             CultureInfo digitCulture = ((MS.Internal.Text.TextInterface.ItemProps)itemSpan.element).DigitCulture;
 
-            bool isCached = GetCachedScaledTypefaceMap(
+            bool hasPresentationSeq = _isColorFontEnabled && HasEmojiPresentationSequence(unicodeString);
+
+            bool isCached = !hasPresentationSeq && GetCachedScaledTypefaceMap(
                 unicodeString,
                 culture,
                 digitCulture,
@@ -256,20 +275,34 @@ namespace MS.Internal.Shaping
 
                 if (!_nullFont)
                 {
-                    MapByFontFamilyList(
-                        unicodeString,
-                        culture,
-                        digitCulture,
-                        _fontFamilies,
-                        ref firstValidFamily,
-                        ref firstValidLength,
-                        null,   // device font
-                        1.0,    // default size is one em
-                        0,      // recursion depth
-                        scaledTypefaceSpans,
-                        0,      // firstCharIndex
-                        out nextValid
-                        );
+                    if (hasPresentationSeq)
+                    {
+                        MapWithColorFontSequences(
+                            unicodeString,
+                            culture,
+                            digitCulture,
+                            ref firstValidFamily,
+                            ref firstValidLength,
+                            scaledTypefaceSpans
+                            );
+                    }
+                    else
+                    {
+                        MapByFontFamilyList(
+                            unicodeString,
+                            culture,
+                            digitCulture,
+                            _fontFamilies,
+                            ref firstValidFamily,
+                            ref firstValidLength,
+                            null,   // device font
+                            1.0,    // default size is one em
+                            0,      // recursion depth
+                            scaledTypefaceSpans,
+                            0,      // firstCharIndex
+                            out nextValid
+                            );
+                    }
                 }
                 else
                 {
@@ -291,7 +324,8 @@ namespace MS.Internal.Shaping
                     digitCulture,
                     scaledTypefaceSpans,
                     ref cachedScaledTypefaceIndexSpans,
-                    ichItem
+                    ichItem,
+                    updateIntMap: !hasPresentationSeq
                     );
             }
         }
@@ -365,17 +399,18 @@ namespace MS.Internal.Shaping
             CultureInfo                 digitCulture,
             SpanVector                  scaledTypefaceSpans,
             ref SpanVector<int>         cachedScaledTypefaceIndexSpans,
-            int                         ichItem
+            int                         ichItem,
+            bool                        updateIntMap
             )
         {
-            IntMap map;
-            if (!_intMaps.TryGetValue(culture, out map))
+            IntMap map = null;
+            if (updateIntMap && !_intMaps.TryGetValue(culture, out map))
             {
                 map = new IntMap();
                 _intMaps.Add(culture, map);
             }
 
-            DigitMap digitMap = new DigitMap(digitCulture);
+            DigitMap digitMap = updateIntMap ? new DigitMap(digitCulture) : default;
 
             SpanRider typefaceSpanRider = new SpanRider(scaledTypefaceSpans);
 
@@ -391,38 +426,41 @@ namespace MS.Internal.Shaping
 
                 cachedScaledTypefaceIndexSpans.Set(ichItem + ich, cch, index);
 
-                // we keep index + 1 in the map, so that we leave map entry zero
-                // to indicate uninitialized entry.
-                index++;
-
-                int sizeofChar;
-                for (int c = 0; c < cch; c += sizeofChar)
+                if (updateIntMap)
                 {
-                    int ch = digitMap[
-                        Classification.UnicodeScalar(
-                            new CharacterBufferRange(unicodeString, ich + c, unicodeString.Length - ich - c),
-                            out sizeofChar
-                        )
-                    ];
+                    // we keep index + 1 in the map, so that we leave map entry zero
+                    // to indicate uninitialized entry.
+                    index++;
 
-                    // only cache typeface map index for base characters
-                    if(!Classification.IsCombining(ch) && !Classification.IsJoiner(ch))
+                    int sizeofChar;
+                    for (int c = 0; c < cch; c += sizeofChar)
                     {
-                        // Dump values of local variables when the condition fails for better debuggability.
-                        // We use "if" to avoid the expensive string.Format() in normal case.
-                        if (map[ch] != 0 && map[ch] != index)
-                        {
-                            Invariant.Assert(
-                                false,
-                                string.Format(
-                                    CultureInfo.InvariantCulture,
-                                    "shapeable cache stores conflicting info, ch = {0}, map[ch] = {1}, index = {2}",
-                                    ch, map[ch], index
-                                )
-                            );
-                        }
+                        int ch = digitMap[
+                            Classification.UnicodeScalar(
+                                new CharacterBufferRange(unicodeString, ich + c, unicodeString.Length - ich - c),
+                                out sizeofChar
+                            )
+                        ];
 
-                        map[ch] = (ushort)index;
+                        // only cache typeface map index for base characters
+                        if(!Classification.IsCombining(ch) && !Classification.IsJoiner(ch))
+                        {
+                            // Dump values of local variables when the condition fails for better debuggability.
+                            // We use "if" to avoid the expensive string.Format() in normal case.
+                            if (map[ch] != 0 && map[ch] != index)
+                            {
+                                Invariant.Assert(
+                                    false,
+                                    string.Format(
+                                        CultureInfo.InvariantCulture,
+                                        "shapeable cache stores conflicting info, ch = {0}, map[ch] = {1}, index = {2}",
+                                        ch, map[ch], index
+                                    )
+                                );
+                            }
+
+                            map[ch] = (ushort)index;
+                        }
                     }
                 }
 
@@ -753,6 +791,431 @@ namespace MS.Internal.Shaping
             }
         }
 
+        private static bool HasEmojiPresentationSequence(CharacterBufferRange unicodeString)
+        {
+            for (int i = 0; i < unicodeString.Length; i++)
+            {
+                char ch = unicodeString[i];
+                if (ch == '\uFE0E' || ch == '\uFE0F' || ch == '\u20E3' || ch == '\u200D')
+                {
+                    return true;
+                }
+
+                // Fitzpatrick skin-tone modifiers: U+1F3FB..U+1F3FF = \uD83C \uDFFB..\uDFFF
+                if (ch == '\uD83C' && i + 1 < unicodeString.Length)
+                {
+                    char low = unicodeString[i + 1];
+                    if (low >= '\uDFFB' && low <= '\uDFFF')
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private static bool IsFitzpatrickModifier(int unicodeScalar)
+        {
+            return unicodeScalar >= 0x1F3FB && unicodeScalar <= 0x1F3FF;
+        }
+
+        private static bool IsKeycapBase(int unicodeScalar)
+        {
+            return (unicodeScalar >= '0' && unicodeScalar <= '9') || unicodeScalar == '#' || unicodeScalar == '*';
+        }
+
+        private GlyphTypeface TryGetPrimaryGlyphTypeface()
+        {
+            if (!_primaryGlyphTypefaceInitialized)
+            {
+                _primaryGlyphTypefaceInitialized = true;
+                FontFamily primary = _fontFamilies[0];
+                FontStyle style = _canonicalStyle;
+                FontWeight weight = _canonicalWeight;
+                FontStretch stretch = _canonicalStretch;
+                FontFamilyIdentifier id = primary.FamilyIdentifier;
+
+                IFontFamily targetFamily = id.Count != 0
+                    ? FontFamily.LookupFontFamilyAndFace(id[0], ref style, ref weight, ref stretch)
+                    : primary.FirstFontFamily;
+
+                if (targetFamily is PhysicalFontFamily phys)
+                {
+                    _primaryGlyphTypeface = phys.GetGlyphTypeface(style, weight, stretch);
+                }
+            }
+
+            return _primaryGlyphTypeface;
+        }
+
+        private unsafe GlyphTypeface TryGetSystemColorEmojiTypeface()
+        {
+            if (!_systemColorEmojiTypefaceInitialized)
+            {
+                _systemColorEmojiTypefaceInitialized = true;
+                var dwriteFactory = (MS.Internal.Text.TextInterface.Native.IDWriteFactory*)DWriteFactory.Instance.DWriteFactory;
+                MS.Internal.Text.TextInterface.Font emojiFont = MS.Internal.Text.TextInterface.SystemFontFallback.GetSystemColorEmojiFont(
+                    dwriteFactory,
+                    (MS.Internal.Text.TextInterface.FontWeight)_canonicalWeight.ToOpenTypeWeight(),
+                    (MS.Internal.Text.TextInterface.FontStyle)_canonicalStyle.GetStyleForInternalConstruction(),
+                    (MS.Internal.Text.TextInterface.FontStretch)_canonicalStretch.ToOpenTypeStretch());
+
+                if (emojiFont != null)
+                {
+                    _systemColorEmojiTypeface = new GlyphTypeface(emojiFont);
+                }
+            }
+
+            return _systemColorEmojiTypeface;
+        }
+
+        private GlyphTypeface TryGetMonochromeFallbackTypeface(int unicodeScalar)
+        {
+            GlyphTypeface primary = TryGetPrimaryGlyphTypeface();
+            if (primary != null && primary.HasCharacter((uint)unicodeScalar) && !HasColorGlyph(primary, unicodeScalar))
+            {
+                return primary;
+            }
+
+            if (!_monochromeSymbolTypefaceInitialized)
+            {
+                _monochromeSymbolTypefaceInitialized = true;
+                MS.Internal.Text.TextInterface.FontFamily symbolFamily = DWriteFactory.SystemFontCollection["Segoe UI Symbol"];
+                if (symbolFamily != null)
+                {
+                    MS.Internal.Text.TextInterface.Font symbolFont = symbolFamily.GetFirstMatchingFont(
+                        (MS.Internal.Text.TextInterface.FontWeight)_canonicalWeight.ToOpenTypeWeight(),
+                        (MS.Internal.Text.TextInterface.FontStretch)_canonicalStretch.ToOpenTypeStretch(),
+                        (MS.Internal.Text.TextInterface.FontStyle)_canonicalStyle.GetStyleForInternalConstruction());
+                    if (symbolFont != null)
+                    {
+                        _monochromeSymbolTypeface = new GlyphTypeface(symbolFont);
+                    }
+                }
+            }
+
+            if (_monochromeSymbolTypeface != null
+                && _monochromeSymbolTypeface.HasCharacter((uint)unicodeScalar)
+                && !HasColorGlyph(_monochromeSymbolTypeface, unicodeScalar))
+            {
+                return _monochromeSymbolTypeface;
+            }
+
+            return null;
+        }
+
+        private static unsafe bool HasColorGlyph(GlyphTypeface glyphTypeface, int unicodeScalar)
+        {
+            if (glyphTypeface == null)
+            {
+                return false;
+            }
+
+            var dwriteFactory = (MS.Internal.Text.TextInterface.Native.IDWriteFactory*)DWriteFactory.Instance.DWriteFactory;
+            return MS.Internal.Text.TextInterface.SystemFontFallback.HasColorGlyph(dwriteFactory, glyphTypeface.FontDWrite, unicodeScalar);
+        }
+
+        private static bool PrimaryFontCoversCluster(GlyphTypeface primary, CharacterBufferRange unicodeString, int start, int end)
+        {
+            int pos = start;
+            while (pos < end)
+            {
+                int cp = Classification.UnicodeScalar(
+                    new CharacterBufferRange(unicodeString, pos, end - pos),
+                    out int sizeofChar);
+                if (cp != 0xFE0F && cp != 0x200D && !primary.HasCharacter((uint)cp))
+                {
+                    return false;
+                }
+                pos += sizeofChar;
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// Routes explicit UTS #51 emoji/text presentation sequences (keycaps, VS16, VS15, Fitzpatrick
+        /// skin tones, and multi-emoji ZWJ chains) atomically when color fonts are enabled, delegating
+        /// surrounding text to normal font-family and DirectWrite system fallback mapping.
+        /// </summary>
+        private void MapWithColorFontSequences(
+            CharacterBufferRange    unicodeString,
+            CultureInfo             culture,
+            CultureInfo             digitCulture,
+            ref PhysicalFontFamily  firstValidFamily,
+            ref int                 firstValidLength,
+            SpanVector              scaledTypefaceSpans)
+        {
+            int plainStart = 0;
+            int ich = 0;
+            int len = unicodeString.Length;
+
+            while (ich < len)
+            {
+                int cp = Classification.UnicodeScalar(
+                    new CharacterBufferRange(unicodeString, ich, len - ich),
+                    out int sizeofChar);
+
+                GlyphTypeface overrideTypeface = null;
+                int seqLen = 0;
+
+                // 1. Keycap sequences: [0-9#*] + [U+FE0F]? + U+20E3
+                if (IsKeycapBase(cp))
+                {
+                    int keycapLen = 0;
+                    if (ich + sizeofChar < len && unicodeString[ich + sizeofChar] == '\u20E3')
+                    {
+                        keycapLen = sizeofChar + 1;
+                    }
+                    else if (ich + sizeofChar + 1 < len
+                        && unicodeString[ich + sizeofChar] == '\uFE0F'
+                        && unicodeString[ich + sizeofChar + 1] == '\u20E3')
+                    {
+                        keycapLen = sizeofChar + 2;
+                    }
+
+                    if (keycapLen > 0)
+                    {
+                        GlyphTypeface primary = TryGetPrimaryGlyphTypeface();
+                        bool primaryIsColorKeycap = primary != null
+                            && primary.HasCharacter((uint)cp)
+                            && primary.HasCharacter(0x20E3u)
+                            && (HasColorGlyph(primary, 0x20E3) || HasColorGlyph(primary, 0x1F600));
+
+                        if (!primaryIsColorKeycap)
+                        {
+                            GlyphTypeface emoji = TryGetSystemColorEmojiTypeface();
+                            if (emoji != null && emoji.HasCharacter((uint)cp) && emoji.HasCharacter(0x20E3u))
+                            {
+                                overrideTypeface = emoji;
+                                seqLen = keycapLen;
+                            }
+                        }
+                    }
+                }
+
+                // 2. VS15 text presentation: <base> + U+FE0E (not part of a ZWJ chain)
+                if (overrideTypeface == null
+                    && ich + sizeofChar < len
+                    && unicodeString[ich + sizeofChar] == '\uFE0E'
+                    && (ich + sizeofChar + 1 >= len || unicodeString[ich + sizeofChar + 1] != '\u200D'))
+                {
+                    GlyphTypeface mono = TryGetMonochromeFallbackTypeface(cp);
+                    if (mono != null)
+                    {
+                        overrideTypeface = mono;
+                        seqLen = sizeofChar + 1;
+                    }
+                }
+
+                // 3. Emoji presentation cluster: <base> + (U+FE0F | Fitzpatrick U+1F3FB..U+1F3FF | ZWJ chain)
+                if (overrideTypeface == null && ich + sizeofChar < len)
+                {
+                    int nextCp = Classification.UnicodeScalar(
+                        new CharacterBufferRange(unicodeString, ich + sizeofChar, len - (ich + sizeofChar)),
+                        out _);
+
+                    if (nextCp == 0xFE0F || IsFitzpatrickModifier(nextCp) || nextCp == 0x200D)
+                    {
+                        GlyphTypeface emoji = TryGetSystemColorEmojiTypeface();
+                        if (emoji != null && emoji.HasCharacter((uint)cp))
+                        {
+                            int cursor = ich + sizeofChar;
+                            bool anyExplicitEmojiSignal = false;
+                            bool hasZwj = false;
+                            bool allSupported = true;
+                            bool anyColorGlyph = HasColorGlyph(emoji, cp);
+
+                            while (cursor < len)
+                            {
+                                int curCp = Classification.UnicodeScalar(
+                                    new CharacterBufferRange(unicodeString, cursor, len - cursor),
+                                    out int curSize);
+
+                                if (curCp == 0xFE0F)
+                                {
+                                    anyExplicitEmojiSignal = true;
+                                    cursor += curSize;
+                                    continue;
+                                }
+
+                                if (IsFitzpatrickModifier(curCp))
+                                {
+                                    anyExplicitEmojiSignal = true;
+                                    allSupported &= emoji.HasCharacter((uint)curCp);
+                                    cursor += curSize;
+                                    continue;
+                                }
+
+                                if (curCp == 0x200D && cursor + curSize < len)
+                                {
+                                    int joinedCp = Classification.UnicodeScalar(
+                                        new CharacterBufferRange(unicodeString, cursor + curSize, len - (cursor + curSize)),
+                                        out int joinedSize);
+
+                                    if (joinedCp != 0x200D && joinedCp != 0xFE0E && joinedCp != 0xFE0F)
+                                    {
+                                        hasZwj = true;
+                                        cursor += curSize + joinedSize;
+                                        allSupported &= emoji.HasCharacter((uint)joinedCp);
+                                        anyColorGlyph |= HasColorGlyph(emoji, joinedCp);
+                                        continue;
+                                    }
+                                }
+
+                                break;
+                            }
+
+                            if (cursor > ich + sizeofChar && allSupported && anyColorGlyph && (anyExplicitEmojiSignal || hasZwj))
+                            {
+                                GlyphTypeface primary = TryGetPrimaryGlyphTypeface();
+                                bool primaryHandlesColor = primary != null
+                                    && HasColorGlyph(primary, cp)
+                                    && PrimaryFontCoversCluster(primary, unicodeString, ich, cursor);
+
+                                if (!primaryHandlesColor)
+                                {
+                                    overrideTypeface = emoji;
+                                    seqLen = cursor - ich;
+                                }
+                                else
+                                {
+                                    // Primary color font handles this entire cluster; skip past it without splitting.
+                                    ich = cursor;
+                                    continue;
+                                }
+                            }
+                            else if (hasZwj)
+                            {
+                                // Non-emoji ZWJ cluster (e.g. Indic/Arabic): keep intact without splitting inside it.
+                                ich = cursor;
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                if (overrideTypeface != null)
+                {
+                    if (ich > plainStart)
+                    {
+                        MapByFontFamilyList(
+                            new CharacterBufferRange(unicodeString, plainStart, ich - plainStart),
+                            culture,
+                            digitCulture,
+                            _fontFamilies,
+                            ref firstValidFamily,
+                            ref firstValidLength,
+                            null,
+                            1.0,
+                            0,
+                            scaledTypefaceSpans,
+                            plainStart,
+                            out _);
+                    }
+
+                    scaledTypefaceSpans.SetValue(
+                        ich,
+                        seqLen,
+                        new ScaledShapeTypeface(overrideTypeface, null, 1.0, false));
+
+                    if (firstValidLength > 0)
+                    {
+                        firstValidLength = Math.Max(0, firstValidLength - seqLen);
+                    }
+
+                    ich += seqLen;
+                    plainStart = ich;
+                }
+                else
+                {
+                    ich += sizeofChar;
+                }
+            }
+
+            if (plainStart < len)
+            {
+                MapByFontFamilyList(
+                    new CharacterBufferRange(unicodeString, plainStart, len - plainStart),
+                    culture,
+                    digitCulture,
+                    _fontFamilies,
+                    ref firstValidFamily,
+                    ref firstValidLength,
+                    null,
+                    1.0,
+                    0,
+                    scaledTypefaceSpans,
+                    plainStart,
+                    out _);
+            }
+        }
+
+        private unsafe int TryMapByDirectWriteFallback(
+            CharacterBufferRange    unicodeString,
+            CultureInfo             culture,
+            double                  scaleInEm,
+            ref int                 firstValidLength,
+            SpanVector              scaledTypefaceSpans,
+            int                     firstCharIndex)
+        {
+            if (unicodeString.Length <= 0)
+            {
+                return 0;
+            }
+
+            IntPtr pText = unicodeString.CharacterBuffer.PinAndGetCharacterPointer(
+                unicodeString.OffsetToFirstChar,
+                out GCHandle gcHandle);
+
+            MS.Internal.Text.TextInterface.Font mappedFont;
+            uint mappedLength;
+            float dwriteScale;
+            try
+            {
+                var dwriteFactory = (MS.Internal.Text.TextInterface.Native.IDWriteFactory*)DWriteFactory.Instance.DWriteFactory;
+                mappedFont = MS.Internal.Text.TextInterface.SystemFontFallback.MapCharacters(
+                    dwriteFactory,
+                    (char*)pText.ToPointer(),
+                    checked((uint)unicodeString.Length),
+                    culture?.Name,
+                    null,
+                    (MS.Internal.Text.TextInterface.FontWeight)_canonicalWeight.ToOpenTypeWeight(),
+                    (MS.Internal.Text.TextInterface.FontStyle)_canonicalStyle.GetStyleForInternalConstruction(),
+                    (MS.Internal.Text.TextInterface.FontStretch)_canonicalStretch.ToOpenTypeStretch(),
+                    out mappedLength,
+                    out dwriteScale);
+            }
+            finally
+            {
+                unicodeString.CharacterBuffer.UnpinCharacterPointer(gcHandle);
+            }
+
+            if (mappedFont == null || mappedLength == 0)
+            {
+                return 0;
+            }
+
+            int cch = (int)Math.Min(mappedLength, (uint)unicodeString.Length);
+            GlyphTypeface glyphTypeface = new GlyphTypeface(mappedFont);
+
+            if (firstValidLength > 0)
+            {
+                firstValidLength = Math.Max(0, firstValidLength - cch);
+            }
+
+            scaledTypefaceSpans.SetValue(
+                firstCharIndex,
+                cch,
+                new ScaledShapeTypeface(
+                    glyphTypeface,
+                    null,
+                    scaleInEm * (dwriteScale > 0.0f ? dwriteScale : 1.0),
+                    false));
+
+            return cch;
+        }
+
         /// <summary>
         /// Maps as may characters as it can (or *all* characters if recursionDepth == 0) to
         /// font families in the specified FontFamilyList.
@@ -779,26 +1242,92 @@ namespace MS.Internal.Shaping
 
             nextValid = 0;
 
+            bool prioritizeDWriteFallback = _isColorFontEnabled
+                && recursionDepth == 0
+                && _primaryFontFamilyOnly != null
+                && object.ReferenceEquals(familyList, _fontFamilies)
+                && object.ReferenceEquals(_fontFamilies[1], FontFamily.FontFamilyGlobalUI);
+
             while (ich < unicodeString.Length)
             {
-                cchAdvance = MapOnceByFontFamilyList(
-                    new CharacterBufferRange(
-                        unicodeString,
-                        ich,
-                        unicodeString.Length - ich
-                        ),
-                    culture,
-                    digitCulture,
-                    familyList,
-                    ref firstValidFamily,
-                    ref firstValidLength,
-                    deviceFont,
-                    scaleInEm,
-                    recursionDepth,
-                    scaledTypefaceSpans,
-                    firstCharIndex + ich,
-                    out cchNextValid
+                CharacterBufferRange remaining = new CharacterBufferRange(
+                    unicodeString,
+                    ich,
+                    unicodeString.Length - ich
                     );
+
+                if (prioritizeDWriteFallback)
+                {
+                    // Try the user's explicit FontFamily first; if missing, consult DirectWrite's
+                    // OS system font fallback before WPF's legacy GlobalUserInterface.CompositeFont.
+                    cchAdvance = MapOnceByFontFamilyList(
+                        remaining,
+                        culture,
+                        digitCulture,
+                        _primaryFontFamilyOnly,
+                        ref firstValidFamily,
+                        ref firstValidLength,
+                        deviceFont,
+                        scaleInEm,
+                        recursionDepth,
+                        scaledTypefaceSpans,
+                        firstCharIndex + ich,
+                        out cchNextValid
+                        );
+
+                    if (cchAdvance <= 0)
+                    {
+                        CharacterBufferRange unresolvedPrefix = new CharacterBufferRange(
+                            unicodeString,
+                            ich,
+                            cchNextValid
+                            );
+
+                        cchAdvance = TryMapByDirectWriteFallback(
+                            unresolvedPrefix,
+                            culture,
+                            scaleInEm,
+                            ref firstValidLength,
+                            scaledTypefaceSpans,
+                            firstCharIndex + ich
+                            );
+
+                        if (cchAdvance <= 0)
+                        {
+                            cchAdvance = MapOnceByFontFamilyList(
+                                unresolvedPrefix,
+                                culture,
+                                digitCulture,
+                                _fallbackFontFamilyOnly,
+                                ref firstValidFamily,
+                                ref firstValidLength,
+                                deviceFont,
+                                scaleInEm,
+                                recursionDepth,
+                                scaledTypefaceSpans,
+                                firstCharIndex + ich,
+                                out cchNextValid
+                                );
+                        }
+                    }
+                }
+                else
+                {
+                    cchAdvance = MapOnceByFontFamilyList(
+                        remaining,
+                        culture,
+                        digitCulture,
+                        familyList,
+                        ref firstValidFamily,
+                        ref firstValidLength,
+                        deviceFont,
+                        scaleInEm,
+                        recursionDepth,
+                        scaledTypefaceSpans,
+                        firstCharIndex + ich,
+                        out cchNextValid
+                        );
+                }
 
                 if (cchAdvance <= 0)
                 {
@@ -810,23 +1339,42 @@ namespace MS.Internal.Shaping
 
                     Debug.Assert(cchNextValid > 0 && cchNextValid <= unicodeString.Length - ich);
 
-                    // The top-level call has to map all the input.
-                    cchAdvance = MapUnresolvedCharacters(
-                        new CharacterBufferRange(
-                            unicodeString,
-                            ich,
-                            cchNextValid
-                            ),
-                        culture,
-                        digitCulture,
-                        firstValidFamily,
-                        ref firstValidLength,
-                        scaledTypefaceSpans,
-                        firstCharIndex + ich,
-                        out cchNextValid
+                    CharacterBufferRange unresolvedRange = new CharacterBufferRange(
+                        unicodeString,
+                        ich,
+                        cchNextValid
                         );
 
-                    Debug.Assert(cchNextValid == 0);
+                    // Before emitting missing-glyph boxes, query DirectWrite's system font fallback
+                    // so modern Unicode blocks absent from GlobalUserInterface.CompositeFont resolve.
+                    if (!prioritizeDWriteFallback)
+                    {
+                        cchAdvance = TryMapByDirectWriteFallback(
+                            unresolvedRange,
+                            culture,
+                            scaleInEm,
+                            ref firstValidLength,
+                            scaledTypefaceSpans,
+                            firstCharIndex + ich
+                            );
+                    }
+
+                    if (cchAdvance <= 0)
+                    {
+                        // The top-level call has to map all the input.
+                        cchAdvance = MapUnresolvedCharacters(
+                            unresolvedRange,
+                            culture,
+                            digitCulture,
+                            firstValidFamily,
+                            ref firstValidLength,
+                            scaledTypefaceSpans,
+                            firstCharIndex + ich,
+                            out cchNextValid
+                            );
+
+                        Debug.Assert(cchNextValid == 0);
+                    }
                 }
 
                 ich += cchAdvance;

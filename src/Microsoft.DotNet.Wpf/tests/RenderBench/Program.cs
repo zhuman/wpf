@@ -30,6 +30,7 @@ namespace WpfRenderBench
         public HitTestSuiteResult? HitTest { get; set; }
         public WucVerificationResult? WucVerification { get; set; }
         public MediaVerificationResult? MediaVerification { get; set; }
+        public ColorFontVerificationResult? ColorFontVerification { get; set; }
         public List<string> CapturedScenes { get; set; } = new();
         public List<ImageDiffResult> VisualDiffs { get; set; } = new();
         public List<BenchmarkMetric> Benchmarks { get; set; } = new();
@@ -280,6 +281,19 @@ namespace WpfRenderBench
                     exitCode = 1;
                     foreach (var f in report.MediaVerification.Failures)
                         Console.Error.WriteLine($"  {f}");
+                }
+            }
+
+            if (mode is "all" or "colorfont")
+            {
+                Console.WriteLine("\n--- Color Font & DirectWrite Fallback Verification Suite ---");
+                report.ColorFontVerification = ColorFontVerificationSuite.Run(backend, outputDir);
+                Console.WriteLine($"  Passed: {report.ColorFontVerification.Passed}/{report.ColorFontVerification.TotalCases} ({report.ColorFontVerification.ElapsedMs:F2} ms)");
+                if (report.ColorFontVerification.Failed > 0)
+                {
+                    exitCode = 1;
+                    foreach (var f in report.ColorFontVerification.Failures)
+                        Console.Error.WriteLine($"  FAIL: {f}");
                 }
             }
 

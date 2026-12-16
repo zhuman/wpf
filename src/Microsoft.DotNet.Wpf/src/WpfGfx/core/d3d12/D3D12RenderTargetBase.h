@@ -483,10 +483,23 @@ protected:
     Microsoft::WRL::ComPtr<ID3D11Texture2D> m_spRenderTargetTex;
     Microsoft::WRL::ComPtr<ID2D1DeviceContext> m_spD2DContext;
     Microsoft::WRL::ComPtr<ID2D1DeviceContext1> m_spD2DContext1;
+    Microsoft::WRL::ComPtr<ID2D1DeviceContext4> m_spD2DContext4;
+    Microsoft::WRL::ComPtr<ID2D1DeviceContext7> m_spD2DContext7;
+    Microsoft::WRL::ComPtr<IDWriteFactory4> m_spDWriteFactory4;
     Microsoft::WRL::ComPtr<ID2D1Bitmap1> m_spTargetBitmap;
     Microsoft::WRL::ComPtr<ID2D1CommandList> m_spCommandList;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_spReusableSolidBrush;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_spReusableStrokeSolidBrush;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_spColorGlyphBrush;
+
+    void DrawGlyphRunColorAware(
+        D2D1_POINT_2F origin,
+        const DWRITE_GLYPH_RUN &run,
+        ID2D1Brush *pForegroundBrush,
+        DWRITE_MEASURING_MODE measuringMode,
+        const D2D1_MATRIX_3X2_F &worldToDevice,
+        bool fEnableColorFont,
+        UINT32 colorPaletteIndex);
 
     // Cached D2D1 built-in effects (created lazily on m_spD2DContext, cleared on surface release)
     Microsoft::WRL::ComPtr<ID2D1Effect> m_spGaussianBlurEffect;

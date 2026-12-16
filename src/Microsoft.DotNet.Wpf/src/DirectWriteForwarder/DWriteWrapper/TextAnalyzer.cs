@@ -176,6 +176,27 @@ namespace MS.Internal.Text.TextInterface
             }
         }
 
+        private static bool IsKeycapDigit(char* text, uint index, uint length)
+        {
+            char c = text[index];
+            if (c < '0' || c > '9')
+            {
+                return false;
+            }
+
+            if (index + 1 < length && text[index + 1] == '\u20E3')
+            {
+                return true;
+            }
+
+            if (index + 2 < length && text[index + 1] == '\uFE0F' && text[index + 2] == '\u20E3')
+            {
+                return true;
+            }
+
+            return false;
+        }
+
         internal static void AnalyzeExtendedCharactersAndDigits(
             char* text,
             uint length,
@@ -192,6 +213,11 @@ namespace MS.Internal.Text.TextInterface
                 out bool isDigit,
                 out bool isLatin,
                 out bool isStrong);
+
+            if (isDigit && IsKeycapDigit(text, 0, length))
+            {
+                isDigit = false;
+            }
 
             bool isExtended = ItemizerHelper.IsExtendedCharacter(text[0]);
 
@@ -217,6 +243,11 @@ namespace MS.Internal.Text.TextInterface
                     out isDigit,
                     out isLatin,
                     out isStrong);
+
+                if (isDigit && IsKeycapDigit(text, i, length))
+                {
+                    isDigit = false;
+                }
 
                 isExtended = ItemizerHelper.IsExtendedCharacter(text[i]);
 

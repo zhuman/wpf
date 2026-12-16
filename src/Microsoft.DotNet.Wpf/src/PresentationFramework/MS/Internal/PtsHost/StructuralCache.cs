@@ -477,8 +477,9 @@ namespace MS.Internal.PtsHost
             if (_ptsContext == null)
             {
                 TextFormattingMode textFormattingMode = TextOptions.GetTextFormattingMode(this.PropertyOwner);
-                _ptsContext = new PtsContext(true, textFormattingMode);
-                _textFormatterHost = new TextFormatterHost(_ptsContext.TextFormatter, textFormattingMode, _owner.PixelsPerDip);
+                bool isColorFontEnabled = TextOptions.GetIsColorFontEnabled(this.PropertyOwner);
+                _ptsContext = new PtsContext(true, textFormattingMode, isColorFontEnabled);
+                _textFormatterHost = new TextFormatterHost(_ptsContext.TextFormatter, textFormattingMode, isColorFontEnabled, _owner.PixelsPerDip);
 
                 _section = new MS.Internal.PtsHost.Section(this);
             }

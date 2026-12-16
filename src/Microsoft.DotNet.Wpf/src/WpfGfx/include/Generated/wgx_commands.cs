@@ -224,6 +224,14 @@ namespace System.Windows.Media.Composition
         [FieldOffset(8)] internal MilRenderOptions renderOptions;
         };
         [StructLayout(LayoutKind.Explicit, Pack=1)]
+        internal struct MILCMD_VISUAL_SETCOLORFONTMODE
+        {
+        [FieldOffset(0)] internal MILCMD Type;
+        [FieldOffset(4)] internal DUCE.ResourceHandle Handle;
+        [FieldOffset(8)] internal MilColorFontMode mode;
+        [FieldOffset(12)] internal UInt32 colorPaletteIndex;
+        };
+        [StructLayout(LayoutKind.Explicit, Pack=1)]
         internal struct MILCMD_VISUAL_SETCONTENT
         {
         [FieldOffset(0)] internal MILCMD Type;

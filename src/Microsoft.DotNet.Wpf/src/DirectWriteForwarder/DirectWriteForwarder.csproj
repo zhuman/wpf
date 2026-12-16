@@ -42,6 +42,7 @@
     <Compile Include="DWriteWrapper\FontCollection.cs" />
     <Compile Include="DWriteWrapper\LocalizedStrings.cs" />
     <Compile Include="DWriteWrapper\ItemProps.cs" />
+    <Compile Include="DWriteWrapper\SystemFontFallback.cs" />
     <Compile Include="DWriteWrapper\TextItemizer.cs" />
     <Compile Include="DWriteWrapper\TextAnalyzer.cs" />
 

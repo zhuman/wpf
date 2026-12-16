@@ -2111,6 +2111,33 @@ namespace System.Windows.Media.Composition
             ///     TreatAsSafe: Operation is ok to call. It does not return any pointers and sending a pointer to a channel is safe
             /// </SecurityNote>
             [SecurityCritical, SecurityTreatAsSafe]
+            internal static void SetColorFontMode(
+                DUCE.ResourceHandle hCompositionNode,
+                MilColorFontMode mode,
+                uint colorPaletteIndex,
+                Channel channel)
+            {
+                DUCE.MILCMD_VISUAL_SETCOLORFONTMODE command;
+
+                command.Type = MILCMD.MilCmdVisualSetColorFontMode;
+                command.Handle = hCompositionNode;
+                command.mode = mode;
+                command.colorPaletteIndex = colorPaletteIndex;
+
+                unsafe
+                {
+                    channel.SendCommand(
+                        (byte*)&command,
+                        sizeof(DUCE.MILCMD_VISUAL_SETCOLORFONTMODE)
+                        );
+                }
+            }
+
+            /// <SecurityNote>
+            ///     Critical: This code accesses an unsafe code block
+            ///     TreatAsSafe: Operation is ok to call. It does not return any pointers and sending a pointer to a channel is safe
+            /// </SecurityNote>
+            [SecurityCritical, SecurityTreatAsSafe]
             internal static void RemoveChild(
                 DUCE.ResourceHandle hCompositionNode,
                 DUCE.ResourceHandle hChild,

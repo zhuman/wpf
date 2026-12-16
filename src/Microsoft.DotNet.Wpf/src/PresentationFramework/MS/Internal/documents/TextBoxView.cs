@@ -1510,7 +1510,8 @@ namespace System.Windows.Controls
                 Control hostControl = (Control)_host;
                 LineProperties lineProperties = GetLineProperties();
                 TextFormattingMode textFormattingMode = TextOptions.GetTextFormattingMode(hostControl);
-                TextFormatter formatter = TextFormatter.FromCurrentDispatcher(textFormattingMode);
+                bool isColorFontEnabled = TextOptions.GetIsColorFontEnabled(hostControl);
+                TextFormatter formatter = TextFormatter.FromCurrentDispatcher(textFormattingMode, isColorFontEnabled);
                 double width = GetWrappingWidth(this.RenderSize.Width);
                 double formatWidth = GetWrappingWidth(_previousConstraint.Width);
 
@@ -1687,7 +1688,8 @@ namespace System.Windows.Controls
 
             Control hostControl = (Control)_host;
             TextFormattingMode textFormattingMode = TextOptions.GetTextFormattingMode(hostControl);
-            TextFormatter formatter = TextFormatter.FromCurrentDispatcher(textFormattingMode);
+            bool isColorFontEnabled = TextOptions.GetIsColorFontEnabled(hostControl);
+            TextFormatter formatter = TextFormatter.FromCurrentDispatcher(textFormattingMode, isColorFontEnabled);
 
             double width = GetWrappingWidth(this.RenderSize.Width);
             double formatWidth = GetWrappingWidth(_previousConstraint.Width);
@@ -3109,7 +3111,8 @@ namespace System.Windows.Controls
                 _textRunCache = new TextRunCache();
                 Control hostControl = (Control)owner.Host;
                 TextFormattingMode textFormattingMode = TextOptions.GetTextFormattingMode(hostControl);
-                _textFormatter = System.Windows.Media.TextFormatting.TextFormatter.FromCurrentDispatcher(textFormattingMode);
+                bool isColorFontEnabled = TextOptions.GetIsColorFontEnabled(hostControl);
+                _textFormatter = System.Windows.Media.TextFormatting.TextFormatter.FromCurrentDispatcher(textFormattingMode, isColorFontEnabled);
             }
 
             internal LineProperties LineProperties

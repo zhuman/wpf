@@ -44,6 +44,7 @@ class CMilVisualCacheSet;
 #define MIL_BITMAPSCALING_MODE_BITS 2
 #define MIL_TEXTRENDERINGMODE_BITS 3
 #define MIL_TEXTHINTINGMODE_BITS 2
+#define MIL_COLORFONTMODE_BITS 2
 #define MIL_RENDEROPTIONSFLAGS_BITS 6
 
 
@@ -53,6 +54,7 @@ C_ASSERT((1 << MIL_COMPOSITING_MODE_BITS) >= MilCompositingMode::Last);
 C_ASSERT((1 << MIL_BITMAPSCALING_MODE_BITS) >= MilBitmapScalingMode::Last);
 C_ASSERT((1 << MIL_TEXTRENDERINGMODE_BITS) >= MilTextRenderingMode::Last);
 C_ASSERT((1 << MIL_TEXTHINTINGMODE_BITS) >= MilTextHintingMode::Last);
+C_ASSERT((1 << MIL_COLORFONTMODE_BITS) >= MilColorFontMode::Last);
 C_ASSERT((1 << (MIL_RENDEROPTIONSFLAGS_BITS-1)) + 1 == MilRenderOptionFlags::Last);
 
 typedef struct ScrollableAreaPropertyBagStruct
@@ -167,7 +169,12 @@ public:
     HRESULT ProcessSetRenderOptions(
         __in_ecount(1) CMilSlaveHandleTable* pHandleTable,
         __in_ecount(1) const MILCMD_VISUAL_SETRENDEROPTIONS* pCmd
-        );    
+        );
+
+    HRESULT ProcessSetColorFontMode(
+        __in_ecount(1) CMilSlaveHandleTable* pHandleTable,
+        __in_ecount(1) const MILCMD_VISUAL_SETCOLORFONTMODE* pCmd
+        );
     
     virtual HRESULT ProcessSetContent(
         __in_ecount(1) const CMilSlaveHandleTable* pHandleTable,
@@ -383,10 +390,13 @@ private:
 
     UINT m_textRenderingMode            : MIL_TEXTRENDERINGMODE_BITS;
     UINT m_textHintingMode              : MIL_TEXTHINTINGMODE_BITS;
+    UINT m_colorFontMode                : MIL_COLORFONTMODE_BITS;
 
     // If m_renderOptionsFlags contains MilRenderOptionFlags::CompositingMode then this field
     // contains the compositing mode to use for this subtree
     UINT m_compositingMode : MIL_COMPOSITING_MODE_BITS;
+
+    UINT32 m_colorFontPaletteIndex;
     
     // Used by the scroll optimization to mark the root of a subtree that has its "old"
     // bounding box intersect with the scroll area. This means the subtree of this

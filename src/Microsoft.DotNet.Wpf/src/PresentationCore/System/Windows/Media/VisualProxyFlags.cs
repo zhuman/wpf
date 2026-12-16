@@ -120,6 +120,10 @@ namespace System.Windows.Media
         // Indicates when the TextHintingMode needs to be updated on the visual
         // resource. When this flag is set, IsSubtreeDirtyForRender is propagated.
         IsTextHintingModeDirty              = 0x400000,
+
+        // Indicates when the ColorFontMode needs to be updated on the visual
+        // resource. When this flag is set, IsSubtreeDirtyForRender is propagated.
+        IsColorFontModeDirty                = 0x800000,
     }
 }
 

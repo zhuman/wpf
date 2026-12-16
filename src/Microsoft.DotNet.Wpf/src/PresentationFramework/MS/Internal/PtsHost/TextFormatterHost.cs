@@ -17,11 +17,11 @@ namespace MS.Internal.PtsHost
     // ----------------------------------------------------------------------
     internal sealed class TextFormatterHost : TextSource
     {
-        internal TextFormatterHost(TextFormatter textFormatter, TextFormattingMode textFormattingMode, double pixelsPerDip)
+        internal TextFormatterHost(TextFormatter textFormatter, TextFormattingMode textFormattingMode, bool isColorFontEnabled, double pixelsPerDip)
         {
             if(textFormatter == null)
             {
-                TextFormatter = TextFormatter.FromCurrentDispatcher(textFormattingMode);
+                TextFormatter = TextFormatter.FromCurrentDispatcher(textFormattingMode, isColorFontEnabled);
             }
             else
             {

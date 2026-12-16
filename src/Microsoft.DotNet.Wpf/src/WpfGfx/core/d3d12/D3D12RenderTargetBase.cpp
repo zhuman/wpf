@@ -318,6 +318,8 @@ HRESULT CD3D12RenderTargetBase::EnsureRenderTargetSurface(
     }
 
     m_spD2DContext.As(&m_spD2DContext1);
+    m_spD2DContext.As(&m_spD2DContext4);
+    m_spD2DContext.As(&m_spD2DContext7);
     m_spD2DContext->SetTarget(m_spTargetBitmap.Get());
     m_spD2DContext->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 1), &m_spReusableSolidBrush);
     m_spD2DContext->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 1), &m_spReusableStrokeSolidBrush);
@@ -376,6 +378,8 @@ HRESULT CD3D12RenderTargetBase::EnsureCommandListTarget(
     }
 
     m_spD2DContext.As(&m_spD2DContext1);
+    m_spD2DContext.As(&m_spD2DContext4);
+    m_spD2DContext.As(&m_spD2DContext7);
     m_spD2DContext->SetTarget(m_spCommandList.Get());
 
     m_uWidth = safeW;
@@ -584,10 +588,14 @@ void CD3D12RenderTargetBase::ReleaseRenderTargetSurface()
     m_gradientCache.clear();
     m_fontFaceCache.clear();
     m_bitmapCache.clear();
+    m_spColorGlyphBrush.Reset();
     m_spReusableStrokeSolidBrush.Reset();
     m_spReusableSolidBrush.Reset();
     m_spCommandList.Reset();
     m_spTargetBitmap.Reset();
+    m_spDWriteFactory4.Reset();
+    m_spD2DContext7.Reset();
+    m_spD2DContext4.Reset();
     m_spD2DContext1.Reset();
     if (m_spD2DContext)
     {
@@ -2895,6 +2903,185 @@ STDMETHODIMP CD3D12RenderTargetBase::DrawBitmap(
     return DrawD2DBitmapInternal(pContextState, spBmp.Get(), w, h, pIEffect);
 }
 
+namespace
+{
+    bool IsEnvFlagEnabled(const wchar_t *pszName)
+    {
+        wchar_t buf[16] = {};
+        DWORD len = GetEnvironmentVariableW(pszName, buf, _countof(buf));
+        return (len > 0 && len < _countof(buf) && (buf[0] == L'1' || buf[0] == L't' || buf[0] == L'T'));
+    }
+
+    bool ForceWin10ColorFontFallback()
+    {
+        static const bool s_forceWin10 = IsEnvFlagEnabled(L"DOTNET_WPF_D3D12_FORCE_WIN10_COLOR_FONT");
+        return s_forceWin10;
+    }
+
+    bool ForceEnableColorFonts()
+    {
+        static const bool s_forceColorFonts = IsEnvFlagEnabled(L"DOTNET_WPF_D3D12_COLOR_FONTS");
+        return s_forceColorFonts;
+    }
+}
+
+void CD3D12RenderTargetBase::DrawGlyphRunColorAware(
+    D2D1_POINT_2F origin,
+    const DWRITE_GLYPH_RUN &run,
+    ID2D1Brush *pForegroundBrush,
+    DWRITE_MEASURING_MODE measuringMode,
+    const D2D1_MATRIX_3X2_F &worldToDevice,
+    bool fEnableColorFont,
+    UINT32 colorPaletteIndex)
+{
+    if (!fEnableColorFont)
+    {
+        m_spD2DContext->DrawGlyphRun(origin, &run, pForegroundBrush, measuringMode);
+        return;
+    }
+
+    // Windows 11+ fast path: ID2D1DeviceContext7::DrawGlyphRunWithColorSupport natively renders
+    // COLR v0, COLR v1 paint trees (Fluent 3D gradients), SVG, and CBDT/CBLC/sbix bitmaps.
+    if (m_spD2DContext7 && !ForceWin10ColorFontFallback())
+    {
+        m_spD2DContext7->DrawGlyphRunWithColorSupport(
+            origin,
+            &run,
+            nullptr,
+            pForegroundBrush,
+            nullptr,
+            colorPaletteIndex,
+            measuringMode,
+            D2D1_COLOR_BITMAP_GLYPH_SNAP_OPTION_DEFAULT);
+        return;
+    }
+
+    // Windows 10 (1607+) fallback: decompose via IDWriteFactory4::TranslateColorGlyphRun and
+    // dispatch COLR layers, SVG glyphs, and color bitmap glyphs to ID2D1DeviceContext4.
+    if (!m_spDWriteFactory4)
+    {
+        ComPtr<IDWriteFactory> spDWrite = CD3D12DeviceManager::GetInstance().GetDWriteFactory();
+        if (spDWrite)
+        {
+            spDWrite.As(&m_spDWriteFactory4);
+        }
+    }
+
+    if (m_spDWriteFactory4)
+    {
+        DWRITE_MATRIX dwMatrix = {
+            worldToDevice.m11, worldToDevice.m12,
+            worldToDevice.m21, worldToDevice.m22,
+            worldToDevice.dx,  worldToDevice.dy
+        };
+
+        const DWRITE_GLYPH_IMAGE_FORMATS desiredFormats =
+            DWRITE_GLYPH_IMAGE_FORMATS_TRUETYPE |
+            DWRITE_GLYPH_IMAGE_FORMATS_CFF |
+            DWRITE_GLYPH_IMAGE_FORMATS_COLR |
+            DWRITE_GLYPH_IMAGE_FORMATS_SVG |
+            DWRITE_GLYPH_IMAGE_FORMATS_PNG |
+            DWRITE_GLYPH_IMAGE_FORMATS_JPEG |
+            DWRITE_GLYPH_IMAGE_FORMATS_TIFF |
+            DWRITE_GLYPH_IMAGE_FORMATS_PREMULTIPLIED_B8G8R8A8;
+
+        ComPtr<IDWriteColorGlyphRunEnumerator1> spEnumerator;
+        HRESULT hrTranslate = m_spDWriteFactory4->TranslateColorGlyphRun(
+            origin,
+            &run,
+            nullptr,
+            desiredFormats,
+            measuringMode,
+            &dwMatrix,
+            colorPaletteIndex,
+            &spEnumerator);
+
+        if (SUCCEEDED(hrTranslate) && spEnumerator)
+        {
+            BOOL hasRun = FALSE;
+            while (SUCCEEDED(spEnumerator->MoveNext(&hasRun)) && hasRun)
+            {
+                const DWRITE_COLOR_GLYPH_RUN1 *pColorRun = nullptr;
+                if (FAILED(spEnumerator->GetCurrentRun(&pColorRun)) || !pColorRun)
+                {
+                    break;
+                }
+
+                D2D1_POINT_2F layerOrigin = D2D1::Point2F(
+                    pColorRun->baselineOriginX,
+                    pColorRun->baselineOriginY);
+
+                switch (pColorRun->glyphImageFormat)
+                {
+                case DWRITE_GLYPH_IMAGE_FORMATS_PNG:
+                case DWRITE_GLYPH_IMAGE_FORMATS_JPEG:
+                case DWRITE_GLYPH_IMAGE_FORMATS_TIFF:
+                case DWRITE_GLYPH_IMAGE_FORMATS_PREMULTIPLIED_B8G8R8A8:
+                    if (m_spD2DContext4)
+                    {
+                        m_spD2DContext4->DrawColorBitmapGlyphRun(
+                            pColorRun->glyphImageFormat,
+                            layerOrigin,
+                            &pColorRun->glyphRun,
+                            pColorRun->measuringMode,
+                            D2D1_COLOR_BITMAP_GLYPH_SNAP_OPTION_DEFAULT);
+                    }
+                    break;
+
+                case DWRITE_GLYPH_IMAGE_FORMATS_SVG:
+                    if (m_spD2DContext4)
+                    {
+                        m_spD2DContext4->DrawSvgGlyphRun(
+                            layerOrigin,
+                            &pColorRun->glyphRun,
+                            pForegroundBrush,
+                            nullptr,
+                            colorPaletteIndex,
+                            pColorRun->measuringMode);
+                    }
+                    break;
+
+                case DWRITE_GLYPH_IMAGE_FORMATS_TRUETYPE:
+                case DWRITE_GLYPH_IMAGE_FORMATS_CFF:
+                case DWRITE_GLYPH_IMAGE_FORMATS_COLR:
+                default:
+                {
+                    ID2D1Brush *pLayerBrush = pForegroundBrush;
+                    if (pColorRun->paletteIndex != 0xFFFF)
+                    {
+                        if (!m_spColorGlyphBrush)
+                        {
+                            m_spD2DContext->CreateSolidColorBrush(
+                                D2D1::ColorF(0, 0, 0, 1),
+                                &m_spColorGlyphBrush);
+                        }
+                        if (m_spColorGlyphBrush)
+                        {
+                            m_spColorGlyphBrush->SetColor(D2D1::ColorF(
+                                pColorRun->runColor.r,
+                                pColorRun->runColor.g,
+                                pColorRun->runColor.b,
+                                pColorRun->runColor.a));
+                            pLayerBrush = m_spColorGlyphBrush.Get();
+                        }
+                    }
+
+                    m_spD2DContext->DrawGlyphRun(
+                        layerOrigin,
+                        &pColorRun->glyphRun,
+                        pLayerBrush,
+                        pColorRun->measuringMode);
+                    break;
+                }
+                }
+            }
+            return;
+        }
+    }
+
+    m_spD2DContext->DrawGlyphRun(origin, &run, pForegroundBrush, measuringMode);
+}
+
 STDMETHODIMP CD3D12RenderTargetBase::DrawGlyphs(
     __inout_ecount(1) DrawGlyphsParameters &pars)
 {
@@ -2935,6 +3122,13 @@ STDMETHODIMP CD3D12RenderTargetBase::DrawGlyphs(
         return hr;
     }
 
+    const bool fEnableColorFont =
+        ForceEnableColorFonts() ||
+        (pars.pContextState->RenderState &&
+         pars.pContextState->RenderState->ColorFontMode == MilColorFontMode::Enabled);
+    const UINT32 colorPaletteIndex =
+        pars.pContextState->RenderState ? pars.pContextState->RenderState->ColorFontPaletteIndex : 0u;
+
     float flAlpha = 1.0f;
     ComPtr<ID2D1Brush> spMask;
     {
@@ -2949,7 +3143,11 @@ STDMETHODIMP CD3D12RenderTargetBase::DrawGlyphs(
             return hr;
         }
     }
-    if (!spMask && flAlpha < 1.0f)
+
+    // For color glyphs, OpenType CPAL palette colors ignore foreground brush opacity,
+    // so attenuate via a D2D layer when flAlpha < 1 instead of folding alpha into spBrush.
+    const bool fNeedOpacityLayer = (spMask != nullptr) || (fEnableColorFont && flAlpha < 1.0f);
+    if (!fNeedOpacityLayer && flAlpha < 1.0f)
     {
         hr = ApplyBrushAlpha(spBrush, flAlpha);
         if (FAILED(hr)) return hr;
@@ -3006,7 +3204,8 @@ STDMETHODIMP CD3D12RenderTargetBase::DrawGlyphs(
     }
 
     const MilPoint2F &origin = pGlyphRun->GetOrigin();
-    if (spMask)
+    const D2D1_POINT_2F d2dOrigin = D2D1::Point2F(origin.X, origin.Y);
+    if (fNeedOpacityLayer)
     {
         m_spD2DContext->SetTransform(D2D1::Matrix3x2F::Identity());
         m_spD2DContext->PushLayer(
@@ -3020,21 +3219,27 @@ STDMETHODIMP CD3D12RenderTargetBase::DrawGlyphs(
                 D2D1_LAYER_OPTIONS1_NONE),
             nullptr);
         m_spD2DContext->SetTransform(worldToDevice);
-        m_spD2DContext->DrawGlyphRun(
-            D2D1::Point2F(origin.X, origin.Y),
-            &run,
+        DrawGlyphRunColorAware(
+            d2dOrigin,
+            run,
             spBrush.Get(),
-            pGlyphRun->GetMeasuringMode());
+            pGlyphRun->GetMeasuringMode(),
+            worldToDevice,
+            fEnableColorFont,
+            colorPaletteIndex);
         m_spD2DContext->PopLayer();
     }
     else
     {
         m_spD2DContext->SetTransform(worldToDevice);
-        m_spD2DContext->DrawGlyphRun(
-            D2D1::Point2F(origin.X, origin.Y),
-            &run,
+        DrawGlyphRunColorAware(
+            d2dOrigin,
+            run,
             spBrush.Get(),
-            pGlyphRun->GetMeasuringMode());
+            pGlyphRun->GetMeasuringMode(),
+            worldToDevice,
+            fEnableColorFont,
+            colorPaletteIndex);
     }
 
     PopContextClip(fClipPushed);

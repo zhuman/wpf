@@ -140,6 +140,7 @@ namespace System.Windows.Controls.Primitives
             popup.Reposition();
 
             popup.pushTextRenderingMode();
+            popup.pushIsColorFontEnabled();
         }
 
         /// <summary>
@@ -163,6 +164,18 @@ namespace System.Windows.Controls.Primitives
                 if (vs.BaseValueSource <= BaseValueSource.Inherited)
                 {
                         Child.VisualTextRenderingMode = TextOptions.GetTextRenderingMode(this);
+                }
+            }
+        }
+
+        internal override void pushIsColorFontEnabled()
+        {
+            if (Child != null)
+            {
+                System.Windows.ValueSource vs = DependencyPropertyHelper.GetValueSource(Child, TextOptions.IsColorFontEnabledProperty);
+                if (vs.BaseValueSource <= BaseValueSource.Inherited)
+                {
+                    Child.VisualIsColorFontEnabled = TextOptions.GetIsColorFontEnabled(this);
                 }
             }
         }

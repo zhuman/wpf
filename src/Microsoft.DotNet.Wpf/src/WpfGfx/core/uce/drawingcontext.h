@@ -157,7 +157,11 @@ public:
         __in_ecount_opt(1) CRectF<CoordinateSpace::LocalRendering> const *pSurfaceBoundsLocalSpace
     );
 
-    HRESULT PushRenderOptions(__in_ecount(1) const MilRenderOptions *pRenderOptions);
+    HRESULT PushRenderOptions(
+        __in_ecount(1) const MilRenderOptions *pRenderOptions,
+        MilColorFontMode::Enum colorFontMode = MilColorFontMode::Auto,
+        UINT32 colorFontPaletteIndex = 0
+        );
 
     VOID PopTransform();
 
@@ -587,7 +591,9 @@ protected:
         MilBitmapInterpolationMode::Enum InterpolationMode;
         MilCompositingMode::Enum         CompositingMode;
         MilTextRenderingMode::Enum       TextRenderingMode;
-        MilTextHintingMode::Enum         TextHintingMode;    
+        MilTextHintingMode::Enum         TextHintingMode;
+        MilColorFontMode::Enum           ColorFontMode;
+        UINT32                           ColorFontPaletteIndex;
     };
     CWatermarkStack<
         SavedRenderOptions,

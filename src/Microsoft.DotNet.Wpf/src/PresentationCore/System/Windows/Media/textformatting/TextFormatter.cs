@@ -11,6 +11,7 @@
 //
 
 
+using System.Runtime.CompilerServices;
 using System.Windows.Threading;
 
 using MS.Internal;
@@ -33,6 +34,7 @@ namespace System.Windows.Media.TextFormatting
     public abstract class TextFormatter : IDisposable
     {
         private static readonly object _staticLock = new object();
+        private static readonly ConditionalWeakTable<Dispatcher, TextFormatter[]> _colorFontFormatters = new ConditionalWeakTable<Dispatcher, TextFormatter[]>();
 
         /// <summary>
         /// Client to create a new instance of TextFormatter
@@ -47,6 +49,16 @@ namespace System.Windows.Media.TextFormatting
             
             // create a new instance of TextFormatter which allows the use of multiple contexts.
             return new TextFormatterImp(textFormattingMode);
+        }
+
+        internal static TextFormatter Create(TextFormattingMode textFormattingMode, bool isColorFontEnabled)
+        {
+            if ((int)textFormattingMode < 0 || (int)textFormattingMode > 1)
+            {
+                throw new System.ComponentModel.InvalidEnumArgumentException("textFormattingMode", (int)textFormattingMode, typeof(TextFormattingMode));
+            }
+
+            return new TextFormatterImp(textFormattingMode, isColorFontEnabled);
         }
 
         /// <summary>
@@ -90,6 +102,11 @@ namespace System.Windows.Media.TextFormatting
             // create a new instance of TextFormatter for the specified context.
             // This creation prohibits the use of multiple contexts within the same TextFormatter via reentrance.
             return new TextFormatterImp(soleContext, textFormattingMode);
+        }
+
+        internal static TextFormatter CreateFromContext(TextFormatterContext soleContext, TextFormattingMode textFormattingMode, bool isColorFontEnabled)
+        {
+            return new TextFormatterImp(soleContext, textFormattingMode, isColorFontEnabled);
         }
 
 
@@ -155,6 +172,37 @@ namespace System.Windows.Media.TextFormatting
 
             Invariant.Assert(defaultTextFormatter != null);
             return defaultTextFormatter;
+        }
+
+        internal static TextFormatter FromCurrentDispatcher(TextFormattingMode textFormattingMode, bool isColorFontEnabled)
+        {
+            if (!isColorFontEnabled)
+            {
+                return FromCurrentDispatcher(textFormattingMode);
+            }
+
+            Dispatcher dispatcher = Dispatcher.CurrentDispatcher;
+            if (dispatcher == null)
+                throw new ArgumentException(SR.CurrentDispatcherNotFound);
+
+            int slot = textFormattingMode == TextFormattingMode.Display ? 1 : 0;
+            TextFormatter[] formatters = _colorFontFormatters.GetValue(dispatcher, static _ => new TextFormatter[2]);
+            TextFormatter formatter = formatters[slot];
+            if (formatter == null)
+            {
+                lock (_staticLock)
+                {
+                    formatter = formatters[slot];
+                    if (formatter == null)
+                    {
+                        formatter = Create(textFormattingMode, isColorFontEnabled: true);
+                        formatters[slot] = formatter;
+                    }
+                }
+            }
+
+            Invariant.Assert(formatter != null);
+            return formatter;
         }
 
         /// <summary>

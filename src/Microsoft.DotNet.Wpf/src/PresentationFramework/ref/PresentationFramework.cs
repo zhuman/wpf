@@ -11809,12 +11809,15 @@ namespace System.Windows.Media
     }
     public static partial class TextOptions
     {
+        public static readonly System.Windows.DependencyProperty IsColorFontEnabledProperty;
         public static readonly System.Windows.DependencyProperty TextFormattingModeProperty;
         public static readonly System.Windows.DependencyProperty TextHintingModeProperty;
         public static readonly System.Windows.DependencyProperty TextRenderingModeProperty;
+        public static bool GetIsColorFontEnabled(System.Windows.DependencyObject element) { throw null; }
         public static System.Windows.Media.TextFormattingMode GetTextFormattingMode(System.Windows.DependencyObject element) { throw null; }
         public static System.Windows.Media.TextHintingMode GetTextHintingMode(System.Windows.DependencyObject element) { throw null; }
         public static System.Windows.Media.TextRenderingMode GetTextRenderingMode(System.Windows.DependencyObject element) { throw null; }
+        public static void SetIsColorFontEnabled(System.Windows.DependencyObject element, bool value) { }
         public static void SetTextFormattingMode(System.Windows.DependencyObject element, System.Windows.Media.TextFormattingMode value) { }
         public static void SetTextHintingMode(System.Windows.DependencyObject element, System.Windows.Media.TextHintingMode value) { }
         public static void SetTextRenderingMode(System.Windows.DependencyObject element, System.Windows.Media.TextRenderingMode value) { }

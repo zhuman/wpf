@@ -182,6 +182,7 @@ typedef enum
     /* 0x8e */ MilCmdGraphicsSurfaceImage                              = 0x8e,
     /* 0x8f */ MilCmdGraphicsSurfaceImagePresent                       = 0x8f,
     /* 0x90 */ MilCmdGraphicsSurfaceImageUnregister                    = 0x90,
+    /* 0x91 */ MilCmdVisualSetColorFontMode                            = 0x91,
 
 #if DBG
     //

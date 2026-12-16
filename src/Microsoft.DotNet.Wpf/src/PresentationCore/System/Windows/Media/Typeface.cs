@@ -352,6 +352,13 @@ namespace System.Windows.Media
         /// break the run there</param>
         /// <param name="stringLengthFit">number of character fit in given width</param>
         /// <returns>whether the specified string can be optimized by nominal glyph lookup</returns>
+        private static bool IsEmojiOrSequenceControlChar(char ch)
+        {
+            // Variation selectors (VS15/VS16), combining enclosing keycap, ZWJ, or UTF-16 surrogates
+            // must go through full shaping and font fallback so base+selector clusters are never split.
+            return ch == '\uFE0E' || ch == '\uFE0F' || ch == '\u20E3' || ch == '\u200D' || char.IsSurrogate(ch);
+        }
+
         internal bool CheckFastPathNominalGlyphs(
             CharacterBufferRange    charBufferRange,
             double                  emSize,
@@ -409,6 +416,7 @@ namespace System.Windows.Media
                                                    );
 
             double designToEm = emSize / glyphTypeface.DesignEmHeight;
+            bool hasSequenceControl = false;
 
             //
             // This block will advance until one of:
@@ -428,6 +436,11 @@ namespace System.Windows.Media
                     if (ch == TextStore.CharLineFeed || ch == TextStore.CharCarriageReturn || (breakOnTabs && ch == TextStore.CharTab))
                     {
                         --i;
+                        break;
+                    }
+                    else if (!symbolTypeface && IsEmojiOrSequenceControlChar(ch))
+                    {
+                        hasSequenceControl = true;
                         break;
                     }
                     else
@@ -461,7 +474,8 @@ namespace System.Windows.Media
             //
             
             while(
-                    i < charBufferRange.Length
+                    !hasSequenceControl
+                &&  i < charBufferRange.Length
                 &&  (ignoreWidths || totalWidth <= widthMax)
                 &&  ((charFlags & charFlagsMask) == 0)
                 &&  (glyph != 0 || symbolTypeface)
@@ -471,6 +485,11 @@ namespace System.Windows.Media
                 if (ch == TextStore.CharLineFeed || ch == TextStore.CharCarriageReturn || (breakOnTabs && ch == TextStore.CharTab))
                 {
                     --i;
+                    break;
+                }
+                else if (!symbolTypeface && IsEmojiOrSequenceControlChar(ch))
+                {
+                    hasSequenceControl = true;
                     break;
                 }
                 else
@@ -498,6 +517,12 @@ namespace System.Windows.Media
                 // we also don't fall back from non-Unicode fonts so we don't care if there are missing glyphs
                 stringLengthFit = i;
                 return true;
+            }
+
+            // Never split a base character off a trailing variation selector, keycap, ZWJ, or surrogate.
+            if (hasSequenceControl || (i < charBufferRange.Length && IsEmojiOrSequenceControlChar(charBufferRange[i])))
+            {
+                return false;
             }
 
             if (glyph == 0)

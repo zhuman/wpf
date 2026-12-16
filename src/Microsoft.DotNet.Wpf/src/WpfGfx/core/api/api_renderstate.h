@@ -55,6 +55,8 @@ public:
     // Text rendering options
     MilTextRenderingMode::Enum TextRenderingMode;
     MilTextHintingMode::Enum TextHintingMode;
+    MilColorFontMode::Enum ColorFontMode;
+    UINT32 ColorFontPaletteIndex;
 
     CRenderState()
     : LocalTransform(true)
@@ -74,6 +76,8 @@ public:
 
         TextRenderingMode  = MilTextRenderingMode::Auto;
         TextHintingMode    = MilTextHintingMode::Auto;
+        ColorFontMode      = MilColorFontMode::Disabled;
+        ColorFontPaletteIndex = 0;
     }
 };
 

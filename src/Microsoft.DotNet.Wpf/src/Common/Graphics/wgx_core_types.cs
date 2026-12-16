@@ -585,6 +585,16 @@ internal struct MilRenderOptions
 };
 
 /// <summary>
+///     MilColorFontMode
+/// </summary>
+internal enum MilColorFontMode
+{
+    Auto = 0,
+    Disabled = 1,
+    Enabled = 2,
+};
+
+/// <summary>
 ///     MilMatrix3x2D
 /// </summary>
 [StructLayout(LayoutKind.Sequential, Pack=1)]
@@ -767,6 +777,7 @@ internal enum MILCMD
     /* 0x8e */ MilCmdGraphicsSurfaceImage                    = 0x8e,
     /* 0x8f */ MilCmdGraphicsSurfaceImagePresent             = 0x8f,
     /* 0x90 */ MilCmdGraphicsSurfaceImageUnregister          = 0x90,
+    /* 0x91 */ MilCmdVisualSetColorFontMode                  = 0x91,
 
 #if DBG
     //

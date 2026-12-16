@@ -1055,6 +1055,34 @@ switch (nCmdType)
     }
     break;
 
+    case MilCmdVisualSetColorFontMode:
+    {
+        #ifdef DEBUG
+        if (cbSize != sizeof(MILCMD_VISUAL_SETCOLORFONTMODE))
+        {
+            IFC(WGXERR_UCE_MALFORMEDPACKET);
+        }
+        #endif
+
+        const MILCMD_VISUAL_SETCOLORFONTMODE* pCmd =
+            reinterpret_cast<const MILCMD_VISUAL_SETCOLORFONTMODE*>(pcvData);
+
+        CMilVisual* pResource =
+            static_cast<CMilVisual*>(pHandleTable->GetResource(
+                pCmd->Handle,
+                TYPE_VISUAL
+                ));
+
+        if (pResource == NULL)
+        {
+            RIP("Invalid resource handle.");
+            IFC(WGXERR_UCE_MALFORMEDPACKET);
+        }
+
+        IFC(pResource->ProcessSetColorFontMode(pHandleTable, pCmd));
+    }
+    break;
+
     case MilCmdVisualSetContent:
     {
         #ifdef DEBUG

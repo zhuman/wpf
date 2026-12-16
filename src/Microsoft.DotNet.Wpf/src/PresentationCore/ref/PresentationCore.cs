@@ -7860,6 +7860,7 @@ namespace System.Windows.Media
         protected internal System.Windows.Media.Geometry VisualClip { get { throw null; } protected set { } }
         protected internal System.Windows.Media.EdgeMode VisualEdgeMode { get { throw null; } protected set { } }
         protected internal System.Windows.Media.Effects.Effect VisualEffect { get { throw null; } protected set { } }
+        protected internal bool? VisualIsColorFontEnabled { get { throw null; } set { } }
         protected internal System.Windows.Vector VisualOffset { get { throw null; } protected set { } }
         protected internal double VisualOpacity { get { throw null; } protected set { } }
         protected internal System.Windows.Media.Brush VisualOpacityMask { get { throw null; } protected set { } }
