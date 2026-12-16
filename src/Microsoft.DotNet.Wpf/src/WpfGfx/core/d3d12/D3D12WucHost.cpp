@@ -5,6 +5,7 @@
 #include "precomp.hpp"
 #include "D3D12DeviceManager.h"
 #include "D3D12WucHost.h"
+#include "D3D12MediaEnginePlayer.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -1509,38 +1510,162 @@ HRESULT CD3D12WucHost::SyncPromotedVisualsOnWucThread(
                 }
             }
 
-            // Attach and position automatically promoted DrawVideo composition swapchains.
+            // Attach and position automatically promoted DrawVideo composition surfaces
+            // (zero-copy MF Direct Composition surface handles OR legacy DXGI swapchains).
             for (const WucFramePromotedVideo &vid : promotedVideos)
             {
+                if (vid.fExternalDcompSurface && vid.slotIndex >= m_promotedVideoSlots.size())
+                {
+                    while (m_promotedVideoSlots.size() <= vid.slotIndex)
+                    {
+                        m_promotedVideoSlots.push_back(std::make_unique<PromotedVideoSlot>());
+                    }
+                }
+
                 if (vid.slotIndex >= m_promotedVideoSlots.size() || !m_promotedVideoSlots[vid.slotIndex])
                 {
                     continue;
                 }
                 PromotedVideoSlot &slot = *m_promotedVideoSlots[vid.slotIndex];
-                if (!slot.spSwapChain)
-                {
-                    continue;
-                }
 
-                if (!slot.spWrapperVisual && spInterop)
+                if (vid.fExternalDcompSurface)
                 {
-                    if (SUCCEEDED(pCompositor->CreateContainerVisual(&slot.spWrapperVisual)) &&
-                        SUCCEEDED(pCompositor->CreateSpriteVisual(&slot.spSpriteVisual)) &&
-                        SUCCEEDED(spInterop->CreateCompositionSurfaceForSwapChain(slot.spSwapChain.Get(), &slot.spSurface)) &&
-                        SUCCEEDED(pCompositor->CreateSurfaceBrushWithSurface(slot.spSurface.Get(), &slot.spSurfaceBrush)))
+                    bool fNeedsRebind =
+                        !slot.fBoundExternal ||
+                        slot.boundExternalPlayerId != vid.externalPlayerId ||
+                        slot.boundExternalSurfaceVersion != vid.externalSurfaceVersion ||
+                        !slot.spSurface ||
+                        !slot.spWrapperVisual ||
+                        !slot.spSpriteVisual ||
+                        !slot.spSurfaceBrush;
+
+                    if (fNeedsRebind && spInterop && vid.spExternalHandleProvider)
                     {
-                        slot.spSurfaceBrush->put_Stretch(CompositionStretch_Fill);
-                        ComPtr<ICompositionBrush> spBrushBase;
-                        if (SUCCEEDED(slot.spSurfaceBrush.As(&spBrushBase)))
+                        ComPtr<ID3D12MediaEngineSurfaceRenderer> spMeRenderer;
+                        HANDLE hSurf = nullptr;
+                        ComPtr<ICompositionSurface> spNewSurface;
+                        if (SUCCEEDED(vid.spExternalHandleProvider.As(&spMeRenderer)) &&
+                            SUCCEEDED(spMeRenderer->DuplicateDirectCompositionSurfaceHandle(&hSurf)) &&
+                            hSurf != nullptr)
                         {
-                            slot.spSpriteVisual->put_Brush(spBrushBase.Get());
+                            HRESULT hrBind = spInterop->CreateCompositionSurfaceForHandle(hSurf, &spNewSurface);
+                            CloseHandle(hSurf);
+
+                            if (SUCCEEDED(hrBind) && spNewSurface)
+                            {
+                                // Release any legacy DXGI swapchain previously held by this slot.
+                                if (slot.spSwapChain)
+                                {
+                                    ReleaseVideoSlotGpuResources(slot);
+                                }
+
+                                if (!slot.spWrapperVisual)
+                                {
+                                    pCompositor->CreateContainerVisual(&slot.spWrapperVisual);
+                                }
+                                if (!slot.spSpriteVisual && slot.spWrapperVisual)
+                                {
+                                    if (SUCCEEDED(pCompositor->CreateSpriteVisual(&slot.spSpriteVisual)))
+                                    {
+                                        ComPtr<IVisualCollection> spWrapChildren;
+                                        ComPtr<IVisual> spSpriteBase;
+                                        if (SUCCEEDED(slot.spWrapperVisual->get_Children(&spWrapChildren)) &&
+                                            SUCCEEDED(slot.spSpriteVisual.As(&spSpriteBase)))
+                                        {
+                                            spWrapChildren->InsertAtTop(spSpriteBase.Get());
+                                        }
+                                    }
+                                }
+                                if (!slot.spSurfaceBrush && slot.spSpriteVisual)
+                                {
+                                    if (SUCCEEDED(pCompositor->CreateSurfaceBrushWithSurface(spNewSurface.Get(), &slot.spSurfaceBrush)))
+                                    {
+                                        slot.spSurfaceBrush->put_Stretch(CompositionStretch_Fill);
+                                        ComPtr<ICompositionBrush> spBrushBase;
+                                        if (SUCCEEDED(slot.spSurfaceBrush.As(&spBrushBase)))
+                                        {
+                                            slot.spSpriteVisual->put_Brush(spBrushBase.Get());
+                                        }
+                                    }
+                                }
+                                else if (slot.spSurfaceBrush)
+                                {
+                                    slot.spSurfaceBrush->put_Surface(spNewSurface.Get());
+                                    slot.spSurfaceBrush->put_Stretch(CompositionStretch_Fill);
+                                }
+
+                                slot.spSurface = spNewSurface;
+                                slot.fBoundExternal = true;
+                                slot.boundExternalPlayerId = vid.externalPlayerId;
+                                slot.boundExternalSurfaceVersion = vid.externalSurfaceVersion;
+                            }
                         }
-                        ComPtr<IVisualCollection> spWrapChildren;
-                        ComPtr<IVisual> spSpriteBase;
-                        if (SUCCEEDED(slot.spWrapperVisual->get_Children(&spWrapChildren)) &&
-                            SUCCEEDED(slot.spSpriteVisual.As(&spSpriteBase)))
+                    }
+
+                    if (!slot.fBoundExternal || !slot.spSurface)
+                    {
+                        continue;
+                    }
+                }
+                else
+                {
+                    if (!slot.spSwapChain)
+                    {
+                        continue;
+                    }
+
+                    bool fNeedsBind =
+                        slot.fBoundExternal ||
+                        !slot.spWrapperVisual ||
+                        !slot.spSpriteVisual ||
+                        !slot.spSurface ||
+                        !slot.spSurfaceBrush;
+
+                    if (fNeedsBind && spInterop)
+                    {
+                        ComPtr<ICompositionSurface> spNewSurface;
+                        if (SUCCEEDED(spInterop->CreateCompositionSurfaceForSwapChain(slot.spSwapChain.Get(), &spNewSurface)) &&
+                            spNewSurface)
                         {
-                            spWrapChildren->InsertAtTop(spSpriteBase.Get());
+                            if (!slot.spWrapperVisual)
+                            {
+                                pCompositor->CreateContainerVisual(&slot.spWrapperVisual);
+                            }
+                            if (!slot.spSpriteVisual && slot.spWrapperVisual)
+                            {
+                                if (SUCCEEDED(pCompositor->CreateSpriteVisual(&slot.spSpriteVisual)))
+                                {
+                                    ComPtr<IVisualCollection> spWrapChildren;
+                                    ComPtr<IVisual> spSpriteBase;
+                                    if (SUCCEEDED(slot.spWrapperVisual->get_Children(&spWrapChildren)) &&
+                                        SUCCEEDED(slot.spSpriteVisual.As(&spSpriteBase)))
+                                    {
+                                        spWrapChildren->InsertAtTop(spSpriteBase.Get());
+                                    }
+                                }
+                            }
+                            if (!slot.spSurfaceBrush && slot.spSpriteVisual)
+                            {
+                                if (SUCCEEDED(pCompositor->CreateSurfaceBrushWithSurface(spNewSurface.Get(), &slot.spSurfaceBrush)))
+                                {
+                                    slot.spSurfaceBrush->put_Stretch(CompositionStretch_Fill);
+                                    ComPtr<ICompositionBrush> spBrushBase;
+                                    if (SUCCEEDED(slot.spSurfaceBrush.As(&spBrushBase)))
+                                    {
+                                        slot.spSpriteVisual->put_Brush(spBrushBase.Get());
+                                    }
+                                }
+                            }
+                            else if (slot.spSurfaceBrush)
+                            {
+                                slot.spSurfaceBrush->put_Surface(spNewSurface.Get());
+                                slot.spSurfaceBrush->put_Stretch(CompositionStretch_Fill);
+                            }
+
+                            slot.spSurface = spNewSurface;
+                            slot.fBoundExternal = false;
+                            slot.boundExternalPlayerId = 0;
+                            slot.boundExternalSurfaceVersion = 0;
                         }
                     }
                 }
@@ -1564,6 +1689,24 @@ HRESULT CD3D12WucHost::SyncPromotedVisualsOnWucThread(
                     {
                         spContainerChildren->InsertAtTop(spWrapVis.Get());
                     }
+                }
+            }
+
+            // Release DWM references to external Media Foundation Direct Composition surfaces
+            // for any video slots that were closed/removed since the previous frame.
+            for (size_t i = promotedVideos.size(); i < m_promotedVideoSlots.size(); ++i)
+            {
+                if (m_promotedVideoSlots[i] && m_promotedVideoSlots[i]->fBoundExternal)
+                {
+                    PromotedVideoSlot &unusedSlot = *m_promotedVideoSlots[i];
+                    if (unusedSlot.spSurfaceBrush)
+                    {
+                        unusedSlot.spSurfaceBrush->put_Surface(nullptr);
+                    }
+                    unusedSlot.spSurface.Reset();
+                    unusedSlot.fBoundExternal = false;
+                    unusedSlot.boundExternalPlayerId = 0;
+                    unusedSlot.boundExternalSurfaceVersion = 0;
                 }
             }
 
@@ -1610,6 +1753,9 @@ void CD3D12WucHost::ReleasePromotedVisualsOnWucThread()
     {
         if (spSlot)
         {
+            spSlot->fBoundExternal = false;
+            spSlot->boundExternalPlayerId = 0;
+            spSlot->boundExternalSurfaceVersion = 0;
             spSlot->spInsetClip.Reset();
             spSlot->spSurfaceBrush.Reset();
             spSlot->spSurface.Reset();

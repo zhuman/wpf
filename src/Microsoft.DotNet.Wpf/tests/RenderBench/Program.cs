@@ -29,6 +29,7 @@ namespace WpfRenderBench
         public string OsVersion { get; init; } = "";
         public HitTestSuiteResult? HitTest { get; set; }
         public WucVerificationResult? WucVerification { get; set; }
+        public MediaVerificationResult? MediaVerification { get; set; }
         public List<string> CapturedScenes { get; set; } = new();
         public List<ImageDiffResult> VisualDiffs { get; set; } = new();
         public List<BenchmarkMetric> Benchmarks { get; set; } = new();
@@ -267,6 +268,21 @@ namespace WpfRenderBench
                 }
             }
 
+            if (mode is "all" or "media")
+            {
+                Console.WriteLine("\n--- IMFMediaEngine Dual-Mode Verification Suite ---");
+                report.MediaVerification = MediaEngineVerificationSuite.Run(backend, outputDir);
+                Console.WriteLine($"  Passed: {report.MediaVerification.Passed}/{report.MediaVerification.TotalCases} ({report.MediaVerification.ElapsedMs:F2} ms)");
+                foreach (var d in report.MediaVerification.Details)
+                    Console.WriteLine($"  {d}");
+                if (report.MediaVerification.Failed > 0)
+                {
+                    exitCode = 1;
+                    foreach (var f in report.MediaVerification.Failures)
+                        Console.Error.WriteLine($"  {f}");
+                }
+            }
+
             if (mode is "all" or "visual")
             {
                 Console.WriteLine("\n--- Visual Correctness Captures ---");
@@ -501,6 +517,17 @@ namespace WpfRenderBench
                 foreach (var detail in r.WucVerification.Details)
                     sb.AppendLine($"  - {detail}");
                 foreach (var fail in r.WucVerification.Failures)
+                    sb.AppendLine($"  - **{fail}**");
+                sb.AppendLine();
+            }
+
+            if (r.MediaVerification != null)
+            {
+                sb.AppendLine("## IMFMediaEngine Dual-Mode Verification");
+                sb.AppendLine($"- Passed: **{r.MediaVerification.Passed} / {r.MediaVerification.TotalCases}** in `{r.MediaVerification.ElapsedMs:F2} ms`");
+                foreach (var detail in r.MediaVerification.Details)
+                    sb.AppendLine($"  - {detail}");
+                foreach (var fail in r.MediaVerification.Failures)
                     sb.AppendLine($"  - **{fail}**");
                 sb.AppendLine();
             }

@@ -65,6 +65,7 @@
     <ClCompile Include="D3D12HwndRenderTarget.cpp" />
     <ClCompile Include="D3D12BitmapRenderTarget.cpp" />
     <ClCompile Include="D3D12SurfaceSharing.cpp" />
+    <ClCompile Include="D3D12MediaEnginePlayer.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="D3D12ShaderConvBridge.cpp">

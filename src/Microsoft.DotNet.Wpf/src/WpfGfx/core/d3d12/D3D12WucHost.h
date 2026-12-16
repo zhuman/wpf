@@ -96,6 +96,9 @@ private:
     {
         UINT width = 0;
         UINT height = 0;
+        bool fBoundExternal = false;
+        UINT64 boundExternalPlayerId = 0;
+        UINT64 boundExternalSurfaceVersion = 0;
         Microsoft::WRL::ComPtr<IDXGISwapChain3> spSwapChain;
         Microsoft::WRL::ComPtr<ID3D12Resource> spBackBuffers[kBufferCount];
         Microsoft::WRL::ComPtr<ID3D11Texture2D> spWrappedBackBuffers[kBufferCount];

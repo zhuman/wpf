@@ -3925,6 +3925,12 @@ STDMETHODIMP CD3D12RenderTargetBase::DrawVideo(
                 {
                     m_fVideoBitmapUsedSinceFlush = true;
                 }
+                if (fEndRenderRequired && m_spD2DContext)
+                {
+                    // Submit batched D2D DrawBitmap commands to D3D11On12 before EndRender()
+                    // releases the wrapped video frame resource back to D3D12_RESOURCE_STATE_COMMON.
+                    m_spD2DContext->Flush();
+                }
             }
             else if (hr == S_FALSE)
             {

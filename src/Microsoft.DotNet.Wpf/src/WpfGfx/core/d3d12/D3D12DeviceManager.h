@@ -99,6 +99,20 @@ public:
         Microsoft::WRL::ComPtr<ID3D11Texture2D> &spOutTexture
         );
 
+    // Lazily initializes a native D3D11 video-decode device on the same DXGI adapter LUID as
+    // m_spD3D12Device and binds it to an IMFDXGIDeviceManager plus bidirectional cross-device
+    // ID3D11Fence <-> ID3D12Fence objects for zero-copy IMFMediaEngine Frame Server sharing.
+    HRESULT EnsureMediaFoundationVideoDevice(
+        Microsoft::WRL::ComPtr<ID3D11Device> &spOutVideoD3D11Device,
+        Microsoft::WRL::ComPtr<ID3D11DeviceContext> &spOutVideoD3D11Context,
+        Microsoft::WRL::ComPtr<IMFDXGIDeviceManager> &spOutDxgiManager,
+        ULONG &outGeneration
+        );
+    HRESULT SignalVideoProducerFence(UINT64 &outFenceValue);
+    HRESULT WaitVideoProducerFenceOnD3D12(UINT64 fenceValue);
+    HRESULT SignalVideoConsumerFenceOnD3D12(UINT64 &outFenceValue);
+    HRESULT WaitVideoConsumerFenceOnVideoD3D11(UINT64 fenceValue);
+
     // Executes a callback synchronously on the process-wide dedicated CoreMessaging WUC thread
     // (which runs a real message pump so WUC Compositor batches flush immediately to DWM).
     typedef HRESULT (*PFN_WucCallback)(ABI::Windows::UI::Composition::ICompositor *pCompositor, void *pContext);
@@ -131,6 +145,7 @@ private:
 private:
     mutable CRITICAL_SECTION m_cs;
     mutable CRITICAL_SECTION m_wucCs;
+    mutable CRITICAL_SECTION m_videoCs;
     bool m_fInitialized;
     bool m_fIsWarp;
     WpfRenderBackend m_backend;
@@ -197,4 +212,19 @@ private:
     Microsoft::WRL::ComPtr<ABI::Windows::System::IDispatcherQueue> m_spWucDispatcherQueue;
     Microsoft::WRL::ComPtr<ABI::Windows::UI::Composition::ICompositor> m_spWucCompositor;
     DWORD m_wucThreadId;
+
+    // Lazily created native D3D11 video-decode device & cross-device fences for Media Foundation
+    bool m_fMfStarted;
+    UINT m_videoDxgiResetToken;
+    Microsoft::WRL::ComPtr<ID3D11Device> m_spVideoD3D11Device;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> m_spVideoD3D11Context;
+    Microsoft::WRL::ComPtr<IMFDXGIDeviceManager> m_spVideoDxgiManager;
+    Microsoft::WRL::ComPtr<ID3D11Device5> m_spVideoD3D11Device5;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext4> m_spVideoD3D11Context4;
+    Microsoft::WRL::ComPtr<ID3D11Fence> m_spVideoProdD11Fence;
+    Microsoft::WRL::ComPtr<ID3D12Fence> m_spVideoProdD12Fence;
+    UINT64 m_videoProdFenceValue;
+    Microsoft::WRL::ComPtr<ID3D11Fence> m_spVideoConsD11Fence;
+    Microsoft::WRL::ComPtr<ID3D12Fence> m_spVideoConsD12Fence;
+    UINT64 m_videoConsFenceValue;
 };

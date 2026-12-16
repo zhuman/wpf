@@ -24,9 +24,14 @@ CD3D12DeviceManager::CD3D12DeviceManager()
     , m_fenceValue(0)
     , m_hFenceEvent(nullptr)
     , m_wucThreadId(0)
+    , m_fMfStarted(false)
+    , m_videoDxgiResetToken(0)
+    , m_videoProdFenceValue(0)
+    , m_videoConsFenceValue(0)
 {
     InitializeCriticalSection(&m_cs);
     InitializeCriticalSection(&m_wucCs);
+    InitializeCriticalSection(&m_videoCs);
 }
 
 CD3D12DeviceManager::~CD3D12DeviceManager()
@@ -37,6 +42,7 @@ CD3D12DeviceManager::~CD3D12DeviceManager()
         CloseHandle(m_hFenceEvent);
         m_hFenceEvent = nullptr;
     }
+    DeleteCriticalSection(&m_videoCs);
     DeleteCriticalSection(&m_wucCs);
     DeleteCriticalSection(&m_cs);
 }
@@ -345,6 +351,26 @@ HRESULT CD3D12DeviceManager::InitializeLocked(WpfRenderBackend backend)
 
 void CD3D12DeviceManager::ReleaseDeviceObjectsLocked()
 {
+    EnterCriticalSection(&m_videoCs);
+    if (m_spVideoD3D11Context)
+    {
+        m_spVideoD3D11Context->ClearState();
+        m_spVideoD3D11Context->Flush();
+    }
+    m_spVideoConsD12Fence.Reset();
+    m_spVideoConsD11Fence.Reset();
+    m_spVideoProdD12Fence.Reset();
+    m_spVideoProdD11Fence.Reset();
+    m_spVideoD3D11Context4.Reset();
+    m_spVideoD3D11Device5.Reset();
+    m_spVideoDxgiManager.Reset();
+    m_spVideoD3D11Context.Reset();
+    m_spVideoD3D11Device.Reset();
+    m_videoDxgiResetToken = 0;
+    m_videoProdFenceValue = 0;
+    m_videoConsFenceValue = 0;
+    LeaveCriticalSection(&m_videoCs);
+
     m_solidBrushCache.clear();
     m_gradientStopCache.clear();
     m_d2dContextPool.clear();
@@ -410,7 +436,14 @@ void CD3D12DeviceManager::Shutdown()
     EnterCriticalSection(&m_cs);
     ReleaseDeviceObjectsLocked();
     m_spD2DFactory.Reset();
+    bool fNeedMfShutdown = m_fMfStarted;
+    m_fMfStarted = false;
     LeaveCriticalSection(&m_cs);
+
+    if (fNeedMfShutdown)
+    {
+        MFShutdown();
+    }
 }
 
 HRESULT CD3D12DeviceManager::CheckDeviceHealth()
@@ -946,6 +979,289 @@ HRESULT CD3D12DeviceManager::WrapD3D12ResourceForD3D11(
         inState,
         outState,
         IID_PPV_ARGS(&spOutTexture));
+}
+
+HRESULT CD3D12DeviceManager::EnsureMediaFoundationVideoDevice(
+    ComPtr<ID3D11Device> &spOutVideoD3D11Device,
+    ComPtr<ID3D11DeviceContext> &spOutVideoD3D11Context,
+    ComPtr<IMFDXGIDeviceManager> &spOutDxgiManager,
+    ULONG &outGeneration)
+{
+    spOutVideoD3D11Device.Reset();
+    spOutVideoD3D11Context.Reset();
+    spOutDxgiManager.Reset();
+    outGeneration = 0;
+
+    HRESULT hr = EnsureInitialized(GetWpfRenderBackend());
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    EnterCriticalSection(&m_cs);
+    if (!m_fInitialized || !m_spD3D12Device || !m_spDxgiFactory)
+    {
+        LeaveCriticalSection(&m_cs);
+        return E_UNEXPECTED;
+    }
+
+    // Fast path if already created for the current device generation
+    EnterCriticalSection(&m_videoCs);
+    if (m_spVideoD3D11Device && m_spVideoD3D11Context && m_spVideoDxgiManager)
+    {
+        spOutVideoD3D11Device = m_spVideoD3D11Device;
+        spOutVideoD3D11Context = m_spVideoD3D11Context;
+        spOutDxgiManager = m_spVideoDxgiManager;
+        outGeneration = m_ulDisplayUniqueness;
+        LeaveCriticalSection(&m_videoCs);
+        LeaveCriticalSection(&m_cs);
+        return S_OK;
+    }
+    LeaveCriticalSection(&m_videoCs);
+
+    // Gracefully verify mfplat.dll is installed (absent on Windows N editions without Media Feature Pack)
+    // before touching any delay-loaded Media Foundation exports.
+    if (!m_fMfStarted)
+    {
+        HMODULE hMfPlat = LoadLibraryW(L"mfplat.dll");
+        if (!hMfPlat)
+        {
+            LeaveCriticalSection(&m_cs);
+            return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
+        }
+        hr = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+        FreeLibrary(hMfPlat);
+        if (FAILED(hr))
+        {
+            LeaveCriticalSection(&m_cs);
+            return hr;
+        }
+        m_fMfStarted = true;
+    }
+
+    // Match the exact DXGI adapter LUID used by m_spD3D12Device so NT shared handles and
+    // cross-device fences stay 100% same-GPU zero-copy (and WARP matches WARP).
+    ComPtr<IDXGIAdapter> spAdapter;
+    if (m_fIsWarp)
+    {
+        hr = m_spDxgiFactory->EnumWarpAdapter(IID_PPV_ARGS(&spAdapter));
+    }
+    else
+    {
+        hr = m_spDxgiFactory->EnumAdapterByLuid(m_adapterLuid, IID_PPV_ARGS(&spAdapter));
+        if (FAILED(hr))
+        {
+            ComPtr<IDXGIAdapter1> spAdapter1;
+            hr = m_spDxgiFactory->EnumAdapters1(0, &spAdapter1);
+            if (SUCCEEDED(hr))
+            {
+                spAdapter = spAdapter1;
+            }
+        }
+    }
+    if (FAILED(hr) || !spAdapter)
+    {
+        LeaveCriticalSection(&m_cs);
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+
+    D3D_FEATURE_LEVEL featureLevels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+    ComPtr<ID3D11Device> spVideoDev;
+    ComPtr<ID3D11DeviceContext> spVideoCtx;
+
+    // Hardware GPUs support BGRA + VIDEO_SUPPORT for DXVA decode + hardware VideoProcessor;
+    // WARP omits VIDEO_SUPPORT and falls back cleanly to BGRA_SUPPORT.
+    hr = D3D11CreateDevice(
+        spAdapter.Get(),
+        D3D_DRIVER_TYPE_UNKNOWN,
+        nullptr,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+        featureLevels,
+        ARRAYSIZE(featureLevels),
+        D3D11_SDK_VERSION,
+        &spVideoDev,
+        nullptr,
+        &spVideoCtx);
+    if (FAILED(hr))
+    {
+        hr = D3D11CreateDevice(
+            spAdapter.Get(),
+            D3D_DRIVER_TYPE_UNKNOWN,
+            nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            featureLevels,
+            ARRAYSIZE(featureLevels),
+            D3D11_SDK_VERSION,
+            &spVideoDev,
+            nullptr,
+            &spVideoCtx);
+    }
+    if (FAILED(hr))
+    {
+        LeaveCriticalSection(&m_cs);
+        return hr;
+    }
+
+    // Mandatory for IMFDXGIDeviceManager (MF decodes and converts frames on worker threads).
+    ComPtr<ID3D10Multithread> spMultithread;
+    if (SUCCEEDED(spVideoDev.As(&spMultithread)) && spMultithread)
+    {
+        spMultithread->SetMultithreadProtected(TRUE);
+    }
+
+    UINT resetToken = 0;
+    ComPtr<IMFDXGIDeviceManager> spDxgiMgr;
+    hr = MFCreateDXGIDeviceManager(&resetToken, &spDxgiMgr);
+    if (FAILED(hr))
+    {
+        LeaveCriticalSection(&m_cs);
+        return hr;
+    }
+
+    hr = spDxgiMgr->ResetDevice(spVideoDev.Get(), resetToken);
+    if (FAILED(hr))
+    {
+        LeaveCriticalSection(&m_cs);
+        return hr;
+    }
+
+    // Best-effort bidirectional shared fences between native D3D11 video device and WPF D3D12 queue.
+    ComPtr<ID3D11Device5> spDev5;
+    ComPtr<ID3D11DeviceContext4> spCtx4;
+    ComPtr<ID3D11Fence> spProd11, spCons11;
+    ComPtr<ID3D12Fence> spProd12, spCons12;
+
+    if (SUCCEEDED(spVideoDev.As(&spDev5)) && SUCCEEDED(spVideoCtx.As(&spCtx4)))
+    {
+        HANDLE hProd = nullptr;
+        HANDLE hCons = nullptr;
+        if (SUCCEEDED(spDev5->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&spProd11))) &&
+            SUCCEEDED(spProd11->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &hProd)) &&
+            SUCCEEDED(m_spD3D12Device->OpenSharedHandle(hProd, IID_PPV_ARGS(&spProd12))) &&
+            SUCCEEDED(spDev5->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&spCons11))) &&
+            SUCCEEDED(spCons11->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &hCons)) &&
+            SUCCEEDED(m_spD3D12Device->OpenSharedHandle(hCons, IID_PPV_ARGS(&spCons12))))
+        {
+            // Both fences created and shared across native D3D11 and WPF D3D12.
+        }
+        else
+        {
+            spProd11.Reset();
+            spProd12.Reset();
+            spCons11.Reset();
+            spCons12.Reset();
+        }
+        if (hProd) CloseHandle(hProd);
+        if (hCons) CloseHandle(hCons);
+    }
+
+    EnterCriticalSection(&m_videoCs);
+    m_spVideoD3D11Device = spVideoDev;
+    m_spVideoD3D11Context = spVideoCtx;
+    m_spVideoDxgiManager = spDxgiMgr;
+    m_videoDxgiResetToken = resetToken;
+    m_spVideoD3D11Device5 = spDev5;
+    m_spVideoD3D11Context4 = spCtx4;
+    m_spVideoProdD11Fence = spProd11;
+    m_spVideoProdD12Fence = spProd12;
+    m_videoProdFenceValue = 0;
+    m_spVideoConsD11Fence = spCons11;
+    m_spVideoConsD12Fence = spCons12;
+    m_videoConsFenceValue = 0;
+
+    spOutVideoD3D11Device = m_spVideoD3D11Device;
+    spOutVideoD3D11Context = m_spVideoD3D11Context;
+    spOutDxgiManager = m_spVideoDxgiManager;
+    outGeneration = m_ulDisplayUniqueness;
+    LeaveCriticalSection(&m_videoCs);
+    LeaveCriticalSection(&m_cs);
+    return S_OK;
+}
+
+HRESULT CD3D12DeviceManager::SignalVideoProducerFence(UINT64 &outFenceValue)
+{
+    outFenceValue = 0;
+    EnterCriticalSection(&m_videoCs);
+    if (!m_spVideoD3D11Context)
+    {
+        LeaveCriticalSection(&m_videoCs);
+        return E_UNEXPECTED;
+    }
+
+    HRESULT hr = S_OK;
+    if (m_spVideoD3D11Context4 && m_spVideoProdD11Fence)
+    {
+        UINT64 nextVal = ++m_videoProdFenceValue;
+        hr = m_spVideoD3D11Context4->Signal(m_spVideoProdD11Fence.Get(), nextVal);
+        if (SUCCEEDED(hr))
+        {
+            outFenceValue = nextVal;
+        }
+    }
+    m_spVideoD3D11Context->Flush();
+    LeaveCriticalSection(&m_videoCs);
+    return hr;
+}
+
+HRESULT CD3D12DeviceManager::WaitVideoProducerFenceOnD3D12(UINT64 fenceValue)
+{
+    if (fenceValue == 0)
+    {
+        return S_OK;
+    }
+
+    ComPtr<ID3D12CommandQueue> spQueue = GetCommandQueue();
+    ComPtr<ID3D12Fence> spFence;
+    EnterCriticalSection(&m_videoCs);
+    spFence = m_spVideoProdD12Fence;
+    LeaveCriticalSection(&m_videoCs);
+
+    if (!spQueue || !spFence)
+    {
+        return S_OK;
+    }
+    return spQueue->Wait(spFence.Get(), fenceValue);
+}
+
+HRESULT CD3D12DeviceManager::SignalVideoConsumerFenceOnD3D12(UINT64 &outFenceValue)
+{
+    outFenceValue = 0;
+    ComPtr<ID3D12CommandQueue> spQueue = GetCommandQueue();
+    if (!spQueue)
+    {
+        return S_OK;
+    }
+
+    EnterCriticalSection(&m_videoCs);
+    HRESULT hr = S_OK;
+    if (m_spVideoConsD12Fence)
+    {
+        UINT64 nextVal = ++m_videoConsFenceValue;
+        hr = spQueue->Signal(m_spVideoConsD12Fence.Get(), nextVal);
+        if (SUCCEEDED(hr))
+        {
+            outFenceValue = nextVal;
+        }
+    }
+    LeaveCriticalSection(&m_videoCs);
+    return hr;
+}
+
+HRESULT CD3D12DeviceManager::WaitVideoConsumerFenceOnVideoD3D11(UINT64 fenceValue)
+{
+    if (fenceValue == 0)
+    {
+        return S_OK;
+    }
+
+    EnterCriticalSection(&m_videoCs);
+    HRESULT hr = S_OK;
+    if (m_spVideoD3D11Context4 && m_spVideoConsD11Fence)
+    {
+        hr = m_spVideoD3D11Context4->Wait(m_spVideoConsD11Fence.Get(), fenceValue);
+    }
+    LeaveCriticalSection(&m_videoCs);
+    return hr;
 }
 
 namespace

@@ -51,6 +51,18 @@ bool IsD3D12BackendEnabled()
     return (b == WpfRenderBackend::D3D12 || b == WpfRenderBackend::D3D12Warp);
 }
 
+bool IsD3D12MediaEngineEnabled()
+{
+    wchar_t buf[16] = {};
+    DWORD len = GetEnvironmentVariableW(L"DOTNET_WPF_MEDIA_ENGINE", buf, ARRAYSIZE(buf));
+    if (len > 0 && len < ARRAYSIZE(buf) &&
+        (_wcsicmp(buf, L"0") == 0 || _wcsicmp(buf, L"false") == 0))
+    {
+        return false;
+    }
+    return true;
+}
+
 HRESULT D3D12UpdateDisplayState(
     __out_ecount(1) bool *pDisplayStateChanged,
     __out_ecount(1) int *pDisplayCount)
@@ -158,6 +170,7 @@ HRESULT D3D12CreateBitmapRenderTargetForExistingBitmap(
 
 void D3D12ShutdownBackend()
 {
+    D3D12ShutdownMediaEngine();
     CD3D12GeometryCache::GetInstance().Clear();
     CD3D12DeviceManager::GetInstance().Shutdown();
 }

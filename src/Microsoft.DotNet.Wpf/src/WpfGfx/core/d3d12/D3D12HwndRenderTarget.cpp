@@ -5,6 +5,7 @@
 #include "precomp.hpp"
 #include "D3D12DeviceManager.h"
 #include "D3D12HwndRenderTarget.h"
+#include "D3D12MediaEnginePlayer.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -658,12 +659,72 @@ STDMETHODIMP CD3D12HwndRenderTarget::DrawVideo(
         IsWucVideoPromotionEnabled() &&
         m_wucHost.IsUsingWuc() &&
         !m_wucHost.IsLegacyLayeredFallback() &&
+        !m_fOverlayDrawnThisFrame &&
         fAxisAligned &&
         HasOnlyClipLayers() &&
         ExtractSimpleOpacityFromEffect(pIEffect, opacity);
 
     if (fCanPromoteVideo)
     {
+        // Zero-copy Media Foundation Direct Composition fast path: bind MF's windowless
+        // DComp swapchain directly to a promoted WUC SpriteVisual (no BeginRender / TransferVideoFrame,
+        // no WPF video swapchain copy, 0% steady-state WPF composition CPU, zero airspace).
+        if (pIBitmapSource == nullptr && pSurfaceRenderer != nullptr)
+        {
+            ComPtr<ID3D12MediaEngineSurfaceRenderer> spMeRenderer;
+            if (SUCCEEDED(pSurfaceRenderer->QueryInterface(
+                    __uuidof(ID3D12MediaEngineSurfaceRenderer),
+                    reinterpret_cast<void **>(spMeRenderer.GetAddressOf()))) &&
+                spMeRenderer)
+            {
+                UINT natW = 0, natH = 0;
+                if (SUCCEEDED(spMeRenderer->GetNaturalVideoDimensions(&natW, &natH)) &&
+                    natW > 0 && natH > 0)
+                {
+                    LONG destWLong = lroundf(static_cast<FLOAT>(natW) * worldToDevice._11);
+                    LONG destHLong = lroundf(static_cast<FLOAT>(natH) * worldToDevice._22);
+                    UINT destW = (destWLong > 0) ? static_cast<UINT>(destWLong) : 1u;
+                    UINT destH = (destHLong > 0) ? static_cast<UINT>(destHLong) : 1u;
+
+                    UINT64 playerId = 0;
+                    UINT64 surfaceVersion = 0;
+                    UINT outNatW = 0, outNatH = 0;
+                    HRESULT hrDcomp = spMeRenderer->AcquireDirectCompositionSurface(
+                        destW,
+                        destH,
+                        &playerId,
+                        &surfaceVersion,
+                        &outNatW,
+                        &outNatH);
+                    if (hrDcomp == S_OK && outNatW > 0 && outNatH > 0)
+                    {
+                        WucFramePromotedVideo vid = {};
+                        vid.slotIndex = static_cast<UINT32>(m_framePromotedVideos.size());
+                        vid.worldToDevice = worldToDevice;
+                        vid.sourceWidth = static_cast<FLOAT>(outNatW);
+                        vid.sourceHeight = static_cast<FLOAT>(outNatH);
+                        vid.opacity = opacity;
+                        vid.fExternalDcompSurface = true;
+                        vid.externalPlayerId = playerId;
+                        vid.externalSurfaceVersion = surfaceVersion;
+                        vid.spExternalHandleProvider = spMeRenderer;
+                        ComputePromotedClipAndBounds(
+                            pContextState,
+                            worldToDevice,
+                            vid.sourceWidth,
+                            vid.sourceHeight,
+                            vid.fHasClip,
+                            vid.clipRect,
+                            vid.deviceBounds);
+                        m_framePromotedVideos.push_back(std::move(vid));
+                        m_fContentDirtyThisFrame = true;
+                        SwitchToOverlayTarget();
+                        return S_OK;
+                    }
+                }
+            }
+        }
+
         HRESULT hr = S_OK;
         IWGXBitmapSource *pFrameBitmap = nullptr;
         bool fEndRenderRequired = false;
@@ -725,6 +786,10 @@ STDMETHODIMP CD3D12HwndRenderTarget::DrawVideo(
                         if (spVideoBmp.Get() == m_spVideoStreamingBitmap.Get())
                         {
                             m_fVideoBitmapUsedSinceFlush = true;
+                        }
+                        if (fEndRenderRequired && m_spD2DContext)
+                        {
+                            m_spD2DContext->Flush();
                         }
                         fPromoted = true;
                     }

@@ -13,6 +13,18 @@ enum class WpfRenderBackend
 
 WpfRenderBackend GetWpfRenderBackend();
 bool IsD3D12BackendEnabled();
+bool IsD3D12MediaEngineEnabled();
+
+class MediaInstance;
+struct IMILMedia;
+
+HRESULT D3D12CreateMediaEnginePlayer(
+    __in MediaInstance *pMediaInstance,
+    __in bool canOpenAnyMedia,
+    __deref_out IMILMedia **ppMedia
+    );
+
+void D3D12ShutdownMediaEngine();
 
 HRESULT D3D12UpdateDisplayState(
     __out_ecount(1) bool *pDisplayStateChanged,

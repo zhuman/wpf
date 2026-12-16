@@ -62,7 +62,9 @@ struct WucFramePromotedLayer
     bool fHitTestVisible;
 };
 
-// Snapshot for automatically promoted streaming video (DrawVideo -> WUC composition swapchain).
+// Snapshot for automatically promoted streaming video (DrawVideo -> WUC composition visual).
+// Supports both Media Foundation zero-copy Direct Composition surface handles (fExternalDcompSurface)
+// and legacy DXGI composition swapchains (e.g. CWmpPlayer fallback).
 struct WucFramePromotedVideo
 {
     UINT32 slotIndex;
@@ -73,6 +75,10 @@ struct WucFramePromotedVideo
     bool fHasClip;
     D2D1_RECT_F clipRect;
     RECT deviceBounds;
+    bool fExternalDcompSurface;
+    UINT64 externalPlayerId;
+    UINT64 externalSurfaceVersion;
+    Microsoft::WRL::ComPtr<IUnknown> spExternalHandleProvider;
 };
 
 // Global thread-safe registry mapping layerId and CWICWrapperBitmap* -> WucPromotedLayerState,

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
@@ -13,6 +14,7 @@ using System.Windows.Threading;
 using WpfRenderBench.Interop;
 using WpfRenderBench.Scenes;
 using WpfRenderBench.Shaders;
+using WpfRenderBench.Tests;
 
 namespace WpfRenderBench.Benchmarks
 {
@@ -50,6 +52,8 @@ namespace WpfRenderBench.Benchmarks
                 ("Interop_FlipChain_D3D12_1080p", "Interop / D3D12 v2", 1920, 1080, false, BuildInteropFlipChainD3D12_1080p),
                 ("Interop_SharedFence_D3D11_1080p", "Interop / D3D11.4", 1920, 1080, false, BuildInteropSharedFenceD3D11_1080p),
                 ("Interop_MSAA4x_D3D12_720p", "Interop / MSAA 4x", 1280, 720, false, BuildInteropMsaa4xD3D12_720p),
+                ("Video_DirectComposition_720p", "Media / DirectComp", 1280, 720, false, BuildVideoDirectComposition720p),
+                ("Video_FrameServer_VisualBrush_720p", "Media / FrameServer", 1280, 720, false, BuildVideoFrameServerVisualBrush720p),
             };
 
             foreach (var bench in visualBenchmarks)
@@ -916,6 +920,144 @@ namespace WpfRenderBench.Benchmarks
                 for (int i = 0; i < SLOTS; i++) { try { slots[i]?.Dispose(); } catch { } }
                 for (int i = 0; i < SLOTS; i++) NativeD3D.ReleaseCom(textures[i]);
             }
+        }
+
+        private static string? _benchVideo720pPath;
+
+        private static string EnsureBenchVideo720p()
+        {
+            if (_benchVideo720pPath != null && File.Exists(_benchVideo720pPath))
+            {
+                return _benchVideo720pPath;
+            }
+            string path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "wpf_renderbench_720p_quadrants.mp4");
+            if (!File.Exists(path) || new FileInfo(path).Length < 4096)
+            {
+                MediaEngineVerificationSuite.GenerateQuadrantH264Mp4(path, width: 1280, height: 720, fps: 30, frameCount: 120);
+            }
+            _benchVideo720pPath = path;
+            return path;
+        }
+
+        private static (FrameworkElement Root, Action<int> Tick) BuildVideoDirectComposition720p()
+        {
+            string mp4 = EnsureBenchVideo720p();
+            var media = new MediaElement
+            {
+                Width = 1280,
+                Height = 720,
+                LoadedBehavior = MediaState.Manual,
+                UnloadedBehavior = MediaState.Manual,
+                Stretch = Stretch.Fill,
+                IsMuted = true,
+                Source = new Uri(mp4, UriKind.Absolute),
+            };
+            media.MediaEnded += (_, _) =>
+            {
+                media.Position = TimeSpan.Zero;
+                media.Play();
+            };
+
+            var hudTransform = new TranslateTransform();
+            var hud = new Border
+            {
+                Width = 220,
+                Height = 48,
+                CornerRadius = new CornerRadius(10),
+                Background = new SolidColorBrush(Color.FromArgb(200, 20, 24, 34)),
+                BorderBrush = new SolidColorBrush(Color.FromRgb(110, 210, 255)),
+                BorderThickness = new Thickness(1.5),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(24, 24, 0, 0),
+                RenderTransform = hudTransform,
+                Child = new TextBlock
+                {
+                    Text = "DirectComp + WPF Overlay",
+                    Foreground = Brushes.White,
+                    FontWeight = FontWeights.SemiBold,
+                    FontSize = 14,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center,
+                },
+            };
+
+            var grid = new Grid { Width = 1280, Height = 720, Background = Brushes.Black };
+            grid.Children.Add(media);
+            grid.Children.Add(hud);
+
+            grid.Loaded += (_, _) => media.Play();
+            grid.Unloaded += (_, _) =>
+            {
+                try { media.Stop(); media.Close(); } catch { }
+            };
+
+            return (grid, frame =>
+            {
+                hudTransform.X = 200.0 * (0.5 + 0.5 * Math.Sin(frame * 0.06));
+                hudTransform.Y = 40.0 * (0.5 + 0.5 * Math.Cos(frame * 0.04));
+            });
+        }
+
+        private static (FrameworkElement Root, Action<int> Tick) BuildVideoFrameServerVisualBrush720p()
+        {
+            string mp4 = EnsureBenchVideo720p();
+            var player = new MediaPlayer { IsMuted = true };
+            player.MediaEnded += (_, _) =>
+            {
+                player.Position = TimeSpan.Zero;
+                player.Play();
+            };
+
+            var videoBrush = new DrawingBrush(new VideoDrawing
+            {
+                Player = player,
+                Rect = new Rect(0, 0, 1280, 720),
+            })
+            {
+                Stretch = Stretch.UniformToFill,
+            };
+
+            var canvas = new Canvas { Width = 1280, Height = 720, Background = new SolidColorBrush(Color.FromRgb(18, 22, 28)) };
+            var rotations = new RotateTransform[4];
+            for (int i = 0; i < 4; i++)
+            {
+                int col = i % 2;
+                int row = i / 2;
+                var rot = new RotateTransform(0, 280, 155);
+                rotations[i] = rot;
+                var card = new Border
+                {
+                    Width = 560,
+                    Height = 310,
+                    CornerRadius = new CornerRadius(14),
+                    Background = videoBrush,
+                    BorderBrush = Brushes.White,
+                    BorderThickness = new Thickness(2),
+                    RenderTransform = rot,
+                };
+                Canvas.SetLeft(card, 50 + col * 620);
+                Canvas.SetTop(card, 35 + row * 340);
+                canvas.Children.Add(card);
+            }
+
+            canvas.Loaded += (_, _) =>
+            {
+                player.Open(new Uri(mp4, UriKind.Absolute));
+                player.Play();
+            };
+            canvas.Unloaded += (_, _) =>
+            {
+                try { player.Stop(); player.Close(); } catch { }
+            };
+
+            return (canvas, frame =>
+            {
+                for (int i = 0; i < rotations.Length; i++)
+                {
+                    rotations[i].Angle = 6.0 * Math.Sin(frame * 0.05 + i * 1.1);
+                }
+            });
         }
 
         private static double Percentile(List<double> sorted, double p)

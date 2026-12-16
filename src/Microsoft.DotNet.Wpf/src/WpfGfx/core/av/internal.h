@@ -21,8 +21,11 @@
 
 #pragma once
 
+#include "wgx_av_types.h"
+
 class CD3DDeviceLevel1;
 class CMilSlaveVideo;
+class MediaInstance;
 
 interface IMediaDeviceConsumer
 {
@@ -107,5 +110,51 @@ AvDllGetClassObject(
     __in        REFCLSID        clsid,
     __in        REFIID          riid,
     __deref_out void            **ppv
+    );
+
+// Lightweight bridge allowing core/d3d12's IMFMediaEngine player to interact with
+// MediaInstance without pulling legacy WMP/DirectShow headers into core/d3d12.
+void AvMediaInstanceAddRef(
+    __in_opt MediaInstance *pInstance
+    );
+
+void AvMediaInstanceRelease(
+    __in_opt MediaInstance *pInstance
+    );
+
+UINT AvMediaInstanceGetId(
+    __in_opt MediaInstance *pInstance
+    );
+
+HRESULT AvMediaInstanceRaiseEvent(
+    __in_opt MediaInstance *pInstance,
+    __in AVEvent eventType,
+    __in HRESULT failureHr = S_OK
+    );
+
+HRESULT AvMediaInstanceRegisterResource(
+    __in_opt MediaInstance *pInstance,
+    __in CMilSlaveVideo *pSlaveVideo
+    );
+
+void AvMediaInstanceUnregisterResource(
+    __in_opt MediaInstance *pInstance,
+    __in CMilSlaveVideo *pSlaveVideo
+    );
+
+void AvMediaInstanceNotifyComposition(
+    __in_opt MediaInstance *pInstance
+    );
+
+void AvMediaInstanceInvalidateSampleTime(
+    __in_opt MediaInstance *pInstance
+    );
+
+void AvMediaInstanceNeedUIFrameUpdate(
+    __in_opt MediaInstance *pInstance
+    );
+
+void AvMediaInstanceShutdownEvents(
+    __in_opt MediaInstance *pInstance
     );
 
