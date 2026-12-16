@@ -8,8 +8,10 @@
 
 class CD3D12BitmapRenderTarget;
 
-// IWGXBitmap wrapper backed by a CD3D12BitmapRenderTarget's GPU texture.
-// - Exposes ID3D12BackedBitmap for zero-copy GPU-to-GPU sampling on D3D12 render targets.
+// IWGXBitmap wrapper backed by a CD3D12BitmapRenderTarget's GPU texture or recorded ID2D1CommandList.
+// - Exposes ID3D12BackedBitmap for zero-copy GPU-to-GPU sampling or direct D2D command-list replay.
+// - Lazily materializes an ID2D1CommandList to a pooled GPU texture only when a consumer requires
+//   an ID3D11Texture2D / ID2D1Bitmap1 (e.g., custom PS 3.0 ShaderEffect, BitmapBrush tiling, or CPU readback).
 // - Performs lazy GPU->CPU staging readback ONLY when CPU callers invoke Lock() or CopyPixels().
 class CD3D12ReadbackBitmap :
     public CBaseWGXBitmap,
@@ -29,10 +31,24 @@ public:
         CD3D12ReadbackBitmap **ppBitmap
         );
 
+    static HRESULT CreateFromCommandList(
+        CD3D12BitmapRenderTarget *pOwnerNoRef,
+        ID2D1CommandList *pCommandList,
+        ULONG ulDeviceGeneration,
+        bool fHasAlpha,
+        UINT width,
+        UINT height,
+        MilPixelFormat::Enum pixelFormat,
+        FLOAT dpiX,
+        FLOAT dpiY,
+        CD3D12ReadbackBitmap **ppBitmap
+        );
+
     DECLARE_COM_BASE;
 
     void DetachOwner();
     void MarkGpuDirty();
+    void AdoptMaterializedTexture(ID3D11Texture2D *pGpuTexture, ULONG ulDeviceGeneration);
 
     // IWGXBitmapSource
     STDMETHOD(GetSize)(__out_ecount(1) UINT *puWidth, __out_ecount(1) UINT *puHeight) override;
@@ -61,6 +77,12 @@ public:
         ID2D1Bitmap1 **ppBitmap
         ) override;
 
+    STDMETHOD(GetD2DImageForContext)(
+        ID2D1DeviceContext *pContext,
+        ID2D1Image **ppImage,
+        bool *pfIsCommandList
+        ) override;
+
     STDMETHOD(GetD3D11Texture)(
         ID3D11Texture2D **ppTexture
         ) override;
@@ -74,12 +96,14 @@ protected:
     STDMETHOD(HrFindInterface)(__in_ecount(1) REFIID riid, __deref_out void **ppv) override;
 
 private:
+    HRESULT EnsureRasterizedToGpuTexture();
     HRESULT EnsureCpuSynced();
     HRESULT CopyGpuTextureToSystemBitmap(CSystemMemoryBitmap *pDestBitmap);
 
 private:
     CD3D12BitmapRenderTarget *m_pOwnerNoRef;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> m_spGpuTexture;
+    Microsoft::WRL::ComPtr<ID2D1CommandList> m_spCommandList;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> m_spStagingTex;
     ULONG m_ulDeviceGeneration;
     bool m_fHasAlpha;
@@ -104,7 +128,8 @@ public:
         FLOAT dpiX,
         FLOAT dpiY,
         MilRTInitialization::Flags dwFlags,
-        __deref_out_ecount(1) IMILRenderTargetBitmap **ppIRenderTargetBitmap
+        __deref_out_ecount(1) IMILRenderTargetBitmap **ppIRenderTargetBitmap,
+        bool fUseCommandList = false
         );
 
     DECLARE_COM_BASE;
@@ -160,10 +185,12 @@ protected:
         MilPixelFormat::Enum format,
         FLOAT dpiX,
         FLOAT dpiY,
-        MilRTInitialization::Flags dwFlags
+        MilRTInitialization::Flags dwFlags,
+        bool fUseCommandList
         );
 
     void OnContentModified() override;
+    void OnCommandListMaterialized(ID3D11Texture2D *pGpuTexture, ULONG ulDeviceGeneration) override;
     STDMETHOD(HrFindInterface)(__in_ecount(1) REFIID riid, __deref_out void **ppv) override;
 
 private:

@@ -132,6 +132,12 @@ public:
         ID2D1Bitmap1 **ppBitmap
         ) override;
 
+    STDMETHOD(GetD2DImageForContext)(
+        ID2D1DeviceContext *pContext,
+        ID2D1Image **ppImage,
+        bool *pfIsCommandList
+        ) override;
+
     STDMETHOD(GetD3D11Texture)(
         ID3D11Texture2D **ppTexture
         ) override;

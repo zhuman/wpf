@@ -345,6 +345,8 @@ HRESULT CD3D12DeviceManager::InitializeLocked(WpfRenderBackend backend)
 
 void CD3D12DeviceManager::ReleaseDeviceObjectsLocked()
 {
+    m_solidBrushCache.clear();
+    m_gradientStopCache.clear();
     m_d2dContextPool.clear();
     m_rtTexturePool.clear();
 
@@ -766,6 +768,154 @@ void CD3D12DeviceManager::ReturnRenderTargetTexture(
         m_rtTexturePool.push_back({ width, height, std::move(spTexture) });
     }
     LeaveCriticalSection(&m_cs);
+}
+
+HRESULT CD3D12DeviceManager::GetOrCreateGradientStopCollection(
+    ID2D1DeviceContext *pContext,
+    ULONG ulGeneration,
+    uint64_t hash,
+    bool isLinearGamma,
+    D2D1_EXTEND_MODE extendMode,
+    const D2D1_GRADIENT_STOP *pStops,
+    UINT uStopCount,
+    ComPtr<ID2D1GradientStopCollection> &spOutStops)
+{
+    spOutStops.Reset();
+    if (!pContext || !pStops || uStopCount == 0)
+    {
+        return E_INVALIDARG;
+    }
+
+    EnterCriticalSection(&m_cs);
+    if (m_fInitialized && ulGeneration != 0 && ulGeneration == m_ulDisplayUniqueness)
+    {
+        auto range = m_gradientStopCache.equal_range(hash);
+        for (auto it = range.first; it != range.second; ++it)
+        {
+            const CachedGradientStopEntry &e = it->second;
+            if (e.isLinearGamma == isLinearGamma &&
+                e.extendMode == extendMode &&
+                e.stops.size() == uStopCount &&
+                memcmp(e.stops.data(), pStops, uStopCount * sizeof(D2D1_GRADIENT_STOP)) == 0)
+            {
+                spOutStops = e.spStops;
+                LeaveCriticalSection(&m_cs);
+                return S_OK;
+            }
+        }
+    }
+    LeaveCriticalSection(&m_cs);
+
+    ComPtr<ID2D1GradientStopCollection> spStops;
+    HRESULT hr = pContext->CreateGradientStopCollection(
+        pStops,
+        uStopCount,
+        isLinearGamma ? D2D1_GAMMA_1_0 : D2D1_GAMMA_2_2,
+        extendMode,
+        &spStops);
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    EnterCriticalSection(&m_cs);
+    if (m_fInitialized && ulGeneration != 0 && ulGeneration == m_ulDisplayUniqueness)
+    {
+        // Re-check in case another thread populated the same entry concurrently
+        auto range = m_gradientStopCache.equal_range(hash);
+        bool fFound = false;
+        for (auto it = range.first; it != range.second; ++it)
+        {
+            const CachedGradientStopEntry &e = it->second;
+            if (e.isLinearGamma == isLinearGamma &&
+                e.extendMode == extendMode &&
+                e.stops.size() == uStopCount &&
+                memcmp(e.stops.data(), pStops, uStopCount * sizeof(D2D1_GRADIENT_STOP)) == 0)
+            {
+                spOutStops = e.spStops;
+                fFound = true;
+                break;
+            }
+        }
+        if (!fFound)
+        {
+            constexpr size_t kMaxCachedGradientStops = 1024;
+            if (m_gradientStopCache.size() >= kMaxCachedGradientStops)
+            {
+                m_gradientStopCache.clear();
+            }
+            CachedGradientStopEntry entry;
+            entry.hash = hash;
+            entry.isLinearGamma = isLinearGamma;
+            entry.extendMode = extendMode;
+            entry.stops.assign(pStops, pStops + uStopCount);
+            entry.spStops = spStops;
+            m_gradientStopCache.emplace(hash, std::move(entry));
+            spOutStops = std::move(spStops);
+        }
+    }
+    else
+    {
+        spOutStops = std::move(spStops);
+    }
+    LeaveCriticalSection(&m_cs);
+    return S_OK;
+}
+
+HRESULT CD3D12DeviceManager::GetOrCreateSolidColorBrush(
+    ID2D1DeviceContext *pContext,
+    ULONG ulGeneration,
+    uint32_t rBits,
+    uint32_t gBits,
+    uint32_t bBits,
+    uint32_t aBits,
+    const D2D1_COLOR_F &color,
+    ComPtr<ID2D1SolidColorBrush> &spOutBrush)
+{
+    spOutBrush.Reset();
+    if (!pContext)
+    {
+        return E_INVALIDARG;
+    }
+
+    DeviceSolidBrushKey key = { rBits, gBits, bBits, aBits };
+    EnterCriticalSection(&m_cs);
+    if (m_fInitialized && ulGeneration != 0 && ulGeneration == m_ulDisplayUniqueness)
+    {
+        auto it = m_solidBrushCache.find(key);
+        if (it != m_solidBrushCache.end())
+        {
+            spOutBrush = it->second;
+            LeaveCriticalSection(&m_cs);
+            return S_OK;
+        }
+    }
+    LeaveCriticalSection(&m_cs);
+
+    ComPtr<ID2D1SolidColorBrush> spSolid;
+    HRESULT hr = pContext->CreateSolidColorBrush(color, &spSolid);
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    EnterCriticalSection(&m_cs);
+    if (m_fInitialized && ulGeneration != 0 && ulGeneration == m_ulDisplayUniqueness)
+    {
+        constexpr size_t kMaxCachedSolidBrushes = 1024;
+        if (m_solidBrushCache.size() >= kMaxCachedSolidBrushes)
+        {
+            m_solidBrushCache.clear();
+        }
+        auto res = m_solidBrushCache.emplace(key, spSolid);
+        spOutBrush = res.first->second;
+    }
+    else
+    {
+        spOutBrush = std::move(spSolid);
+    }
+    LeaveCriticalSection(&m_cs);
+    return S_OK;
 }
 
 HRESULT CD3D12DeviceManager::WrapD3D12ResourceForD3D11(

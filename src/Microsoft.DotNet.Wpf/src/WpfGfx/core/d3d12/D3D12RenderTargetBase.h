@@ -6,13 +6,19 @@
 
 // Private interface exposed by CD3D12ReadbackBitmap (the IWGXBitmap of CD3D12BitmapRenderTarget)
 // so that drawing or brushing a D3D12 intermediate RenderTargetBitmap onto another D3D12 target
-// samples the GPU D3D11on12 texture directly with zero CPU readback.
+// samples the GPU D3D11on12 texture or recorded ID2D1CommandList directly with zero CPU readback.
 MIDL_INTERFACE("7F9B4E21-D312-4A8E-9C1B-5E2A7F8D1012")
 ID3D12BackedBitmap : public IUnknown
 {
     virtual HRESULT STDMETHODCALLTYPE GetD2DBitmapForContext(
         ID2D1DeviceContext *pContext,
         ID2D1Bitmap1 **ppBitmap
+        ) = 0;
+
+    virtual HRESULT STDMETHODCALLTYPE GetD2DImageForContext(
+        ID2D1DeviceContext *pContext,
+        ID2D1Image **ppImage,
+        bool *pfIsCommandList
         ) = 0;
 
     virtual HRESULT STDMETHODCALLTYPE GetD3D11Texture(
@@ -143,6 +149,8 @@ public:
 
 public:
     HRESULT FlushD2D();
+    HRESULT MaterializeCommandListToTexture();
+    bool IsCommandListTarget() const { return m_fCommandListMode; }
 
 protected:
     HRESULT EnsureRenderTargetSurface(
@@ -152,9 +160,21 @@ protected:
         bool fAllowAlpha
         );
 
+    HRESULT EnsureCommandListTarget(
+        UINT width,
+        UINT height,
+        MilPixelFormat::Enum fmtTarget,
+        bool fAllowAlpha
+        );
+
     void ReleaseRenderTargetSurface();
     HRESULT EnsureBeginDraw();
-    virtual void OnContentModified() {}
+    virtual void OnContentModified() { m_fHasRecordedContent = true; }
+    virtual void OnCommandListMaterialized(ID3D11Texture2D *pGpuTexture, ULONG ulDeviceGeneration)
+    {
+        UNREFERENCED_PARAMETER(pGpuTexture);
+        UNREFERENCED_PARAMETER(ulDeviceGeneration);
+    }
     virtual bool HasAlpha() const { return m_fHasAlpha; }
 
     // D2D resource conversion helpers
@@ -241,6 +261,13 @@ protected:
         bool fAllowCache = true
         );
 
+    HRESULT GetD2DImageForSource(
+        IWGXBitmapSource *pSource,
+        Microsoft::WRL::ComPtr<ID2D1Image> &spOutImage,
+        bool &fOutIsCommandList,
+        bool fAllowCache = true
+        );
+
     HRESULT UploadVideoFrameToStreamingBitmap(
         IWGXBitmapSource *pSource,
         Microsoft::WRL::ComPtr<ID2D1Bitmap1> &spOutBitmap,
@@ -253,6 +280,14 @@ protected:
         ID2D1Bitmap1 *pBitmap,
         UINT uBmpWidth,
         UINT uBmpHeight,
+        IMILEffectList *pIEffect
+        );
+
+    HRESULT DrawD2DImageInternal(
+        CContextState *pContextState,
+        ID2D1Image *pImage,
+        UINT uImgWidth,
+        UINT uImgHeight,
         IMILEffectList *pIEffect
         );
 
@@ -307,7 +342,7 @@ protected:
         ID2D1Bitmap1 **ppOutD2DBitmap
         );
 
-    void MaybeFlushEffectsBatch();
+    void MaybeFlushEffectsBatch(bool fHasPooledInputTexture = true);
 
     bool PushContextClip(const CAliasedClip &aliasedClip);
     void PopContextClip(bool fPushed);
@@ -433,6 +468,10 @@ protected:
     bool m_fInDraw;
     bool m_fStateValid;
     bool m_fReturnTextureToPool;
+    bool m_fCommandListMode;
+    bool m_fCommandListClosed;
+    bool m_fCommandListRootClipPushed;
+    bool m_fHasRecordedContent;
     ULONG m_ulSurfaceGeneration;
     UINT m_uEffectsComposedSinceFlush;
     D2D1_ANTIALIAS_MODE m_lastAAMode;
@@ -445,6 +484,7 @@ protected:
     Microsoft::WRL::ComPtr<ID2D1DeviceContext> m_spD2DContext;
     Microsoft::WRL::ComPtr<ID2D1DeviceContext1> m_spD2DContext1;
     Microsoft::WRL::ComPtr<ID2D1Bitmap1> m_spTargetBitmap;
+    Microsoft::WRL::ComPtr<ID2D1CommandList> m_spCommandList;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_spReusableSolidBrush;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_spReusableStrokeSolidBrush;
 
@@ -453,7 +493,6 @@ protected:
     Microsoft::WRL::ComPtr<ID2D1Effect> m_spBoxBlurHEffect;
     Microsoft::WRL::ComPtr<ID2D1Effect> m_spBoxBlurVEffect;
     Microsoft::WRL::ComPtr<ID2D1Effect> m_spDropShadowEffect;
-    Microsoft::WRL::ComPtr<ID2D1Effect> m_spDropShadowOffsetEffect;
     std::vector<ShaderEffectOutputEntry> m_shaderEffectOutputPool;
 
     struct LayerStackEntry

@@ -1539,6 +1539,29 @@ STDMETHODIMP CD3D12SharedSurfaceSet::FlushSourceRenderTarget()
     return S_OK;
 }
 
+STDMETHODIMP CD3D12SharedSurfaceSet::GetD2DImageForContext(
+    ID2D1DeviceContext *pContext,
+    ID2D1Image **ppImage,
+    bool *pfIsCommandList)
+{
+    if (!ppImage)
+    {
+        return E_INVALIDARG;
+    }
+    *ppImage = nullptr;
+    if (pfIsCommandList)
+    {
+        *pfIsCommandList = false;
+    }
+    ComPtr<ID2D1Bitmap1> spBmp;
+    HRESULT hr = GetD2DBitmapForContext(pContext, &spBmp);
+    if (SUCCEEDED(hr) && spBmp)
+    {
+        *ppImage = spBmp.Detach();
+    }
+    return hr;
+}
+
 HRESULT CD3D12SharedSurfaceSet::CopyActiveTextureToSystemBitmapLocked(CSystemMemoryBitmap **ppInOutBitmap)
 {
     if (!ppInOutBitmap)

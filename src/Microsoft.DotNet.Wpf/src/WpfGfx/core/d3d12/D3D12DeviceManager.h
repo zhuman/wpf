@@ -68,6 +68,29 @@ public:
         Microsoft::WRL::ComPtr<ID3D11Texture2D> &&spTexture
         );
 
+    // Device-wide caches for immutable D2D device resources shared across all ID2D1DeviceContexts
+    // (including transient ID2D1CommandList effect intermediates). Cleared automatically on device loss.
+    HRESULT GetOrCreateGradientStopCollection(
+        ID2D1DeviceContext *pContext,
+        ULONG ulGeneration,
+        uint64_t hash,
+        bool isLinearGamma,
+        D2D1_EXTEND_MODE extendMode,
+        const D2D1_GRADIENT_STOP *pStops,
+        UINT uStopCount,
+        Microsoft::WRL::ComPtr<ID2D1GradientStopCollection> &spOutStops
+        );
+    HRESULT GetOrCreateSolidColorBrush(
+        ID2D1DeviceContext *pContext,
+        ULONG ulGeneration,
+        uint32_t rBits,
+        uint32_t gBits,
+        uint32_t bBits,
+        uint32_t aBits,
+        const D2D1_COLOR_F &color,
+        Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> &spOutBrush
+        );
+
     HRESULT WrapD3D12ResourceForD3D11(
         ID3D12Resource *pD3D12Resource,
         UINT bindFlags,
@@ -137,8 +160,37 @@ private:
         UINT height;
         Microsoft::WRL::ComPtr<ID3D11Texture2D> spTexture;
     };
+    struct CachedGradientStopEntry
+    {
+        uint64_t hash;
+        bool isLinearGamma;
+        D2D1_EXTEND_MODE extendMode;
+        std::vector<D2D1_GRADIENT_STOP> stops;
+        Microsoft::WRL::ComPtr<ID2D1GradientStopCollection> spStops;
+    };
+    struct DeviceSolidBrushKey
+    {
+        uint32_t r, g, b, a;
+        bool operator==(const DeviceSolidBrushKey &o) const
+        {
+            return r == o.r && g == o.g && b == o.b && a == o.a;
+        }
+    };
+    struct DeviceSolidBrushKeyHash
+    {
+        size_t operator()(const DeviceSolidBrushKey &k) const
+        {
+            uint64_t h = (static_cast<uint64_t>(k.r) << 32) ^ k.g;
+            uint64_t h2 = (static_cast<uint64_t>(k.b) << 32) ^ k.a;
+            h ^= h2 + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            return static_cast<size_t>(h);
+        }
+    };
+
     std::vector<Microsoft::WRL::ComPtr<ID2D1DeviceContext>> m_d2dContextPool;
     std::vector<PooledRTTexture> m_rtTexturePool;
+    std::unordered_multimap<uint64_t, CachedGradientStopEntry> m_gradientStopCache;
+    std::unordered_map<DeviceSolidBrushKey, Microsoft::WRL::ComPtr<ID2D1SolidColorBrush>, DeviceSolidBrushKeyHash> m_solidBrushCache;
 
     // Shared dedicated WUC DispatcherQueue thread + Compositor
     Microsoft::WRL::ComPtr<ABI::Windows::System::IDispatcherQueueController> m_spWucDispatcherController;
