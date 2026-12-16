@@ -9,7 +9,7 @@ This repository redistributes two assemblies.
 
 ## Overview
 
-WPF has two C++/CLI `/clr:pure` assemblies - `DirectWriteForwarder.dll` and `System.Printing.dll`. 
+WPF previously had two C++/CLI `/clr:pure` assemblies - `DirectWriteForwarder.dll` (now pure managed C#) and `System.Printing.dll`. 
 
 `/clr:pure` assemblies have a dependeny on VC Runtime assemblies today - i.e., they require `vcruntime140.dll` (or `vcruntime140d.dll` when compiled in `Debug` mode). 
 

@@ -395,7 +395,7 @@ redist\D3DCompiler\D3DCompiler.vcxproj
 redist\PresentationNative\PresentationNative.vcxproj
 redist\VCRuntime\VCRuntime.vcxproj
 
-src\DirectWriteForwarder\DirectWriteForwarder.vcxproj
+src\DirectWriteForwarder\DirectWriteForwarder.csproj
 
 src\Extensions\PresentationFramework-SystemCore\PresentationFramework-SystemCore.csproj
 src\Extensions\PresentationFramework-SystemData\PresentationFramework-SystemData.csproj
