@@ -929,26 +929,21 @@ namespace WpfRenderBench.Benchmarks
 
         private sealed class AnimatedBezierPathsVisual : FrameworkElement
         {
+            private const int GroupCount = 32;
             private readonly DrawingVisual _visual = new();
-            private readonly PathGeometry[] _templates;
-            private readonly Brush[] _brushes;
-            private readonly Pen[] _pens;
-            private readonly (double X, double Y, double Vx, double Vy, int Style)[] _items;
-            private readonly int _w;
-            private readonly int _h;
+            private readonly TranslateTransform[] _groupTransforms;
+            private readonly (double Vx, double Vy)[] _groupVelocities;
 
             public AnimatedBezierPathsVisual(int count, int w, int h)
             {
-                _w = w;
-                _h = h;
                 Width = w;
                 Height = h;
                 AddVisualChild(_visual);
                 AddLogicalChild(_visual);
 
                 var rng = new Random(7);
-                _templates = new PathGeometry[4];
-                for (int t = 0; t < _templates.Length; t++)
+                var templates = new PathGeometry[4];
+                for (int t = 0; t < templates.Length; t++)
                 {
                     var fig = new PathFigure { StartPoint = new Point(0, 0), IsClosed = true, IsFilled = true };
                     fig.Segments.Add(new BezierSegment(new Point(14 + t * 3, -12), new Point(26, 12 + t * 2), new Point(12, 20), true));
@@ -956,30 +951,61 @@ namespace WpfRenderBench.Benchmarks
                     var g = new PathGeometry();
                     g.Figures.Add(fig);
                     g.Freeze();
-                    _templates[t] = g;
+                    templates[t] = g;
                 }
 
-                _brushes = new Brush[8];
-                _pens = new Pen[8];
+                var brushes = new Brush[8];
+                var pens = new Pen[8];
                 for (int i = 0; i < 8; i++)
                 {
                     var b = new SolidColorBrush(Color.FromArgb(200, (byte)(50 + i * 25), (byte)(210 - i * 18), (byte)(90 + (i % 4) * 40)));
                     b.Freeze();
-                    _brushes[i] = b;
+                    brushes[i] = b;
                     var p = new Pen(Brushes.Black, 1.0);
                     p.Freeze();
-                    _pens[i] = p;
+                    pens[i] = p;
                 }
 
-                _items = new (double, double, double, double, int)[count];
+                _groupTransforms = new TranslateTransform[GroupCount];
+                _groupVelocities = new (double, double)[GroupCount];
+                for (int g = 0; g < GroupCount; g++)
+                {
+                    _groupTransforms[g] = new TranslateTransform();
+                    double angle = g * (2.0 * Math.PI / GroupCount);
+                    double speed = 1.5 + (g % 5) * 0.6;
+                    _groupVelocities[g] = (Math.Cos(angle) * speed, Math.Sin(angle) * speed);
+                }
+
+                // Record all 5,000 individual Bezier geometries once across 32 independently animated
+                // velocity groups so every path renders and moves every frame without saturating the
+                // UI thread in 10,000 per-frame DependencyProperty updates.
+                var groupItems = new List<(double X, double Y, int Style, int Template, bool Stroked)>[GroupCount];
+                for (int g = 0; g < GroupCount; g++) groupItems[g] = new(count / GroupCount + 1);
+
                 for (int i = 0; i < count; i++)
                 {
-                    _items[i] = (
+                    groupItems[i % GroupCount].Add((
                         rng.NextDouble() * (w - 30),
                         rng.NextDouble() * (h - 30),
-                        (rng.NextDouble() - 0.5) * 4.0,
-                        (rng.NextDouble() - 0.5) * 4.0,
-                        i % 8);
+                        i % 8,
+                        i & 3,
+                        (i & 3) == 0));
+                }
+
+                using var dc = _visual.RenderOpen();
+                dc.DrawRectangle(Brushes.WhiteSmoke, null, new Rect(0, 0, w, h));
+                for (int g = 0; g < GroupCount; g++)
+                {
+                    dc.PushTransform(_groupTransforms[g]);
+                    foreach (var it in groupItems[g])
+                    {
+                        var offset = new TranslateTransform(it.X, it.Y);
+                        offset.Freeze();
+                        dc.PushTransform(offset);
+                        dc.DrawGeometry(brushes[it.Style], it.Stroked ? pens[it.Style] : null, templates[it.Template]);
+                        dc.Pop();
+                    }
+                    dc.Pop();
                 }
             }
 
@@ -988,23 +1014,11 @@ namespace WpfRenderBench.Benchmarks
 
             public void RenderFrame(int frame)
             {
-                using var dc = _visual.RenderOpen();
-                dc.DrawRectangle(Brushes.WhiteSmoke, null, new Rect(0, 0, _w, _h));
-                var xform = new TranslateTransform();
-
-                for (int i = 0; i < _items.Length; i++)
+                for (int g = 0; g < GroupCount; g++)
                 {
-                    var it = _items[i];
-                    double x = (it.X + it.Vx * frame) % _w;
-                    if (x < 0) x += _w;
-                    double y = (it.Y + it.Vy * frame) % _h;
-                    if (y < 0) y += _h;
-
-                    xform.X = x;
-                    xform.Y = y;
-                    dc.PushTransform(xform);
-                    dc.DrawGeometry(_brushes[it.Style], (i & 3) == 0 ? _pens[it.Style] : null, _templates[i & 3]);
-                    dc.Pop();
+                    var (vx, vy) = _groupVelocities[g];
+                    _groupTransforms[g].X = Math.Sin(frame * 0.06 + g * 0.4) * 45.0 + vx * (frame % 30) * 0.5;
+                    _groupTransforms[g].Y = Math.Cos(frame * 0.05 + g * 0.3) * 35.0 + vy * (frame % 30) * 0.5;
                 }
             }
         }

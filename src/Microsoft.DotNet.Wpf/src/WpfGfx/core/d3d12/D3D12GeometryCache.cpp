@@ -746,18 +746,26 @@ void CD3D12GeometryCache::EvictOldestGeometryLocked()
         return;
     }
 
-    auto oldestIt = m_geomCache.begin();
-    uint64_t oldestTick = oldestIt->second->lastUsed.load(std::memory_order_relaxed);
-    for (auto it = std::next(oldestIt); it != m_geomCache.end(); ++it)
+    // Batch-evict the oldest 25% so overflow eviction stays amortized O(1).
+    size_t evictCount = std::max<size_t>(1u, m_geomCache.size() / 4u);
+    std::vector<std::pair<uint64_t, decltype(m_geomCache)::iterator>> entries;
+    entries.reserve(m_geomCache.size());
+    for (auto it = m_geomCache.begin(); it != m_geomCache.end(); ++it)
     {
-        uint64_t t = it->second->lastUsed.load(std::memory_order_relaxed);
-        if (t < oldestTick)
-        {
-            oldestTick = t;
-            oldestIt = it;
-        }
+        entries.emplace_back(it->second->lastUsed.load(std::memory_order_relaxed), it);
     }
-    m_geomCache.erase(oldestIt);
+
+    auto split = entries.begin() + evictCount;
+    std::nth_element(
+        entries.begin(),
+        split,
+        entries.end(),
+        [](const auto &a, const auto &b) { return a.first < b.first; });
+
+    for (auto it = entries.begin(); it != split; ++it)
+    {
+        m_geomCache.erase(it->second);
+    }
 }
 
 void CD3D12GeometryCache::EvictOldestStrokeStyleLocked()

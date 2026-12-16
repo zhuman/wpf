@@ -106,6 +106,10 @@ CD3D12SharedSurfaceSet::~CD3D12SharedSurfaceSet()
 {
     Detach();
 
+    // Evict cached HW bitmap realizations (such as D3D9 system-memory ref surfaces)
+    // before freeing m_pCpuShadow's backing bits.
+    ReleaseResources();
+
     EnterCriticalSection(&m_cs);
     ReleaseInterface(m_pCpuShadow);
     m_spStagingTex.Reset();
@@ -924,6 +928,8 @@ HRESULT CD3D12SharedSurfaceSet::ProcessPresent(
     }
 
     SurfaceSlot &currSlot = slotIt->second;
+    const bool prevHasActive = m_fHasActiveSlot;
+    const SurfaceDescriptor prevDesc = m_activeDesc;
     HRESULT hr = S_OK;
 
     EnterCriticalSection(&mgr.GetDeviceLock());
@@ -1255,12 +1261,18 @@ HRESULT CD3D12SharedSurfaceSet::ProcessPresent(
 
     LeaveCriticalSection(&mgr.GetDeviceLock());
 
+    bool activeShapeChanged = false;
     if (SUCCEEDED(hr))
     {
         if (presentSequence > m_uLastProcessedPresentSeq)
         {
             m_uLastProcessedPresentSeq = presentSequence;
         }
+
+        activeShapeChanged = prevHasActive &&
+            (prevDesc.Width != m_activeDesc.Width ||
+             prevDesc.Height != m_activeDesc.Height ||
+             prevDesc.AlphaMode != m_activeDesc.AlphaMode);
 
         m_fCpuShadowDirty = true;
 
@@ -1271,6 +1283,13 @@ HRESULT CD3D12SharedSurfaceSet::ProcessPresent(
     ReapRetiredSlotsLocked();
 
     LeaveCriticalSection(&m_cs);
+
+    if (activeShapeChanged)
+    {
+        // Drop cached D3D9/HW realizations before m_pCpuShadow reallocates for the new size/format.
+        ReleaseResources();
+    }
+
     return hr;
 }
 
@@ -1520,13 +1539,12 @@ STDMETHODIMP CD3D12SharedSurfaceSet::FlushSourceRenderTarget()
     return S_OK;
 }
 
-HRESULT CD3D12SharedSurfaceSet::CopyActiveTextureToSystemBitmapLocked(CSystemMemoryBitmap **ppOutBitmap)
+HRESULT CD3D12SharedSurfaceSet::CopyActiveTextureToSystemBitmapLocked(CSystemMemoryBitmap **ppInOutBitmap)
 {
-    if (!ppOutBitmap)
+    if (!ppInOutBitmap)
     {
         return E_INVALIDARG;
     }
-    *ppOutBitmap = nullptr;
 
     if (m_fDetached || !m_fHasActiveSlot || m_activeDesc.Width == 0 || m_activeDesc.Height == 0)
     {
@@ -1569,16 +1587,39 @@ HRESULT CD3D12SharedSurfaceSet::CopyActiveTextureToSystemBitmapLocked(CSystemMem
         ? MilPixelFormat::BGR32bpp
         : MilPixelFormat::PBGRA32bpp;
 
-    hr = CSystemMemoryBitmap::Create(
-        srcDesc.Width,
-        srcDesc.Height,
-        outFmt,
-        FALSE,
-        FALSE,
-        &pBitmap);
-    if (FAILED(hr))
+    // Reuse an existing shadow bitmap in place when size and pixel format match so that
+    // callers like D3D9 CHwBitmapColorSource (which pin the system-memory pointer across
+    // frame updates) observe a stable backing buffer address without per-frame allocations.
+    bool reusingExisting = false;
+    if (*ppInOutBitmap != nullptr)
     {
-        return hr;
+        UINT existingW = 0;
+        UINT existingH = 0;
+        MilPixelFormat::Enum existingFmt = MilPixelFormat::Undefined;
+        if (SUCCEEDED((*ppInOutBitmap)->GetSize(&existingW, &existingH)) &&
+            SUCCEEDED((*ppInOutBitmap)->GetPixelFormat(&existingFmt)) &&
+            existingW == srcDesc.Width &&
+            existingH == srcDesc.Height &&
+            existingFmt == outFmt)
+        {
+            pBitmap = *ppInOutBitmap;
+            reusingExisting = true;
+        }
+    }
+
+    if (!reusingExisting)
+    {
+        hr = CSystemMemoryBitmap::Create(
+            srcDesc.Width,
+            srcDesc.Height,
+            outFmt,
+            FALSE,
+            FALSE,
+            &pBitmap);
+        if (FAILED(hr))
+        {
+            return hr;
+        }
     }
 
     EnterCriticalSection(&mgr.GetDeviceLock());
@@ -1709,9 +1750,13 @@ HRESULT CD3D12SharedSurfaceSet::CopyActiveTextureToSystemBitmapLocked(CSystemMem
     if (SUCCEEDED(hr))
     {
         pBitmap->SetResolution(m_dpiX, m_dpiY);
-        *ppOutBitmap = pBitmap;
+        if (!reusingExisting)
+        {
+            ReleaseInterface(*ppInOutBitmap);
+            *ppInOutBitmap = pBitmap;
+        }
     }
-    else
+    else if (!reusingExisting)
     {
         ReleaseInterface(pBitmap);
     }
@@ -1808,7 +1853,6 @@ STDMETHODIMP CD3D12SharedSurfaceSet::CopyPixels(
     HRESULT hr = S_OK;
     if (m_fCpuShadowDirty || !m_pCpuShadow)
     {
-        ReleaseInterface(m_pCpuShadow);
         hr = CopyActiveTextureToSystemBitmapLocked(&m_pCpuShadow);
         if (SUCCEEDED(hr))
         {
@@ -1835,7 +1879,6 @@ STDMETHODIMP CD3D12SharedSurfaceSet::Lock(
     HRESULT hr = S_OK;
     if (m_fCpuShadowDirty || !m_pCpuShadow)
     {
-        ReleaseInterface(m_pCpuShadow);
         hr = CopyActiveTextureToSystemBitmapLocked(&m_pCpuShadow);
         if (SUCCEEDED(hr))
         {

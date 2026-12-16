@@ -129,7 +129,7 @@ namespace WpfRenderBench
 
                 // Pre-load assembly metadata (no P/Invoke runs during Assembly.Load)
                 RegisterForAssembly(typeof(Program).Assembly);
-                foreach (string asmName in new[] { "PresentationCore", "WindowsBase", "PresentationFramework" })
+                foreach (string asmName in new[] { "DirectWriteForwarder", "PresentationCore", "WindowsBase", "PresentationFramework" })
                 {
                     try { RegisterForAssembly(System.Reflection.Assembly.Load(asmName)); } catch { }
                 }
@@ -195,11 +195,23 @@ namespace WpfRenderBench
             var allLoadedGfx = FindAllLoadedModules("wpfgfx_cor3.dll");
             string loadedGfx = allLoadedGfx.FirstOrDefault() ?? "(not loaded)";
 
+            var dwfAsm = AppDomain.CurrentDomain.GetAssemblies()
+                .FirstOrDefault(a => string.Equals(a.GetName().Name, "DirectWriteForwarder", StringComparison.OrdinalIgnoreCase));
+            string dwfInfo = "(not loaded)";
+            if (dwfAsm != null)
+            {
+                dwfAsm.ManifestModule.GetPEKind(out var peKind, out var machine);
+                dwfInfo = $"{dwfAsm.Location} (PE={peKind}, Machine={machine})";
+            }
+            var ijwModules = FindAllLoadedModules("ijwhost.dll");
+
             Console.WriteLine($"=== WpfRenderBench ===");
             Console.WriteLine($"Backend          : {backend} (DOTNET_WPF_RENDER_BACKEND={Environment.GetEnvironmentVariable("DOTNET_WPF_RENDER_BACKEND")})");
             Console.WriteLine($"ProcessRenderMode: {RenderOptions.ProcessRenderMode}");
             Console.WriteLine($"Rendering Tier   : {tier}");
             Console.WriteLine($"Loaded wpfgfx    : {string.Join(" ; ", allLoadedGfx)}");
+            Console.WriteLine($"DirectWriteFwd   : {dwfInfo}");
+            Console.WriteLine($"ijwhost.dll      : {(ijwModules.Count == 0 ? "NOT LOADED (pure managed)" : string.Join(" ; ", ijwModules))}");
             Console.WriteLine($"PresentationCore : {typeof(GraphicsSurfaceImage).Assembly.Location}");
             Console.WriteLine($"PresentationFw   : {typeof(SwapChainSurfaceHost).Assembly.Location}");
             Console.WriteLine($"Output Dir       : {Path.GetFullPath(outputDir)}");

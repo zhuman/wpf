@@ -198,6 +198,7 @@ CD3D12RenderTargetBase::CD3D12RenderTargetBase(DisplayId associatedDisplay)
     , m_lastTextAAMode(D2D1_TEXT_ANTIALIAS_MODE_DEFAULT)
     , m_dpiX(96.0f)
     , m_dpiY(96.0f)
+    , m_realizationClock(0)
     , m_fIn3D(false)
     , m_f3DCleared(false)
     , m_f3DHasContent(false)
@@ -419,6 +420,7 @@ void CD3D12RenderTargetBase::ReleaseRenderTargetSurface()
     m_spBoxBlurVEffect.Reset();
     m_spBoxBlurHEffect.Reset();
     m_spGaussianBlurEffect.Reset();
+    m_solidBrushCache.clear();
     m_fillRealizationCache.clear();
     m_strokeRealizationCache.clear();
     m_gradientCache.clear();
@@ -549,6 +551,19 @@ bool CD3D12RenderTargetBase::PushContextClip(const CAliasedClip &aliasedClip)
 
     CMilRectF rcClip;
     aliasedClip.GetAsCMilRectF(&rcClip);
+
+    // WPF sets AliasedClip to the full render-target bounds on every draw call.
+    // Pushing/popping a redundant full-target PushAxisAlignedClip flushes Direct2D's
+    // primitive batch on every single DrawPath/DrawGlyphs call, defeating D2D batching.
+    D2D1_SIZE_U targetSize = m_spD2DContext->GetPixelSize();
+    if (rcClip.left <= 0.0f &&
+        rcClip.top <= 0.0f &&
+        rcClip.right >= static_cast<FLOAT>(targetSize.width) &&
+        rcClip.bottom >= static_cast<FLOAT>(targetSize.height))
+    {
+        return false;
+    }
+
     m_spD2DContext->SetTransform(D2D1::Matrix3x2F::Identity());
     m_spD2DContext->PushAxisAlignedClip(
         D2D1::RectF(rcClip.left, rcClip.top, rcClip.right, rcClip.bottom),
@@ -1045,15 +1060,14 @@ HRESULT CD3D12RenderTargetBase::GetOrCreateFilledRealization(
         return E_NOINTERFACE;
     }
 
-    uint32_t tolBits = FloatBits(flatteningTolerance);
-    for (size_t i = 0; i < m_fillRealizationCache.size(); ++i)
+    static const size_t kMaxFillRealizations = 8192;
+    FillRealizationKey key = { pGeom, FloatBits(flatteningTolerance), fAliased };
+    auto it = m_fillRealizationCache.find(key);
+    if (it != m_fillRealizationCache.end())
     {
-        const auto &e = m_fillRealizationCache[i];
-        if (e.pGeomKey == pGeom && e.tolBits == tolBits && e.fAliased == fAliased)
-        {
-            spOutRealization = e.spRealization;
-            return S_OK;
-        }
+        it->second.lastUsed = ++m_realizationClock;
+        spOutRealization = it->second.spRealization;
+        return S_OK;
     }
 
     HRESULT hr = m_spD2DContext1->CreateFilledGeometryRealization(
@@ -1065,11 +1079,28 @@ HRESULT CD3D12RenderTargetBase::GetOrCreateFilledRealization(
         return hr;
     }
 
-    if (m_fillRealizationCache.size() >= 256)
+    if (m_fillRealizationCache.size() >= kMaxFillRealizations)
     {
-        m_fillRealizationCache.erase(m_fillRealizationCache.begin());
+        size_t evictCount = std::max<size_t>(1u, m_fillRealizationCache.size() / 4u);
+        std::vector<std::pair<uint64_t, decltype(m_fillRealizationCache)::iterator>> entries;
+        entries.reserve(m_fillRealizationCache.size());
+        for (auto eit = m_fillRealizationCache.begin(); eit != m_fillRealizationCache.end(); ++eit)
+        {
+            entries.emplace_back(eit->second.lastUsed, eit);
+        }
+        auto split = entries.begin() + evictCount;
+        std::nth_element(
+            entries.begin(),
+            split,
+            entries.end(),
+            [](const auto &a, const auto &b) { return a.first < b.first; });
+        for (auto eit = entries.begin(); eit != split; ++eit)
+        {
+            m_fillRealizationCache.erase(eit->second);
+        }
     }
-    m_fillRealizationCache.push_back({ pGeom, tolBits, fAliased, pGeom, spOutRealization });
+
+    m_fillRealizationCache.emplace(key, FillRealizationEntry{ pGeom, spOutRealization, ++m_realizationClock });
     return S_OK;
 }
 
@@ -1086,20 +1117,14 @@ HRESULT CD3D12RenderTargetBase::GetOrCreateStrokedRealization(
         return E_NOINTERFACE;
     }
 
-    uint32_t widthBits = FloatBits(strokeWidth);
-    uint32_t tolBits = FloatBits(flatteningTolerance);
-    for (size_t i = 0; i < m_strokeRealizationCache.size(); ++i)
+    static const size_t kMaxStrokeRealizations = 4096;
+    StrokeRealizationKey key = { pGeom, pStyle, FloatBits(strokeWidth), FloatBits(flatteningTolerance), fAliased };
+    auto it = m_strokeRealizationCache.find(key);
+    if (it != m_strokeRealizationCache.end())
     {
-        const auto &e = m_strokeRealizationCache[i];
-        if (e.pGeomKey == pGeom &&
-            e.pStyleKey == pStyle &&
-            e.widthBits == widthBits &&
-            e.tolBits == tolBits &&
-            e.fAliased == fAliased)
-        {
-            spOutRealization = e.spRealization;
-            return S_OK;
-        }
+        it->second.lastUsed = ++m_realizationClock;
+        spOutRealization = it->second.spRealization;
+        return S_OK;
     }
 
     HRESULT hr = m_spD2DContext1->CreateStrokedGeometryRealization(
@@ -1113,11 +1138,28 @@ HRESULT CD3D12RenderTargetBase::GetOrCreateStrokedRealization(
         return hr;
     }
 
-    if (m_strokeRealizationCache.size() >= 256)
+    if (m_strokeRealizationCache.size() >= kMaxStrokeRealizations)
     {
-        m_strokeRealizationCache.erase(m_strokeRealizationCache.begin());
+        size_t evictCount = std::max<size_t>(1u, m_strokeRealizationCache.size() / 4u);
+        std::vector<std::pair<uint64_t, decltype(m_strokeRealizationCache)::iterator>> entries;
+        entries.reserve(m_strokeRealizationCache.size());
+        for (auto eit = m_strokeRealizationCache.begin(); eit != m_strokeRealizationCache.end(); ++eit)
+        {
+            entries.emplace_back(eit->second.lastUsed, eit);
+        }
+        auto split = entries.begin() + evictCount;
+        std::nth_element(
+            entries.begin(),
+            split,
+            entries.end(),
+            [](const auto &a, const auto &b) { return a.first < b.first; });
+        for (auto eit = entries.begin(); eit != split; ++eit)
+        {
+            m_strokeRealizationCache.erase(eit->second);
+        }
     }
-    m_strokeRealizationCache.push_back({ pGeom, pStyle, widthBits, tolBits, fAliased, pGeom, pStyle, spOutRealization });
+
+    m_strokeRealizationCache.emplace(key, StrokeRealizationEntry{ pGeom, pStyle, spOutRealization, ++m_realizationClock });
     return S_OK;
 }
 
@@ -1185,7 +1227,7 @@ HRESULT CD3D12RenderTargetBase::GetOrCreateGradientCacheEntry(
         return hr;
     }
 
-    if (m_gradientCache.size() >= 128)
+    if (m_gradientCache.size() >= 512)
     {
         m_gradientCache.erase(m_gradientCache.begin());
     }
@@ -1388,6 +1430,60 @@ HRESULT CD3D12RenderTargetBase::GetD2DBitmapForSource(
     return S_OK;
 }
 
+HRESULT CD3D12RenderTargetBase::GetOrCreateSolidBrush(
+    const D2D1_COLOR_F &col,
+    ComPtr<ID2D1Brush> &spOutBrush)
+{
+    if (!m_spD2DContext)
+    {
+        return E_UNEXPECTED;
+    }
+
+    SolidBrushKey key = { FloatBits(col.r), FloatBits(col.g), FloatBits(col.b), FloatBits(col.a) };
+    auto it = m_solidBrushCache.find(key);
+    if (it != m_solidBrushCache.end())
+    {
+        spOutBrush = it->second;
+        return S_OK;
+    }
+
+    ComPtr<ID2D1SolidColorBrush> spSolid;
+    HRESULT hr = m_spD2DContext->CreateSolidColorBrush(col, &spSolid);
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    if (m_solidBrushCache.size() >= 512)
+    {
+        m_solidBrushCache.clear();
+    }
+    m_solidBrushCache.emplace(key, spSolid);
+    spOutBrush = spSolid;
+    return S_OK;
+}
+
+HRESULT CD3D12RenderTargetBase::ApplyBrushAlpha(
+    ComPtr<ID2D1Brush> &spBrush,
+    float flAlpha)
+{
+    if (!spBrush || flAlpha >= 1.0f)
+    {
+        return S_OK;
+    }
+
+    ComPtr<ID2D1SolidColorBrush> spSolid;
+    if (SUCCEEDED(spBrush.As(&spSolid)))
+    {
+        D2D1_COLOR_F c = spSolid->GetColor();
+        c.a *= flAlpha;
+        return GetOrCreateSolidBrush(c, spBrush);
+    }
+
+    spBrush->SetOpacity(spBrush->GetOpacity() * flAlpha);
+    return S_OK;
+}
+
 HRESULT CD3D12RenderTargetBase::CreateD2DBrushFromMILBrush(
     CMILBrush *pMilBrush,
     CContextState *pContextState,
@@ -1409,15 +1505,7 @@ HRESULT CD3D12RenderTargetBase::CreateD2DBrushFromMILBrush(
         D2D1_COLOR_F col = MilColorFToD2D(pSolid->m_SolidColor);
         if (fAllowReusableSlot)
         {
-            ComPtr<ID2D1SolidColorBrush> &spSlot = fUseAltSolidSlot ? m_spReusableStrokeSolidBrush : m_spReusableSolidBrush;
-            if (spSlot)
-            {
-                spSlot->SetColor(col);
-                spSlot->SetOpacity(1.0f);
-                spSlot->SetTransform(D2D1::Matrix3x2F::Identity());
-                spOutBrush = spSlot;
-                return S_OK;
-            }
+            return GetOrCreateSolidBrush(col, spOutBrush);
         }
         ComPtr<ID2D1SolidColorBrush> spSolid;
         HRESULT hr = m_spD2DContext->CreateSolidColorBrush(col, &spSolid);
@@ -1785,7 +1873,8 @@ STDMETHODIMP CD3D12RenderTargetBase::DrawPath(
             }
             if (!spFillMask && flFillAlpha < 1.0f)
             {
-                spFillD2D->SetOpacity(spFillD2D->GetOpacity() * flFillAlpha);
+                hr = ApplyBrushAlpha(spFillD2D, flFillAlpha);
+                if (FAILED(hr)) return hr;
             }
         }
     }
@@ -1815,7 +1904,8 @@ STDMETHODIMP CD3D12RenderTargetBase::DrawPath(
             }
             if (!spStrokeMask && flStrokeAlpha < 1.0f)
             {
-                spStrokeD2D->SetOpacity(spStrokeD2D->GetOpacity() * flStrokeAlpha);
+                hr = ApplyBrushAlpha(spStrokeD2D, flStrokeAlpha);
+                if (FAILED(hr)) return hr;
             }
 
             // Only allocate a stroke style when non-default caps/joins/dashes are used
@@ -2031,16 +2121,23 @@ STDMETHODIMP CD3D12RenderTargetBase::DrawInfinitePath(
     }
     if (!spMask && flAlpha < 1.0f)
     {
-        spFillD2D->SetOpacity(spFillD2D->GetOpacity() * flAlpha);
+        hr = ApplyBrushAlpha(spFillD2D, flAlpha);
+        if (FAILED(hr)) return hr;
     }
 
     bool fClipPushed = PushContextClip(pContextState->AliasedClip);
     ApplyRenderState(pContextState);
 
-    // Fill the entire target bounds in device space; transform brush by WorldToDevice so patterns stay aligned.
-    D2D1_MATRIX_3X2_F existingBrushXform;
-    spFillD2D->GetTransform(&existingBrushXform);
-    spFillD2D->SetTransform(MultiplyMatrix3x2(existingBrushXform, worldToDevice));
+    // Fill the entire target bounds in device space; transform non-solid brushes by WorldToDevice so patterns stay aligned.
+    bool fRestoreBrushXform = false;
+    D2D1_MATRIX_3X2_F existingBrushXform = D2D1::Matrix3x2F::Identity();
+    ComPtr<ID2D1SolidColorBrush> spSolidCheck;
+    if (FAILED(spFillD2D.As(&spSolidCheck)))
+    {
+        spFillD2D->GetTransform(&existingBrushXform);
+        spFillD2D->SetTransform(MultiplyMatrix3x2(existingBrushXform, worldToDevice));
+        fRestoreBrushXform = true;
+    }
 
     m_spD2DContext->SetTransform(D2D1::Matrix3x2F::Identity());
     if (spMask)
@@ -2067,7 +2164,10 @@ STDMETHODIMP CD3D12RenderTargetBase::DrawInfinitePath(
             spFillD2D.Get());
     }
 
-    spFillD2D->SetTransform(existingBrushXform);
+    if (fRestoreBrushXform)
+    {
+        spFillD2D->SetTransform(existingBrushXform);
+    }
 
     PopContextClip(fClipPushed);
     OnContentModified();
@@ -2410,7 +2510,8 @@ STDMETHODIMP CD3D12RenderTargetBase::DrawGlyphs(
     }
     if (!spMask && flAlpha < 1.0f)
     {
-        spBrush->SetOpacity(spBrush->GetOpacity() * flAlpha);
+        hr = ApplyBrushAlpha(spBrush, flAlpha);
+        if (FAILED(hr)) return hr;
     }
 
     ComPtr<IDWriteFontFace> spFontFace;

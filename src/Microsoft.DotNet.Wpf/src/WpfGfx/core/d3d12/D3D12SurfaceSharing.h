@@ -186,7 +186,7 @@ private:
     HRESULT EnsureInternalFrontTextureLocked(const SurfaceDescriptor &desc, ID3D11Device *pD3D11Device);
     HRESULT SignalReleaseFenceLocked(ID3D12CommandQueue *pQueue, UINT64 releaseFenceValue);
     void ReapRetiredSlotsLocked();
-    HRESULT CopyActiveTextureToSystemBitmapLocked(CSystemMemoryBitmap **ppOutBitmap);
+    HRESULT CopyActiveTextureToSystemBitmapLocked(CSystemMemoryBitmap **ppInOutBitmap);
 
 private:
     mutable CRITICAL_SECTION m_cs;

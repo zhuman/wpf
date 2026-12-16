@@ -161,7 +161,7 @@ private:
     void EvictOldestStrokeStyleLocked();
 
 private:
-    static const size_t kMaxGeometryEntries = 1024;
+    static const size_t kMaxGeometryEntries = 8192;
     static const size_t kMaxStrokeStyleEntries = 256;
     static const size_t kMaxWidenedStrokesPerGeometry = 4;
 

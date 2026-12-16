@@ -195,6 +195,16 @@ protected:
         size_t &outIndex
         );
 
+    HRESULT GetOrCreateSolidBrush(
+        const D2D1_COLOR_F &col,
+        Microsoft::WRL::ComPtr<ID2D1Brush> &spOutBrush
+        );
+
+    HRESULT ApplyBrushAlpha(
+        Microsoft::WRL::ComPtr<ID2D1Brush> &spBrush,
+        float flAlpha
+        );
+
     HRESULT GetOrCreateFontFace(
         IDWriteFont *pFont,
         Microsoft::WRL::ComPtr<IDWriteFontFace> &spOutFontFace
@@ -337,25 +347,75 @@ protected:
         Microsoft::WRL::ComPtr<IDWriteFontFace> spFontFace;
     };
 
-    struct FillRealizationEntry
+    struct FillRealizationKey
     {
         ID2D1PathGeometry *pGeomKey;
         uint32_t tolBits;
         bool fAliased;
-        Microsoft::WRL::ComPtr<ID2D1PathGeometry> spGeomRef;
-        Microsoft::WRL::ComPtr<ID2D1GeometryRealization> spRealization;
+
+        bool operator==(const FillRealizationKey &other) const noexcept
+        {
+            return pGeomKey == other.pGeomKey &&
+                   tolBits == other.tolBits &&
+                   fAliased == other.fAliased;
+        }
     };
 
-    struct StrokeRealizationEntry
+    struct FillRealizationKeyHash
+    {
+        size_t operator()(const FillRealizationKey &k) const noexcept
+        {
+            size_t h = std::hash<const void *>{}(k.pGeomKey);
+            h ^= std::hash<uint32_t>{}(k.tolBits) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= (k.fAliased ? 1ULL : 0ULL) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+
+    struct FillRealizationEntry
+    {
+        Microsoft::WRL::ComPtr<ID2D1PathGeometry> spGeomRef;
+        Microsoft::WRL::ComPtr<ID2D1GeometryRealization> spRealization;
+        uint64_t lastUsed;
+    };
+
+    struct StrokeRealizationKey
     {
         ID2D1PathGeometry *pGeomKey;
         ID2D1StrokeStyle *pStyleKey;
         uint32_t widthBits;
         uint32_t tolBits;
         bool fAliased;
+
+        bool operator==(const StrokeRealizationKey &other) const noexcept
+        {
+            return pGeomKey == other.pGeomKey &&
+                   pStyleKey == other.pStyleKey &&
+                   widthBits == other.widthBits &&
+                   tolBits == other.tolBits &&
+                   fAliased == other.fAliased;
+        }
+    };
+
+    struct StrokeRealizationKeyHash
+    {
+        size_t operator()(const StrokeRealizationKey &k) const noexcept
+        {
+            size_t h = std::hash<const void *>{}(k.pGeomKey);
+            h ^= std::hash<const void *>{}(k.pStyleKey) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= std::hash<uint32_t>{}(k.widthBits) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= std::hash<uint32_t>{}(k.tolBits) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= (k.fAliased ? 1ULL : 0ULL) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+
+    struct StrokeRealizationEntry
+    {
         Microsoft::WRL::ComPtr<ID2D1PathGeometry> spGeomRef;
         Microsoft::WRL::ComPtr<ID2D1StrokeStyle> spStyleRef;
         Microsoft::WRL::ComPtr<ID2D1GeometryRealization> spRealization;
+        uint64_t lastUsed;
     };
 
     struct ShaderEffectOutputEntry
@@ -406,12 +466,42 @@ protected:
     bool HasOnlyClipLayers() const;
     bool ComputeCombinedLayerClip(D2D1_RECT_F &outClip) const;
 
+    struct SolidBrushKey
+    {
+        uint32_t rBits;
+        uint32_t gBits;
+        uint32_t bBits;
+        uint32_t aBits;
+
+        bool operator==(const SolidBrushKey &other) const noexcept
+        {
+            return rBits == other.rBits &&
+                   gBits == other.gBits &&
+                   bBits == other.bBits &&
+                   aBits == other.aBits;
+        }
+    };
+
+    struct SolidBrushKeyHash
+    {
+        size_t operator()(const SolidBrushKey &k) const noexcept
+        {
+            size_t h = std::hash<uint32_t>{}(k.rBits);
+            h ^= std::hash<uint32_t>{}(k.gBits) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= std::hash<uint32_t>{}(k.bBits) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= std::hash<uint32_t>{}(k.aBits) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+
     std::vector<LayerStackEntry> m_layerStack;
     std::vector<BitmapCacheEntry> m_bitmapCache;
     std::vector<GradientCacheEntry> m_gradientCache;
     std::vector<FontFaceCacheEntry> m_fontFaceCache;
-    std::vector<FillRealizationEntry> m_fillRealizationCache;
-    std::vector<StrokeRealizationEntry> m_strokeRealizationCache;
+    std::unordered_map<SolidBrushKey, Microsoft::WRL::ComPtr<ID2D1SolidColorBrush>, SolidBrushKeyHash> m_solidBrushCache;
+    std::unordered_map<FillRealizationKey, FillRealizationEntry, FillRealizationKeyHash> m_fillRealizationCache;
+    std::unordered_map<StrokeRealizationKey, StrokeRealizationEntry, StrokeRealizationKeyHash> m_strokeRealizationCache;
+    uint64_t m_realizationClock;
     std::vector<BYTE> m_uploadScratch;
 
     // Native D3D11On12 3D Viewport rendering state & surfaces (Milestone 4)
