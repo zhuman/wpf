@@ -296,8 +296,8 @@ using namespace System::Runtime::Versioning;
     the C++ compiler.
 
     A simple C# project is generated dynamically. It contains PackageReferences for common packages
-    that are used in WPF's C++/CLI projects. There are only two such projects - DirectWriteForwarder
-    and System.Printing - which makes it unnecessary to create a flexible and parametrized target. This
+    that are used in WPF's C++/CLI projects. Currently System.Printing is the only such project,
+    which makes it unnecessary to create a flexible and parametrized target. This
     can remain a simple and one-size-fits-all target for now.
 
     If additional Nuget references need to be discovered and passed along for builds (for existing, or new) of
