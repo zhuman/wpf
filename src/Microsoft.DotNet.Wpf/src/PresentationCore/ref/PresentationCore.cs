@@ -4811,6 +4811,84 @@ namespace System.Windows.Interop
     {
         IDirect3DSurface9 = 0,
     }
+    public sealed partial class GraphicsAdapterChangedEventArgs : System.EventArgs
+    {
+        public GraphicsAdapterChangedEventArgs(long previousAdapterLuid, long newAdapterLuid, bool isSoftwareAdapter) { }
+        public bool IsSoftwareAdapter { get { throw null; } }
+        public long NewAdapterLuid { get { throw null; } }
+        public long PreviousAdapterLuid { get { throw null; } }
+    }
+    public enum GraphicsSurfaceAlphaMode
+    {
+        Premultiplied = 0,
+        Ignore = 1,
+        Straight = 2,
+    }
+    public readonly partial struct GraphicsSurfaceDescriptor
+    {
+        public System.Windows.Interop.GraphicsSurfaceAlphaMode AlphaMode { get { throw null; } init { } }
+        public double DpiX { get { throw null; } init { } }
+        public double DpiY { get { throw null; } init { } }
+        public System.Windows.Interop.GraphicsSurfaceFormat Format { get { throw null; } init { } }
+        public int PixelHeight { get { throw null; } init { } }
+        public int PixelWidth { get { throw null; } init { } }
+        public int SampleCount { get { throw null; } init { } }
+    }
+    public enum GraphicsSurfaceFormat
+    {
+        R16G16B16A16_Float = 10,
+        R10G10B10A2_UNorm = 24,
+        R8G8B8A8_UNorm = 28,
+        B8G8R8A8_UNorm = 87,
+        B8G8R8A8_UNorm_SRgb = 91,
+    }
+    public sealed partial class GraphicsSurfaceImage : System.Windows.Media.ImageSource, System.IDisposable
+    {
+        public static readonly System.Windows.DependencyProperty IsFrontBufferAvailableProperty;
+        public GraphicsSurfaceImage(System.Windows.Interop.GraphicsSurfacePresentMode presentMode = System.Windows.Interop.GraphicsSurfacePresentMode.FlipChainZeroCopy, bool enableSoftwareFallback = false) { }
+        public long AdapterLuid { get { throw null; } }
+        public override double Height { get { throw null; } }
+        public bool IsFrontBufferAvailable { get { throw null; } }
+        public bool IsSoftwareAdapter { get { throw null; } }
+        public override System.Windows.Media.ImageMetadata Metadata { get { throw null; } }
+        public int PixelHeight { get { throw null; } }
+        public int PixelWidth { get { throw null; } }
+        public System.Windows.Interop.GraphicsSurfacePresentMode PresentMode { get { throw null; } }
+        public override double Width { get { throw null; } }
+        public event System.EventHandler<System.Windows.Interop.GraphicsAdapterChangedEventArgs> AdapterChanged { add { } remove { } }
+        public event System.Windows.DependencyPropertyChangedEventHandler IsFrontBufferAvailableChanged { add { } remove { } }
+        protected override void CloneCore(System.Windows.Freezable sourceFreezable) { }
+        protected override void CloneCurrentValueCore(System.Windows.Freezable sourceFreezable) { }
+        public System.Windows.Media.Imaging.BitmapSource CopyBackBuffer() { throw null; }
+        protected override System.Windows.Freezable CreateInstanceCore() { throw null; }
+        public void Dispose() { }
+        public System.Runtime.InteropServices.SafeHandle DuplicateReleaseFenceHandle() { throw null; }
+        ~GraphicsSurfaceImage() { }
+        protected override bool FreezeCore(bool isChecking) { throw null; }
+        protected override void GetAsFrozenCore(System.Windows.Freezable sourceFreezable) { }
+        protected override void GetCurrentValueAsFrozenCore(System.Windows.Freezable sourceFreezable) { }
+        public ulong GetCompletedReleaseFenceValue() { throw null; }
+        public ulong Present(System.Windows.Interop.GraphicsSurfaceSlot slot, ulong producerFenceValue, System.ReadOnlySpan<System.Windows.Int32Rect> dirtyRects = default(System.ReadOnlySpan<System.Windows.Int32Rect>)) { throw null; }
+        public System.Windows.Interop.GraphicsSurfaceSlot RegisterDirect3D12Resource(System.IntPtr d3d12Resource, in System.Windows.Interop.GraphicsSurfaceDescriptor descriptor) { throw null; }
+        public System.Windows.Interop.GraphicsSurfaceSlot RegisterSurfaceHandle(System.Runtime.InteropServices.SafeHandle textureNtHandle, in System.Windows.Interop.GraphicsSurfaceDescriptor descriptor) { throw null; }
+        public void SetProducerFenceHandle(System.Runtime.InteropServices.SafeHandle fenceNtHandle) { }
+        public System.Windows.Interop.GraphicsSurfaceSlot TryAcquireAvailableSlot() { throw null; }
+        public void UnregisterSurface(System.Windows.Interop.GraphicsSurfaceSlot slot) { }
+    }
+    public enum GraphicsSurfacePresentMode
+    {
+        FlipChainZeroCopy = 0,
+        CopyDirtyRects = 1,
+    }
+    public sealed partial class GraphicsSurfaceSlot : System.IDisposable
+    {
+        internal GraphicsSurfaceSlot() { }
+        public System.Windows.Interop.GraphicsSurfaceDescriptor Descriptor { get { throw null; } }
+        public bool IsDisposed { get { throw null; } }
+        public ulong LastReleaseFenceValue { get { throw null; } }
+        public int SlotIndex { get { throw null; } }
+        public void Dispose() { }
+    }
     public partial class HwndSource : System.Windows.PresentationSource, System.IDisposable, System.Windows.Interop.IKeyboardInputSink, System.Windows.Interop.IWin32Window
     {
         public HwndSource(int classStyle, int style, int exStyle, int x, int y, int width, int height, string name, System.IntPtr parent) { }

@@ -127,6 +127,7 @@ namespace WpfRenderBench
                 }
 
                 // Pre-load assembly metadata (no P/Invoke runs during Assembly.Load)
+                RegisterForAssembly(typeof(Program).Assembly);
                 foreach (string asmName in new[] { "PresentationCore", "WindowsBase", "PresentationFramework" })
                 {
                     try { RegisterForAssembly(System.Reflection.Assembly.Load(asmName)); } catch { }
@@ -198,6 +199,7 @@ namespace WpfRenderBench
             Console.WriteLine($"ProcessRenderMode: {RenderOptions.ProcessRenderMode}");
             Console.WriteLine($"Rendering Tier   : {tier}");
             Console.WriteLine($"Loaded wpfgfx    : {string.Join(" ; ", allLoadedGfx)}");
+            Console.WriteLine($"PresentationCore : {typeof(GraphicsSurfaceImage).Assembly.Location}");
             Console.WriteLine($"Output Dir       : {Path.GetFullPath(outputDir)}");
 
             if (!string.IsNullOrEmpty(wpfgfxPath))
@@ -282,6 +284,14 @@ namespace WpfRenderBench
 
             string mdPath = Path.Combine(outputDir, "report.md");
             File.WriteAllText(mdPath, FormatMarkdownReport(report));
+
+            var d3d12Errors = WpfRenderBench.Interop.NativeD3D.CheckWpfD3D12InfoQueueErrors();
+            Console.WriteLine($"D3D12 Debug Layer: {d3d12Errors.Count} error/corruption message(s)");
+            foreach (var err in d3d12Errors)
+            {
+                Console.Error.WriteLine($"  D3D12 ERROR: {err}");
+                exitCode = 1;
+            }
 
             Console.WriteLine($"\nSaved report: {mdPath}");
             app.Shutdown(exitCode);

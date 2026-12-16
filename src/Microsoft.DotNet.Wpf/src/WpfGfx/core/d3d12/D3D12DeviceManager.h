@@ -18,6 +18,8 @@ public:
     bool IsInitialized() const;
     bool IsWarp() const { return m_fIsWarp; }
     ULONG GetDisplayUniqueness() const { return m_ulDisplayUniqueness; }
+    LUID GetAdapterLuid() const;
+    INT64 GetAdapterLuidInt64() const;
 
     HRESULT CheckDeviceHealth();
     HRESULT RecoverFromDeviceLost();
@@ -110,6 +112,7 @@ private:
     bool m_fIsWarp;
     WpfRenderBackend m_backend;
     ULONG m_ulDisplayUniqueness;
+    LUID m_adapterLuid;
 
     Microsoft::WRL::ComPtr<IDXGIFactory4> m_spDxgiFactory;
     Microsoft::WRL::ComPtr<ID3D12Device> m_spD3D12Device;

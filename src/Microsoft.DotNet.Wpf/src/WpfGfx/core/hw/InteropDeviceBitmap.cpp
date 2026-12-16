@@ -10,6 +10,7 @@
 //+-----------------------------------------------------------------------------
 
 #include "precomp.hpp"
+#include "d3d12\D3D12Backend.h"
 
 MtDefine(CInteropDeviceBitmap, MILRender, "CInteropDeviceBitmap");
 
@@ -413,7 +414,8 @@ CInteropDeviceBitmap::CInteropDeviceBitmap(
     m_pIUserSurface(pUserSurface), m_cUserDirtyRects(0), m_uVersion(uVersion),
     m_pfnAvailable(pfnAvailable), m_fIsSoftwareFallbackEnabled(isSoftwareFallbackEnabled), 
     m_oUpdateMethod(oUpdateMethod), m_fIsHwRenderingDisabled(false),
-    m_uAdapter(uAdapter), m_pISoftwareBitmap(NULL)
+    m_uAdapter(uAdapter), m_pISoftwareBitmap(NULL),
+    m_fD3D12BackendCompat(false), m_pD3D12CompatBitmap(NULL)
 {
     m_pIUserSurface->AddRef();
 
@@ -438,6 +440,7 @@ CInteropDeviceBitmap::~CInteropDeviceBitmap()
     pDeviceManager->RemoveAdapterStatusListener(this);
     CD3DDeviceManager::Release();
 
+    ReleaseInterface(m_pD3D12CompatBitmap);
     ReleaseInterface(m_pISoftwareBitmap);
     ReleaseInterface(m_pIUserSurface); 
     m_cs.DeInit();
@@ -647,18 +650,34 @@ CInteropDeviceBitmap::Present()
     //
     if (!m_fIsHwRenderingDisabled && m_pIUserSurface)
     {
-        if (!m_poDeviceBitmapInfo)
+        if (IsD3D12BackendEnabled())
         {
-            IFC(CreateFrontBuffer());
-        }
-        
-        IFC(UpdateFrontBuffer());
+            if (!m_fD3D12BackendCompat)
+            {
+                m_fD3D12BackendCompat = true;
+                NotifyAdapterStatusInternal(m_uAdapter, true);
+            }
 
-        if (!m_fIsHwRenderingDisabled)
-        {
-            // Hardware copy succeeded. Make sure we release the last software bitmap if one exists.
-            // (The value of m_fIsHwRenderingDisabled may change during the CreateFrontBuffer call.)
+            IFC(CopyToSoftwareBitmap(&m_pD3D12CompatBitmap));
+            m_cUserDirtyRects = 0;
+            UpdateUniqueCount();
             ReleaseInterface(m_pISoftwareBitmap);
+        }
+        else
+        {
+            if (!m_poDeviceBitmapInfo)
+            {
+                IFC(CreateFrontBuffer());
+            }
+            
+            IFC(UpdateFrontBuffer());
+
+            if (!m_fIsHwRenderingDisabled)
+            {
+                // Hardware copy succeeded. Make sure we release the last software bitmap if one exists.
+                // (The value of m_fIsHwRenderingDisabled may change during the CreateFrontBuffer call.)
+                ReleaseInterface(m_pISoftwareBitmap);
+            }
         }
     }
 
@@ -1158,5 +1177,40 @@ CInteropDeviceBitmap::GetSoftwareBitmapSource(__deref_out IWGXBitmapSource **ppB
 
 Cleanup:
     RRETURN(hr);
+}
+
+STDMETHODIMP
+CInteropDeviceBitmap::Lock(
+    __in_ecount_opt(1) const WICRect *prcLock,
+    DWORD dwFlags,
+    __deref_out_ecount(1) IWGXBitmapLock **ppILock
+    )
+{
+    CGuard<CCriticalSection> oGuard(m_cs);
+
+    if (m_fD3D12BackendCompat && m_pD3D12CompatBitmap != NULL)
+    {
+        return m_pD3D12CompatBitmap->Lock(prcLock, dwFlags, ppILock);
+    }
+
+    return CDeviceBitmap::Lock(prcLock, dwFlags, ppILock);
+}
+
+STDMETHODIMP
+CInteropDeviceBitmap::CopyPixels(
+    __in_ecount_opt(1) const WICRect *prc,
+    __in UINT cbStride,
+    __in UINT cbBufferSize,
+    __out_ecount(cbBufferSize) BYTE *pvPixels
+    )
+{
+    CGuard<CCriticalSection> oGuard(m_cs);
+
+    if (m_fD3D12BackendCompat && m_pD3D12CompatBitmap != NULL)
+    {
+        return m_pD3D12CompatBitmap->CopyPixels(prc, cbStride, cbBufferSize, pvPixels);
+    }
+
+    return CDeviceBitmap::CopyPixels(prc, cbStride, cbBufferSize, pvPixels);
 }
 

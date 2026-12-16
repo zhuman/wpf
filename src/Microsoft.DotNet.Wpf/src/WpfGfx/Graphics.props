@@ -113,7 +113,7 @@
       <ProcessedFiles Include="$(WpfGraphicsIncludeProcessedFilesPath)wgx_core_types.h" />
     </ItemGroup>
     <MakeDir Condition="!Exists('$(IntermediateOutputPath)')" Directories="$(IntermediateOutputPath)" />
-    <Copy Condition="!Exists('$(IntermediateOutputPath)%(ProcessedFiles.FileName)%(ProcessedFiles.Extension)')" SourceFiles="%(ProcessedFiles.Identity)" DestinationFolder="$(IntermediateOutputPath)" />
+    <Copy SkipUnchangedFiles="true" SourceFiles="%(ProcessedFiles.Identity)" DestinationFolder="$(IntermediateOutputPath)" />
     <CreateProperty Value="$(IntermediateOutputPath)">
       <Output PropertyName="GraphicsIncludeProcessedFilesFolder" TaskParameter="Value"/>
     </CreateProperty>

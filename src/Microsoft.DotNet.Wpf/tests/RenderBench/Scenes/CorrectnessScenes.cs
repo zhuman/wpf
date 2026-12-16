@@ -2,11 +2,13 @@ using System;
 using System.Collections.Generic;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
 using System.Windows.Media.Media3D;
 using System.Windows.Shapes;
+using WpfRenderBench.Interop;
 using WpfRenderBench.Shaders;
 using WpfRenderBench.Tests;
 
@@ -32,6 +34,7 @@ namespace WpfRenderBench.Scenes
             new VisualSceneDefinition("06_Viewport3DAndLights", "PerspectiveCamera, lit MeshGeometry3D sphere & cube, Ambient/Directional/Point lights, Viewport2DVisual3D", 800, 600, BuildViewport3DAndLights),
             new VisualSceneDefinition("07_AllowsTransparencyLayered", "Per-pixel alpha AllowsTransparency=True rounded translucent card & drop shadow over backdrop", 800, 600, BuildAllowsTransparencyLayered, IsLayeredTransparentWindow: true),
             new VisualSceneDefinition("08_SubpixelGridAndEdgeCases", "1px SnapsToDevicePixels gridlines, GuidelineSet, subpixel arcs, concentric thin ellipses, degenerate caps", 800, 600, BuildSubpixelGridAndEdgeCases),
+            new VisualSceneDefinition("09_GraphicsSurfaceImageInterop", "Live GPU GraphicsSurfaceImage v2: D3D12 FlipChainZeroCopy, D3D11.4 Shared Fence, 4x MSAA + Straight Alpha, HDR FP16 + 10-bit", 800, 600, BuildGraphicsSurfaceImageInterop),
         };
 
         private static FrameworkElement BuildBasicShapesAndBrushes()
@@ -714,6 +717,193 @@ namespace WpfRenderBench.Scenes
             canvas.Children.Add(spiral);
 
             return canvas;
+        }
+
+        private static FrameworkElement BuildGraphicsSurfaceImageInterop()
+        {
+            var root = new Grid { Width = 800, Height = 600, Background = new SolidColorBrush(Color.FromRgb(18, 22, 32)) };
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            var header = new Border
+            {
+                Background = new SolidColorBrush(Color.FromRgb(28, 36, 54)),
+                Padding = new Thickness(16, 10, 16, 10),
+                Child = new TextBlock
+                {
+                    Text = "Milestone 5 — GraphicsSurfaceImage (D3DImage v2) Live GPU Interop Showcase",
+                    Foreground = Brushes.White,
+                    FontSize = 18,
+                    FontWeight = FontWeights.SemiBold,
+                }
+            };
+            Grid.SetColumnSpan(header, 2);
+            root.Children.Add(header);
+
+            var disposables = new List<IDisposable>();
+            var comPointers = new List<IntPtr>();
+
+            const int tileW = 360;
+            const int tileH = 210;
+
+            // 1. Top-Left: D3D12 Triple-Buffered FlipChainZeroCopy (BGRA8)
+            var imgD3D12 = new GraphicsSurfaceImage(GraphicsSurfacePresentMode.FlipChainZeroCopy);
+            disposables.Add(imgD3D12);
+            var prod12 = BenchD3D12Producer.Create(imgD3D12.AdapterLuid);
+            disposables.Add(prod12);
+            using (var pf = prod12.CreateProducerFenceHandle()) imgD3D12.SetProducerFenceHandle(pf);
+            using (var rf = imgD3D12.DuplicateReleaseFenceHandle()) prod12.OpenReleaseFence(rf);
+            IntPtr tex12 = prod12.CreateSharedTexture(tileW, tileH, (uint)GraphicsSurfaceFormat.B8G8R8A8_UNorm, 1);
+            comPointers.Add(tex12);
+            GraphicsSurfaceSlot slot12;
+            using (var th = prod12.CreateSharedHandle(tex12))
+            {
+                var d = new GraphicsSurfaceDescriptor { PixelWidth = tileW, PixelHeight = tileH, Format = GraphicsSurfaceFormat.B8G8R8A8_UNorm, AlphaMode = GraphicsSurfaceAlphaMode.Premultiplied };
+                slot12 = imgD3D12.RegisterSurfaceHandle(th, in d);
+                disposables.Add(slot12);
+            }
+            ulong f12 = prod12.RenderBarsAndSignal(tex12, tileW, tileH, frameIdx: 12);
+            imgD3D12.Present(slot12, f12);
+            AddInteropTile(root, 1, 0, "1. D3D12 FlipChainZeroCopy (BGRA8)", imgD3D12, useCheckerBackdrop: false);
+
+            // 2. Top-Right: D3D11.4 Shared Resource + ID3D11Fence Producer
+            var imgD3D11 = new GraphicsSurfaceImage(GraphicsSurfacePresentMode.FlipChainZeroCopy);
+            disposables.Add(imgD3D11);
+            var prod11 = BenchD3D11Producer.Create(imgD3D11.AdapterLuid);
+            disposables.Add(prod11);
+            using (var pf11 = prod11.CreateProducerFenceHandle()) imgD3D11.SetProducerFenceHandle(pf11);
+            using (var rf11 = imgD3D11.DuplicateReleaseFenceHandle()) prod11.OpenReleaseFence(rf11);
+            IntPtr tex11 = prod11.CreateSharedTexture(tileW, tileH, (uint)GraphicsSurfaceFormat.B8G8R8A8_UNorm);
+            comPointers.Add(tex11);
+            GraphicsSurfaceSlot slot11;
+            using (var th11 = prod11.CreateSharedTextureHandle(tex11))
+            {
+                var d = new GraphicsSurfaceDescriptor { PixelWidth = tileW, PixelHeight = tileH, Format = GraphicsSurfaceFormat.B8G8R8A8_UNorm, AlphaMode = GraphicsSurfaceAlphaMode.Premultiplied };
+                slot11 = imgD3D11.RegisterSurfaceHandle(th11, in d);
+                disposables.Add(slot11);
+            }
+            ulong f11 = prod11.RenderQuadrantsAndSignal(tex11, tileW, tileH, frameIdx: 4);
+            imgD3D11.Present(slot11, f11);
+            AddInteropTile(root, 1, 1, "2. D3D11.4 Shared Texture + ID3D11Fence", imgD3D11, useCheckerBackdrop: false);
+
+            // 3. Bottom-Left: D3D12 4x MSAA Auto-Resolve + Straight Alpha Premultiply over Checkerboard
+            var imgMsaa = new GraphicsSurfaceImage(GraphicsSurfacePresentMode.CopyDirtyRects);
+            disposables.Add(imgMsaa);
+            using (var pfM = prod12.CreateProducerFenceHandle()) imgMsaa.SetProducerFenceHandle(pfM);
+            IntPtr texMsaa = prod12.CreateSharedTexture(tileW, tileH, (uint)GraphicsSurfaceFormat.B8G8R8A8_UNorm, sampleCount: 4);
+            comPointers.Add(texMsaa);
+            GraphicsSurfaceSlot slotMsaa;
+            using (var thM = prod12.CreateSharedHandle(texMsaa))
+            {
+                var d = new GraphicsSurfaceDescriptor { PixelWidth = tileW, PixelHeight = tileH, Format = GraphicsSurfaceFormat.B8G8R8A8_UNorm, AlphaMode = GraphicsSurfaceAlphaMode.Straight, SampleCount = 4 };
+                slotMsaa = imgMsaa.RegisterSurfaceHandle(thM, in d);
+                disposables.Add(slotMsaa);
+            }
+            ulong fM = prod12.RenderBarsAndSignal(texMsaa, tileW, tileH, frameIdx: 27, alpha: 0.72f, straightAlpha: true);
+            imgMsaa.Present(slotMsaa, fM);
+            AddInteropTile(root, 2, 0, "3. D3D12 4x MSAA + Straight Alpha GPU Premul", imgMsaa, useCheckerBackdrop: true);
+
+            // 4. Bottom-Right: HDR FP16 (R16G16B16A16_Float) + 10-bit (R10G10B10A2_UNorm) Split Tile
+            var imgFp16 = new GraphicsSurfaceImage(GraphicsSurfacePresentMode.FlipChainZeroCopy);
+            var img10Bit = new GraphicsSurfaceImage(GraphicsSurfacePresentMode.FlipChainZeroCopy);
+            disposables.Add(imgFp16);
+            disposables.Add(img10Bit);
+            using (var pfH1 = prod12.CreateProducerFenceHandle()) imgFp16.SetProducerFenceHandle(pfH1);
+            using (var pfH2 = prod12.CreateProducerFenceHandle()) img10Bit.SetProducerFenceHandle(pfH2);
+            IntPtr texFp16 = prod12.CreateSharedTexture(tileW / 2, tileH, (uint)GraphicsSurfaceFormat.R16G16B16A16_Float, 1);
+            IntPtr tex10Bit = prod12.CreateSharedTexture(tileW / 2, tileH, (uint)GraphicsSurfaceFormat.R10G10B10A2_UNorm, 1);
+            comPointers.Add(texFp16);
+            comPointers.Add(tex10Bit);
+            GraphicsSurfaceSlot slotFp16, slot10Bit;
+            using (var thF = prod12.CreateSharedHandle(texFp16))
+            {
+                var d = new GraphicsSurfaceDescriptor { PixelWidth = tileW / 2, PixelHeight = tileH, Format = GraphicsSurfaceFormat.R16G16B16A16_Float, AlphaMode = GraphicsSurfaceAlphaMode.Premultiplied };
+                slotFp16 = imgFp16.RegisterSurfaceHandle(thF, in d);
+                disposables.Add(slotFp16);
+            }
+            using (var th10 = prod12.CreateSharedHandle(tex10Bit))
+            {
+                var d = new GraphicsSurfaceDescriptor { PixelWidth = tileW / 2, PixelHeight = tileH, Format = GraphicsSurfaceFormat.R10G10B10A2_UNorm, AlphaMode = GraphicsSurfaceAlphaMode.Premultiplied };
+                slot10Bit = img10Bit.RegisterSurfaceHandle(th10, in d);
+                disposables.Add(slot10Bit);
+            }
+            imgFp16.Present(slotFp16, prod12.RenderBarsAndSignal(texFp16, tileW / 2, tileH, frameIdx: 5));
+            img10Bit.Present(slot10Bit, prod12.RenderBarsAndSignal(tex10Bit, tileW / 2, tileH, frameIdx: 38));
+
+            var splitGrid = new Grid();
+            splitGrid.ColumnDefinitions.Add(new ColumnDefinition());
+            splitGrid.ColumnDefinitions.Add(new ColumnDefinition());
+            var leftImg = new Image { Source = imgFp16, Stretch = Stretch.Fill, Margin = new Thickness(0, 0, 2, 0) };
+            var rightImg = new Image { Source = img10Bit, Stretch = Stretch.Fill, Margin = new Thickness(2, 0, 0, 0) };
+            Grid.SetColumn(rightImg, 1);
+            splitGrid.Children.Add(leftImg);
+            splitGrid.Children.Add(rightImg);
+            AddInteropCustomTile(root, 2, 1, "4. HDR FP16 (Left) + 10-bit R10G10B10A2 (Right)", splitGrid);
+
+            root.Unloaded += (_, _) =>
+            {
+                // Dispose slots/images before producers and COM pointers
+                for (int i = disposables.Count - 1; i >= 0; i--)
+                {
+                    try { disposables[i].Dispose(); } catch { }
+                }
+                foreach (IntPtr ptr in comPointers)
+                {
+                    NativeD3D.ReleaseCom(ptr);
+                }
+                disposables.Clear();
+                comPointers.Clear();
+            };
+
+            return root;
+        }
+
+        private static void AddInteropTile(Grid parent, int row, int col, string title, ImageSource source, bool useCheckerBackdrop)
+        {
+            var inner = new Grid();
+            if (useCheckerBackdrop)
+            {
+                var dg = new DrawingGroup();
+                dg.Children.Add(new GeometryDrawing(new SolidColorBrush(Color.FromRgb(235, 215, 110)), null, new RectangleGeometry(new Rect(0, 0, 24, 24))));
+                dg.Children.Add(new GeometryDrawing(new SolidColorBrush(Color.FromRgb(45, 58, 92)), null, new RectangleGeometry(new Rect(0, 0, 12, 12))));
+                dg.Children.Add(new GeometryDrawing(new SolidColorBrush(Color.FromRgb(45, 58, 92)), null, new RectangleGeometry(new Rect(12, 12, 12, 12))));
+                inner.Background = new DrawingBrush(dg) { TileMode = TileMode.Tile, Viewport = new Rect(0, 0, 24, 24), ViewportUnits = BrushMappingMode.Absolute };
+            }
+            inner.Children.Add(new Image { Source = source, Stretch = Stretch.Fill });
+            AddInteropCustomTile(parent, row, col, title, inner);
+        }
+
+        private static void AddInteropCustomTile(Grid parent, int row, int col, string title, UIElement content)
+        {
+            var card = new Border
+            {
+                Margin = new Thickness(12, 10, 12, 10),
+                CornerRadius = new CornerRadius(10),
+                BorderBrush = new SolidColorBrush(Color.FromRgb(75, 105, 160)),
+                BorderThickness = new Thickness(1.5),
+                Background = new SolidColorBrush(Color.FromRgb(25, 31, 46)),
+                Padding = new Thickness(8),
+            };
+            var stack = new Grid();
+            stack.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            stack.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            stack.Children.Add(new TextBlock
+            {
+                Text = title,
+                Foreground = new SolidColorBrush(Color.FromRgb(210, 226, 255)),
+                FontSize = 13,
+                FontWeight = FontWeights.SemiBold,
+                Margin = new Thickness(2, 0, 2, 6),
+            });
+            Grid.SetRow(content, 1);
+            stack.Children.Add(content);
+            card.Child = stack;
+            Grid.SetRow(card, row);
+            Grid.SetColumn(card, col);
+            parent.Children.Add(card);
         }
 
         private static Border CreateSampleCard(string title, Color accent)

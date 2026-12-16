@@ -126,6 +126,19 @@ EXPORTS
     InteropDeviceBitmap_AddDirtyRect
     InteropDeviceBitmap_GetAsSoftwareBitmap
 
+    GraphicsSurfaceImage_Create
+    GraphicsSurfaceImage_Detach
+    GraphicsSurfaceImage_GetAdapterInfo
+    GraphicsSurfaceImage_SetProducerFenceHandle
+    GraphicsSurfaceImage_DuplicateReleaseFenceHandle
+    GraphicsSurfaceImage_RegisterSurfaceHandle
+    GraphicsSurfaceImage_RegisterDirect3D12Resource
+    GraphicsSurfaceImage_UnregisterSurfaceDirect
+    GraphicsSurfaceImage_PresentImmediate
+    GraphicsSurfaceImage_GetCompletedReleaseFenceValue
+    GraphicsSurfaceImage_GetAsSoftwareBitmap
+    GraphicsSurfaceImage_GetNativeDevice
+
     MilGlyphRun_GetGlyphOutline
     MilGlyphRun_ReleasePathGeometryData
 

@@ -1,0 +1,1435 @@
+// Licensed to the .NET Foundation under one or more agreements.
+// The .NET Foundation licenses this file to you under the MIT license.
+
+using System.Runtime.InteropServices;
+using System.Windows;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using Microsoft.Win32.SafeHandles;
+
+namespace PresentationCore.Tests.System.Windows.Interop;
+
+[Collection("GraphicsSurfaceImageTests")]
+public sealed unsafe class GraphicsSurfaceImageTests
+{
+    private sealed class DummySafeHandle : SafeHandleZeroOrMinusOneIsInvalid
+    {
+        public DummySafeHandle(IntPtr value, bool owns = false) : base(owns)
+        {
+            SetHandle(value);
+        }
+
+        protected override bool ReleaseHandle() => true;
+    }
+
+    private sealed class OwnedNtHandle : SafeHandleZeroOrMinusOneIsInvalid
+    {
+        public OwnedNtHandle(IntPtr handle) : base(ownsHandle: true)
+        {
+            SetHandle(handle);
+        }
+
+        protected override bool ReleaseHandle() => NativeInterop.CloseHandle(handle);
+    }
+
+    [StaFact]
+    public void Constructor_DefaultsAndProperties()
+    {
+        using var img = new GraphicsSurfaceImage();
+        Assert.Equal(GraphicsSurfacePresentMode.FlipChainZeroCopy, img.PresentMode);
+        Assert.NotEqual(0L, img.AdapterLuid);
+        Assert.True(img.IsFrontBufferAvailable);
+        Assert.Equal(0, img.PixelWidth);
+        Assert.Equal(0, img.PixelHeight);
+        Assert.Equal(0.0, img.Width);
+        Assert.Equal(0.0, img.Height);
+        Assert.Null(img.Metadata);
+        Assert.Null(img.TryAcquireAvailableSlot());
+        Assert.Null(img.CopyBackBuffer());
+        Assert.Equal(0UL, img.GetCompletedReleaseFenceValue());
+
+        using var copyImg = new GraphicsSurfaceImage(GraphicsSurfacePresentMode.CopyDirtyRects, enableSoftwareFallback: true);
+        Assert.Equal(GraphicsSurfacePresentMode.CopyDirtyRects, copyImg.PresentMode);
+        Assert.NotEqual(0L, copyImg.AdapterLuid);
+    }
+
+    [StaFact]
+    public void Constructor_InvalidPresentMode_Throws()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            new GraphicsSurfaceImage((GraphicsSurfacePresentMode)99));
+    }
+
+    [StaFact]
+    public void Freezable_CannotFreeze_AndCloneProducesDistinctInstance()
+    {
+        using var img = new GraphicsSurfaceImage();
+        Assert.False(img.CanFreeze);
+        Assert.Throws<InvalidOperationException>(() => img.Freeze());
+
+        using var clone = (GraphicsSurfaceImage)img.Clone();
+        Assert.NotSame(img, clone);
+        Assert.Equal(img.PresentMode, clone.PresentMode);
+    }
+
+    [StaFact]
+    public void DuplicateReleaseFenceHandle_ReturnsValidHandle()
+    {
+        using var img = new GraphicsSurfaceImage();
+        using SafeHandle fenceHandle = img.DuplicateReleaseFenceHandle();
+        Assert.NotNull(fenceHandle);
+        Assert.False(fenceHandle.IsInvalid);
+        Assert.False(fenceHandle.IsClosed);
+    }
+
+    [StaFact]
+    public void Validation_NullAndInvalidArguments_ThrowExpectedExceptions()
+    {
+        using var img = new GraphicsSurfaceImage();
+        using var invalidHandle = new DummySafeHandle(IntPtr.Zero);
+        using var closedHandle = new DummySafeHandle(new IntPtr(0x1234));
+        closedHandle.Dispose();
+
+        var validDesc = new GraphicsSurfaceDescriptor
+        {
+            PixelWidth = 64,
+            PixelHeight = 64,
+            Format = GraphicsSurfaceFormat.B8G8R8A8_UNorm,
+            AlphaMode = GraphicsSurfaceAlphaMode.Premultiplied,
+            SampleCount = 1,
+            DpiX = 96.0,
+            DpiY = 96.0,
+        };
+
+        Assert.Throws<ArgumentNullException>(() => img.SetProducerFenceHandle(null!));
+        Assert.Throws<ArgumentException>(() => img.SetProducerFenceHandle(invalidHandle));
+        Assert.Throws<ArgumentException>(() => img.SetProducerFenceHandle(closedHandle));
+
+        Assert.Throws<ArgumentNullException>(() => img.RegisterSurfaceHandle(null!, in validDesc));
+        Assert.Throws<ArgumentException>(() => img.RegisterSurfaceHandle(invalidHandle, in validDesc));
+        Assert.Throws<ArgumentException>(() => img.RegisterSurfaceHandle(closedHandle, in validDesc));
+
+        Assert.Throws<ArgumentException>(() => img.RegisterDirect3D12Resource(IntPtr.Zero, in validDesc));
+
+        Assert.Throws<ArgumentNullException>(() => img.Present(null!, 0));
+        Assert.Throws<ArgumentNullException>(() => img.UnregisterSurface(null!));
+    }
+
+    [StaTheory]
+    [InlineData(0, 64, GraphicsSurfaceFormat.B8G8R8A8_UNorm, GraphicsSurfaceAlphaMode.Premultiplied, 1, 96.0, 96.0)]
+    [InlineData(-4, 64, GraphicsSurfaceFormat.B8G8R8A8_UNorm, GraphicsSurfaceAlphaMode.Premultiplied, 1, 96.0, 96.0)]
+    [InlineData(64, 0, GraphicsSurfaceFormat.B8G8R8A8_UNorm, GraphicsSurfaceAlphaMode.Premultiplied, 1, 96.0, 96.0)]
+    [InlineData(64, 64, (GraphicsSurfaceFormat)999, GraphicsSurfaceAlphaMode.Premultiplied, 1, 96.0, 96.0)]
+    [InlineData(64, 64, GraphicsSurfaceFormat.B8G8R8A8_UNorm, (GraphicsSurfaceAlphaMode)99, 1, 96.0, 96.0)]
+    [InlineData(64, 64, GraphicsSurfaceFormat.B8G8R8A8_UNorm, GraphicsSurfaceAlphaMode.Premultiplied, 3, 96.0, 96.0)]
+    [InlineData(64, 64, GraphicsSurfaceFormat.B8G8R8A8_UNorm, GraphicsSurfaceAlphaMode.Premultiplied, -1, 96.0, 96.0)]
+    [InlineData(64, 64, GraphicsSurfaceFormat.B8G8R8A8_UNorm, GraphicsSurfaceAlphaMode.Premultiplied, 1, -96.0, 96.0)]
+    [InlineData(64, 64, GraphicsSurfaceFormat.B8G8R8A8_UNorm, GraphicsSurfaceAlphaMode.Premultiplied, 1, double.NaN, 96.0)]
+    [InlineData(64, 64, GraphicsSurfaceFormat.B8G8R8A8_UNorm, GraphicsSurfaceAlphaMode.Premultiplied, 1, 96.0, double.PositiveInfinity)]
+    public void Validation_InvalidDescriptors_ThrowArgumentOutOfRange(
+        int width,
+        int height,
+        GraphicsSurfaceFormat format,
+        GraphicsSurfaceAlphaMode alpha,
+        int samples,
+        double dpiX,
+        double dpiY)
+    {
+        using var img = new GraphicsSurfaceImage();
+        var badDesc = new GraphicsSurfaceDescriptor
+        {
+            PixelWidth = width,
+            PixelHeight = height,
+            Format = format,
+            AlphaMode = alpha,
+            SampleCount = samples,
+            DpiX = dpiX,
+            DpiY = dpiY,
+        };
+
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            img.RegisterDirect3D12Resource(new IntPtr(0x1234), in badDesc));
+    }
+
+    [StaFact]
+    public void Dispose_IsIdempotent_AndSubsequentOperationsThrow()
+    {
+        var img = new GraphicsSurfaceImage();
+        img.Dispose();
+        img.Dispose(); // Idempotent
+
+        var validDesc = new GraphicsSurfaceDescriptor
+        {
+            PixelWidth = 32,
+            PixelHeight = 32,
+            Format = GraphicsSurfaceFormat.B8G8R8A8_UNorm,
+        };
+
+        Assert.Throws<ObjectDisposedException>(() => img.DuplicateReleaseFenceHandle());
+        Assert.Throws<ObjectDisposedException>(() => img.RegisterDirect3D12Resource(new IntPtr(0x1234), in validDesc));
+        Assert.Throws<ObjectDisposedException>(() => img.Present(null!, 0));
+        Assert.Null(img.TryAcquireAvailableSlot());
+        Assert.Null(img.CopyBackBuffer());
+        Assert.Equal(0UL, img.GetCompletedReleaseFenceValue());
+    }
+
+    [StaFact]
+    public void D3D12_TripleBuffered_FlipChainZeroCopy_RoundTripAndFenceRecycle()
+    {
+        using var img = new GraphicsSurfaceImage(GraphicsSurfacePresentMode.FlipChainZeroCopy);
+        using var producer = D3D12Producer.CreateForAdapter(img.AdapterLuid);
+
+        using SafeHandle producerFenceHandle = producer.CreateProducerFenceSharedHandle();
+        img.SetProducerFenceHandle(producerFenceHandle);
+
+        using SafeHandle releaseFenceHandle = img.DuplicateReleaseFenceHandle();
+        producer.OpenReleaseFence(releaseFenceHandle);
+
+        const int W = 64;
+        const int H = 64;
+
+        // Intentionally leave SampleCount=0 and DpiX/Y=0 to verify normalization (1, 96.0).
+        var rawDesc = new GraphicsSurfaceDescriptor
+        {
+            PixelWidth = W,
+            PixelHeight = H,
+            Format = GraphicsSurfaceFormat.B8G8R8A8_UNorm,
+            AlphaMode = GraphicsSurfaceAlphaMode.Premultiplied,
+        };
+
+        var textures = new IntPtr[3];
+        var slots = new GraphicsSurfaceSlot[3];
+        try
+        {
+            for (int i = 0; i < 3; i++)
+            {
+                textures[i] = producer.CreateSharedTexture2D(W, H, (uint)GraphicsSurfaceFormat.B8G8R8A8_UNorm, sampleCount: 1);
+                using SafeHandle texHandle = producer.CreateSharedHandle(textures[i]);
+                slots[i] = img.RegisterSurfaceHandle(texHandle, in rawDesc);
+                Assert.Equal(i, slots[i].SlotIndex);
+                Assert.Equal(1, slots[i].Descriptor.SampleCount);
+                Assert.Equal(96.0, slots[i].Descriptor.DpiX);
+                Assert.Equal(96.0, slots[i].Descriptor.DpiY);
+                Assert.Equal(0UL, slots[i].LastReleaseFenceValue);
+            }
+
+            Assert.Equal(W, img.PixelWidth);
+            Assert.Equal(H, img.PixelHeight);
+
+            // Frame 1: Red into slot 0
+            ulong prod1 = producer.ClearAndSignal(textures[0], 1f, 0f, 0f, 1f);
+            ulong rel1 = img.Present(slots[0], prod1);
+            Assert.Equal(0UL, rel1); // First frame supersedes no prior slot
+            Assert.Equal(ulong.MaxValue, slots[0].LastReleaseFenceValue);
+
+            BitmapSource? snap1 = img.CopyBackBuffer();
+            Assert.NotNull(snap1);
+            AssertPixelApprox(snap1!, 32, 32, expectedB: 0, expectedG: 0, expectedR: 255, expectedA: 255);
+
+            // Frame 2: Green into slot 1 -> supersedes slot 0
+            GraphicsSurfaceSlot? acquired = img.TryAcquireAvailableSlot();
+            Assert.NotNull(acquired);
+            Assert.NotSame(slots[0], acquired); // Active zero-copy slot 0 must stay pinned
+
+            ulong prod2 = producer.ClearAndSignal(textures[1], 0f, 1f, 0f, 1f);
+            ulong rel2 = img.Present(slots[1], prod2);
+            Assert.True(rel2 > 0);
+            Assert.Equal(rel2, slots[0].LastReleaseFenceValue);
+            Assert.Equal(ulong.MaxValue, slots[1].LastReleaseFenceValue);
+
+            BitmapSource? snap2 = img.CopyBackBuffer();
+            Assert.NotNull(snap2);
+            AssertPixelApprox(snap2!, 32, 32, expectedB: 0, expectedG: 255, expectedR: 0, expectedA: 255);
+
+            // Wait on ReleaseFence for slot 0 to retire and become reusable
+            producer.WaitReleaseFence(rel2);
+            Assert.True(img.GetCompletedReleaseFenceValue() >= rel2);
+
+            // Frame 3: Blue into slot 2 -> supersedes slot 1
+            ulong prod3 = producer.ClearAndSignal(textures[2], 0f, 0f, 1f, 1f);
+            ulong rel3 = img.Present(slots[2], prod3);
+            Assert.True(rel3 > rel2);
+            Assert.Equal(rel3, slots[1].LastReleaseFenceValue);
+
+            BitmapSource? snap3 = img.CopyBackBuffer();
+            Assert.NotNull(snap3);
+            AssertPixelApprox(snap3!, 32, 32, expectedB: 255, expectedG: 0, expectedR: 0, expectedA: 255);
+
+            producer.WaitReleaseFence(rel3);
+            Assert.True(img.GetCompletedReleaseFenceValue() >= rel3);
+
+            // Both slot 0 and slot 1 should be acquirable now; slot 2 remains pinned.
+            var avail1 = img.TryAcquireAvailableSlot();
+            var avail2 = img.TryAcquireAvailableSlot();
+            Assert.NotNull(avail1);
+            Assert.NotNull(avail2);
+            Assert.NotSame(slots[2], avail1);
+            Assert.NotSame(slots[2], avail2);
+        }
+        finally
+        {
+            for (int i = 0; i < 3; i++)
+            {
+                slots[i]?.Dispose();
+                NativeInterop.ReleaseCom(textures[i]);
+            }
+        }
+    }
+
+    [StaFact]
+    public void D3D12_SameDevice_RegisterDirect3D12Resource_RoundTrip()
+    {
+        using var img = new GraphicsSurfaceImage(GraphicsSurfacePresentMode.FlipChainZeroCopy);
+        IntPtr wpfDevice = NativeInterop.GetWpfD3D12Device();
+        Assert.NotEqual(IntPtr.Zero, wpfDevice);
+
+        try
+        {
+            using var producer = D3D12Producer.WrapExistingDevice(wpfDevice);
+            using SafeHandle prodFence = producer.CreateProducerFenceSharedHandle();
+            img.SetProducerFenceHandle(prodFence);
+
+            const int W = 48;
+            const int H = 48;
+            IntPtr tex = producer.CreateTexture2D(W, H, (uint)GraphicsSurfaceFormat.B8G8R8A8_UNorm, sampleCount: 1, shared: false);
+            try
+            {
+                var desc = new GraphicsSurfaceDescriptor
+                {
+                    PixelWidth = W,
+                    PixelHeight = H,
+                    Format = GraphicsSurfaceFormat.B8G8R8A8_UNorm,
+                    AlphaMode = GraphicsSurfaceAlphaMode.Premultiplied,
+                    SampleCount = 1,
+                    DpiX = 144.0,
+                    DpiY = 144.0,
+                };
+
+                using GraphicsSurfaceSlot slot = img.RegisterDirect3D12Resource(tex, in desc);
+                Assert.Equal(144.0, slot.Descriptor.DpiX);
+                Assert.Equal(W * 96.0 / 144.0, img.Width, precision: 3);
+
+                ulong fenceVal = producer.ClearAndSignal(tex, 0.25f, 0.5f, 1.0f, 1.0f);
+                img.Present(slot, fenceVal);
+
+                BitmapSource? snap = img.CopyBackBuffer();
+                Assert.NotNull(snap);
+                AssertPixelApprox(snap!, 24, 24, expectedB: 255, expectedG: 128, expectedR: 64, expectedA: 255, tolerance: 2);
+            }
+            finally
+            {
+                NativeInterop.ReleaseCom(tex);
+            }
+        }
+        finally
+        {
+            NativeInterop.ReleaseCom(wpfDevice);
+        }
+    }
+
+    [StaFact]
+    public void D3D12_CopyDirtyRects_PreservesUntouchedRegion()
+    {
+        using var img = new GraphicsSurfaceImage(GraphicsSurfacePresentMode.CopyDirtyRects);
+        using var producer = D3D12Producer.CreateForAdapter(img.AdapterLuid);
+
+        using SafeHandle prodFence = producer.CreateProducerFenceSharedHandle();
+        img.SetProducerFenceHandle(prodFence);
+        using SafeHandle relFence = img.DuplicateReleaseFenceHandle();
+        producer.OpenReleaseFence(relFence);
+
+        const int W = 64;
+        const int H = 64;
+        IntPtr tex = producer.CreateSharedTexture2D(W, H, (uint)GraphicsSurfaceFormat.B8G8R8A8_UNorm, sampleCount: 1);
+        try
+        {
+            using SafeHandle texHandle = producer.CreateSharedHandle(tex);
+            var desc = new GraphicsSurfaceDescriptor
+            {
+                PixelWidth = W,
+                PixelHeight = H,
+                Format = GraphicsSurfaceFormat.B8G8R8A8_UNorm,
+                AlphaMode = GraphicsSurfaceAlphaMode.Premultiplied,
+            };
+
+            using GraphicsSurfaceSlot slot = img.RegisterSurfaceHandle(texHandle, in desc);
+
+            // Present full solid Red first
+            ulong f1 = producer.ClearAndSignal(tex, 1f, 0f, 0f, 1f);
+            ulong r1 = img.Present(slot, f1);
+            Assert.True(r1 > 0);
+            BitmapSource? snap1 = img.CopyBackBuffer();
+            Assert.NotNull(snap1);
+            AssertPixelApprox(snap1!, 4, 4, expectedB: 0, expectedG: 0, expectedR: 255, expectedA: 255);
+            producer.WaitReleaseFence(r1);
+
+            // Clear entire source texture to Green, but pass only dirty rect [16,16,32,32]
+            ulong f2 = producer.ClearAndSignal(tex, 0f, 1f, 0f, 1f);
+            ReadOnlySpan<Int32Rect> dirty = stackalloc Int32Rect[] { new Int32Rect(16, 16, 32, 32) };
+            ulong r2 = img.Present(slot, f2, dirty);
+            Assert.True(r2 > r1);
+
+            BitmapSource? snap2 = img.CopyBackBuffer();
+            Assert.NotNull(snap2);
+            // Inside dirty rect -> Green; outside dirty rect -> preserved Red!
+            AssertPixelApprox(snap2!, 24, 24, expectedB: 0, expectedG: 255, expectedR: 0, expectedA: 255);
+            AssertPixelApprox(snap2!, 4, 4, expectedB: 0, expectedG: 0, expectedR: 255, expectedA: 255);
+            AssertPixelApprox(snap2!, 60, 60, expectedB: 0, expectedG: 0, expectedR: 255, expectedA: 255);
+        }
+        finally
+        {
+            NativeInterop.ReleaseCom(tex);
+        }
+    }
+
+    [StaFact]
+    public void D3D12_Msaa4x_AutoResolvesToCrispPixels()
+    {
+        using var img = new GraphicsSurfaceImage(GraphicsSurfacePresentMode.FlipChainZeroCopy);
+        using var producer = D3D12Producer.CreateForAdapter(img.AdapterLuid);
+
+        using SafeHandle prodFence = producer.CreateProducerFenceSharedHandle();
+        img.SetProducerFenceHandle(prodFence);
+        using SafeHandle relFence = img.DuplicateReleaseFenceHandle();
+        producer.OpenReleaseFence(relFence);
+
+        const int W = 64;
+        const int H = 64;
+        IntPtr msaaTex = producer.CreateSharedTexture2D(W, H, (uint)GraphicsSurfaceFormat.B8G8R8A8_UNorm, sampleCount: 4);
+        try
+        {
+            using SafeHandle texHandle = producer.CreateSharedHandle(msaaTex);
+            var desc = new GraphicsSurfaceDescriptor
+            {
+                PixelWidth = W,
+                PixelHeight = H,
+                Format = GraphicsSurfaceFormat.B8G8R8A8_UNorm,
+                AlphaMode = GraphicsSurfaceAlphaMode.Premultiplied,
+                SampleCount = 4,
+            };
+
+            using GraphicsSurfaceSlot slot = img.RegisterSurfaceHandle(texHandle, in desc);
+            Assert.Equal(4, slot.Descriptor.SampleCount);
+
+            // CornflowerBlue: R=100, G=149, B=237, A=255
+            ulong f1 = producer.ClearAndSignal(msaaTex, 100f / 255f, 149f / 255f, 237f / 255f, 1f, sampleCount: 4);
+            ulong r1 = img.Present(slot, f1);
+            Assert.True(r1 > 0); // MSAA resolves into internal copy and signals release fence immediately
+
+            BitmapSource? snap = img.CopyBackBuffer();
+            Assert.NotNull(snap);
+            AssertPixelApprox(snap!, 32, 32, expectedB: 237, expectedG: 149, expectedR: 100, expectedA: 255, tolerance: 2);
+
+            producer.WaitReleaseFence(r1);
+            Assert.True(img.GetCompletedReleaseFenceValue() >= r1);
+        }
+        finally
+        {
+            NativeInterop.ReleaseCom(msaaTex);
+        }
+    }
+
+    [StaFact]
+    public void D3D12_AlphaModeStraight_PremultipliesOnGpu_AndPreservesDirtyRects()
+    {
+        using var img = new GraphicsSurfaceImage(GraphicsSurfacePresentMode.FlipChainZeroCopy);
+        using var producer = D3D12Producer.CreateForAdapter(img.AdapterLuid);
+
+        using SafeHandle prodFence = producer.CreateProducerFenceSharedHandle();
+        img.SetProducerFenceHandle(prodFence);
+        using SafeHandle relFence = img.DuplicateReleaseFenceHandle();
+        producer.OpenReleaseFence(relFence);
+
+        const int W = 64;
+        const int H = 64;
+        IntPtr tex = producer.CreateSharedTexture2D(W, H, (uint)GraphicsSurfaceFormat.B8G8R8A8_UNorm, sampleCount: 1);
+        try
+        {
+            using SafeHandle texHandle = producer.CreateSharedHandle(tex);
+            var desc = new GraphicsSurfaceDescriptor
+            {
+                PixelWidth = W,
+                PixelHeight = H,
+                Format = GraphicsSurfaceFormat.B8G8R8A8_UNorm,
+                AlphaMode = GraphicsSurfaceAlphaMode.Straight,
+            };
+
+            using GraphicsSurfaceSlot slot = img.RegisterSurfaceHandle(texHandle, in desc);
+
+            // Straight RGBA (1.0, 0.5, 0.0, 0.5) -> Premultiplied BGRA (0, 64, 128, 128)
+            ulong f1 = producer.ClearAndSignal(tex, 1.0f, 0.5f, 0.0f, 0.5f);
+            ulong r1 = img.Present(slot, f1);
+            Assert.True(r1 > 0);
+
+            BitmapSource? snap1 = img.CopyBackBuffer();
+            Assert.NotNull(snap1);
+            AssertPixelApprox(snap1!, 32, 32, expectedB: 0, expectedG: 64, expectedR: 128, expectedA: 128, tolerance: 3);
+            producer.WaitReleaseFence(r1);
+
+            // Partial dirty rect update with Straight RGBA (0.0, 1.0, 0.5, 0.5) -> Premultiplied BGRA (64, 128, 0, 128)
+            ulong f2 = producer.ClearAndSignal(tex, 0.0f, 1.0f, 0.5f, 0.5f);
+            ReadOnlySpan<Int32Rect> dirty = stackalloc Int32Rect[] { new Int32Rect(16, 16, 32, 32) };
+            ulong r2 = img.Present(slot, f2, dirty);
+
+            BitmapSource? snap2 = img.CopyBackBuffer();
+            Assert.NotNull(snap2);
+            AssertPixelApprox(snap2!, 24, 24, expectedB: 64, expectedG: 128, expectedR: 0, expectedA: 128, tolerance: 3);
+            AssertPixelApprox(snap2!, 4, 4, expectedB: 0, expectedG: 64, expectedR: 128, expectedA: 128, tolerance: 3);
+        }
+        finally
+        {
+            NativeInterop.ReleaseCom(tex);
+        }
+    }
+
+    [StaFact]
+    public void D3D12_RenderTargetBitmap_CompositesGraphicsSurfaceImage()
+    {
+        using var img = new GraphicsSurfaceImage(GraphicsSurfacePresentMode.FlipChainZeroCopy);
+        using var producer = D3D12Producer.CreateForAdapter(img.AdapterLuid);
+
+        using SafeHandle prodFence = producer.CreateProducerFenceSharedHandle();
+        img.SetProducerFenceHandle(prodFence);
+
+        const int W = 64;
+        const int H = 64;
+        IntPtr tex = producer.CreateSharedTexture2D(W, H, (uint)GraphicsSurfaceFormat.B8G8R8A8_UNorm, sampleCount: 1);
+        try
+        {
+            using SafeHandle texHandle = producer.CreateSharedHandle(tex);
+            var desc = new GraphicsSurfaceDescriptor
+            {
+                PixelWidth = W,
+                PixelHeight = H,
+                Format = GraphicsSurfaceFormat.B8G8R8A8_UNorm,
+                AlphaMode = GraphicsSurfaceAlphaMode.Premultiplied,
+            };
+
+            using GraphicsSurfaceSlot slot = img.RegisterSurfaceHandle(texHandle, in desc);
+            ulong f1 = producer.ClearAndSignal(tex, 0.0f, 0.75f, 1.0f, 1.0f);
+            img.Present(slot, f1);
+
+            var dv = new DrawingVisual();
+            using (DrawingContext dc = dv.RenderOpen())
+            {
+                dc.DrawRectangle(global::System.Windows.Media.Brushes.Black, null, new Rect(0, 0, 96, 96));
+                dc.DrawImage(img, new Rect(16, 16, 64, 64));
+            }
+
+            var rtb = new RenderTargetBitmap(96, 96, 96, 96, PixelFormats.Pbgra32);
+            rtb.Render(dv);
+
+            // Border pixel is black; center pixel is cyan (B=255, G=191, R=0, A=255)
+            AssertPixelApprox(rtb, 4, 4, expectedB: 0, expectedG: 0, expectedR: 0, expectedA: 255);
+            AssertPixelApprox(rtb, 48, 48, expectedB: 255, expectedG: 191, expectedR: 0, expectedA: 255, tolerance: 3);
+        }
+        finally
+        {
+            NativeInterop.ReleaseCom(tex);
+        }
+    }
+
+    [StaFact]
+    public void D3D12_UnregisterSurface_SignalsReleaseFenceAndRejectsReuse()
+    {
+        using var img = new GraphicsSurfaceImage(GraphicsSurfacePresentMode.FlipChainZeroCopy);
+        using var producer = D3D12Producer.CreateForAdapter(img.AdapterLuid);
+
+        using SafeHandle prodFence = producer.CreateProducerFenceSharedHandle();
+        img.SetProducerFenceHandle(prodFence);
+        using SafeHandle relFence = img.DuplicateReleaseFenceHandle();
+        producer.OpenReleaseFence(relFence);
+
+        IntPtr tex = producer.CreateSharedTexture2D(32, 32, (uint)GraphicsSurfaceFormat.B8G8R8A8_UNorm, sampleCount: 1);
+        try
+        {
+            using SafeHandle texHandle = producer.CreateSharedHandle(tex);
+            var desc = new GraphicsSurfaceDescriptor
+            {
+                PixelWidth = 32,
+                PixelHeight = 32,
+                Format = GraphicsSurfaceFormat.B8G8R8A8_UNorm,
+            };
+
+            GraphicsSurfaceSlot slot = img.RegisterSurfaceHandle(texHandle, in desc);
+            ulong f1 = producer.ClearAndSignal(tex, 1f, 1f, 0f, 1f);
+            img.Present(slot, f1);
+            Assert.Equal(ulong.MaxValue, slot.LastReleaseFenceValue);
+
+            img.UnregisterSurface(slot);
+            Assert.True(slot.IsDisposed);
+            Assert.True(slot.LastReleaseFenceValue is > 0 and < ulong.MaxValue);
+
+            producer.WaitReleaseFence(slot.LastReleaseFenceValue);
+            Assert.True(img.GetCompletedReleaseFenceValue() >= slot.LastReleaseFenceValue);
+
+            // Re-unregistering is a no-op; presenting a disposed slot throws ArgumentException.
+            img.UnregisterSurface(slot);
+            Assert.Throws<ArgumentException>(() => img.Present(slot, f1 + 1));
+        }
+        finally
+        {
+            NativeInterop.ReleaseCom(tex);
+        }
+    }
+
+    [StaFact]
+    public void D3D11_Producer_SharedTextureAndFence_ZeroCopyRoundTrip()
+    {
+        using var img = new GraphicsSurfaceImage(GraphicsSurfacePresentMode.FlipChainZeroCopy);
+        using var producer = D3D11Producer.CreateForAdapter(img.AdapterLuid);
+
+        using SafeHandle prodFence = producer.CreateProducerFenceSharedHandle();
+        img.SetProducerFenceHandle(prodFence);
+        using SafeHandle relFence = img.DuplicateReleaseFenceHandle();
+        producer.OpenReleaseFence(relFence);
+
+        const int W = 64;
+        const int H = 64;
+        IntPtr tex0 = producer.CreateSharedTexture2D(W, H, (uint)GraphicsSurfaceFormat.B8G8R8A8_UNorm);
+        IntPtr tex1 = producer.CreateSharedTexture2D(W, H, (uint)GraphicsSurfaceFormat.B8G8R8A8_UNorm);
+        try
+        {
+            using SafeHandle h0 = producer.CreateSharedHandle(tex0);
+            using SafeHandle h1 = producer.CreateSharedHandle(tex1);
+            var desc = new GraphicsSurfaceDescriptor
+            {
+                PixelWidth = W,
+                PixelHeight = H,
+                Format = GraphicsSurfaceFormat.B8G8R8A8_UNorm,
+                AlphaMode = GraphicsSurfaceAlphaMode.Premultiplied,
+            };
+
+            using GraphicsSurfaceSlot slot0 = img.RegisterSurfaceHandle(h0, in desc);
+            using GraphicsSurfaceSlot slot1 = img.RegisterSurfaceHandle(h1, in desc);
+
+            // Magenta via D3D11
+            ulong f1 = producer.ClearAndSignal(tex0, 1.0f, 0.0f, 1.0f, 1.0f);
+            img.Present(slot0, f1);
+
+            BitmapSource? snap1 = img.CopyBackBuffer();
+            Assert.NotNull(snap1);
+            AssertPixelApprox(snap1!, 32, 32, expectedB: 255, expectedG: 0, expectedR: 255, expectedA: 255);
+
+            // Supersede with Yellow via D3D11 and confirm ReleaseFence fires on D3D11 side
+            ulong f2 = producer.ClearAndSignal(tex1, 1.0f, 1.0f, 0.0f, 1.0f);
+            ulong rel = img.Present(slot1, f2);
+            Assert.True(rel > 0);
+
+            BitmapSource? snap2 = img.CopyBackBuffer();
+            Assert.NotNull(snap2);
+            AssertPixelApprox(snap2!, 32, 32, expectedB: 0, expectedG: 255, expectedR: 255, expectedA: 255);
+
+            producer.WaitReleaseFence(rel);
+            Assert.True(img.GetCompletedReleaseFenceValue() >= rel);
+        }
+        finally
+        {
+            NativeInterop.ReleaseCom(tex0);
+            NativeInterop.ReleaseCom(tex1);
+        }
+    }
+
+    [StaTheory]
+    [InlineData(GraphicsSurfaceFormat.B8G8R8A8_UNorm)]
+    [InlineData(GraphicsSurfaceFormat.B8G8R8A8_UNorm_SRgb)]
+    [InlineData(GraphicsSurfaceFormat.R8G8B8A8_UNorm)]
+    [InlineData(GraphicsSurfaceFormat.R10G10B10A2_UNorm)]
+    [InlineData(GraphicsSurfaceFormat.R16G16B16A16_Float)]
+    public void D3D12_AllSupportedPixelFormats_RoundTripAndComposite(GraphicsSurfaceFormat format)
+    {
+        using var img = new GraphicsSurfaceImage(GraphicsSurfacePresentMode.FlipChainZeroCopy);
+        using var producer = D3D12Producer.CreateForAdapter(img.AdapterLuid);
+
+        using SafeHandle prodFence = producer.CreateProducerFenceSharedHandle();
+        img.SetProducerFenceHandle(prodFence);
+        using SafeHandle relFence = img.DuplicateReleaseFenceHandle();
+        producer.OpenReleaseFence(relFence);
+
+        const int W = 64;
+        const int H = 64;
+        IntPtr tex = producer.CreateSharedTexture2D(W, H, (uint)format, sampleCount: 1);
+        try
+        {
+            using SafeHandle texHandle = producer.CreateSharedHandle(tex);
+            var desc = new GraphicsSurfaceDescriptor
+            {
+                PixelWidth = W,
+                PixelHeight = H,
+                Format = format,
+                AlphaMode = GraphicsSurfaceAlphaMode.Premultiplied,
+            };
+
+            using GraphicsSurfaceSlot slot = img.RegisterSurfaceHandle(texHandle, in desc);
+
+            // Pure Orange-Red using 0.0 / 1.0 channels so linear and sRGB encode identically: R=255, G=0, B=255, A=255 (Magenta)
+            ulong f1 = producer.ClearAndSignal(tex, 1.0f, 0.0f, 1.0f, 1.0f);
+            img.Present(slot, f1);
+
+            BitmapSource? snap = img.CopyBackBuffer();
+            Assert.NotNull(snap);
+            AssertPixelApprox(snap!, 32, 32, expectedB: 255, expectedG: 0, expectedR: 255, expectedA: 255, tolerance: 2);
+
+            // Also verify Direct2D GPU composition through RenderTargetBitmap for every format
+            var dv = new DrawingVisual();
+            using (DrawingContext dc = dv.RenderOpen())
+            {
+                dc.DrawImage(img, new Rect(0, 0, W, H));
+            }
+            var rtb = new RenderTargetBitmap(W, H, 96, 96, PixelFormats.Pbgra32);
+            rtb.Render(dv);
+            AssertPixelApprox(rtb, 32, 32, expectedB: 255, expectedG: 0, expectedR: 255, expectedA: 255, tolerance: 3);
+        }
+        finally
+        {
+            NativeInterop.ReleaseCom(tex);
+        }
+    }
+
+    [StaFact]
+    public void D3D12_AlphaModeIgnore_ForcesOpaqueAlpha()
+    {
+        using var img = new GraphicsSurfaceImage(GraphicsSurfacePresentMode.FlipChainZeroCopy);
+        using var producer = D3D12Producer.CreateForAdapter(img.AdapterLuid);
+
+        using SafeHandle prodFence = producer.CreateProducerFenceSharedHandle();
+        img.SetProducerFenceHandle(prodFence);
+
+        const int W = 64;
+        const int H = 64;
+        IntPtr tex = producer.CreateSharedTexture2D(W, H, (uint)GraphicsSurfaceFormat.B8G8R8A8_UNorm, sampleCount: 1);
+        try
+        {
+            using SafeHandle texHandle = producer.CreateSharedHandle(tex);
+            var desc = new GraphicsSurfaceDescriptor
+            {
+                PixelWidth = W,
+                PixelHeight = H,
+                Format = GraphicsSurfaceFormat.B8G8R8A8_UNorm,
+                AlphaMode = GraphicsSurfaceAlphaMode.Ignore,
+            };
+
+            using GraphicsSurfaceSlot slot = img.RegisterSurfaceHandle(texHandle, in desc);
+            ulong f1 = producer.ClearAndSignal(tex, 0.25f, 0.75f, 0.5f, 0.1f);
+            img.Present(slot, f1);
+
+            BitmapSource? snap = img.CopyBackBuffer();
+            Assert.NotNull(snap);
+            AssertPixelApprox(snap!, 32, 32, expectedB: 128, expectedG: 191, expectedR: 64, expectedA: 255, tolerance: 2);
+        }
+        finally
+        {
+            NativeInterop.ReleaseCom(tex);
+        }
+    }
+
+    [StaFact]
+    public void D3D12_DebugLayer_ZeroErrorsOrCorruptionsOnWpfDevice()
+    {
+        using var img = new GraphicsSurfaceImage(GraphicsSurfacePresentMode.FlipChainZeroCopy);
+        IntPtr wpfDevice = NativeInterop.GetWpfD3D12Device();
+        try
+        {
+            var errors = NativeInterop.DrainD3D12InfoQueueErrors(wpfDevice);
+            Assert.Empty(errors);
+        }
+        finally
+        {
+            NativeInterop.ReleaseCom(wpfDevice);
+        }
+    }
+
+    private static void AssertPixelApprox(
+        BitmapSource bmp,
+        int x,
+        int y,
+        byte expectedB,
+        byte expectedG,
+        byte expectedR,
+        byte expectedA,
+        int tolerance = 1)
+    {
+        var pixel = new byte[4];
+        bmp.CopyPixels(new Int32Rect(x, y, 1, 1), pixel, 4, 0);
+        Assert.InRange(Math.Abs(pixel[0] - expectedB), 0, tolerance);
+        Assert.InRange(Math.Abs(pixel[1] - expectedG), 0, tolerance);
+        Assert.InRange(Math.Abs(pixel[2] - expectedR), 0, tolerance);
+        Assert.InRange(Math.Abs(pixel[3] - expectedA), 0, tolerance);
+    }
+
+    // =========================================================================
+    // Minimal raw COM D3D12 / D3D11.4 producer helpers (zero external packages)
+    // =========================================================================
+
+    private static class NativeInterop
+    {
+        public static readonly Guid s_iidIDXGIFactory4 = new("1bc6ea02-ef36-464f-bf0c-21ca39e5168a");
+        public static readonly Guid s_iidIDXGIAdapter1 = new("29038f61-3839-4626-91fd-086879011a05");
+        public static readonly Guid s_iidIDXGIResource1 = new("30961379-4609-4a41-998e-54fe567ee0c1");
+        public static readonly Guid s_iidID3D12Device = new("189819f1-1db6-4b57-be54-1821339b85f7");
+        public static readonly Guid s_iidID3D12InfoQueue = new("0742a90b-c387-483f-b946-30a7e4e61458");
+        public static readonly Guid s_iidID3D12CommandQueue = new("0ec870a6-5d7e-4c22-8cfc-5baae07616ed");
+        public static readonly Guid s_iidID3D12CommandAllocator = new("6102dee4-af59-4b09-b999-b44d73f09b24");
+        public static readonly Guid s_iidID3D12GraphicsCommandList = new("5b160d0f-ac1b-4185-8ba8-b3ae42a5a455");
+        public static readonly Guid s_iidID3D12Resource = new("696442be-a72e-4059-bc79-5b5c98040fad");
+        public static readonly Guid s_iidID3D12Fence = new("0a753dcf-c4d8-4b91-adf6-be5a60d95a76");
+        public static readonly Guid s_iidID3D12DescriptorHeap = new("8efb471d-616c-4f49-90f7-127bb763fa51");
+        public static readonly Guid s_iidID3D11Device5 = new("8ffde202-a0e7-45df-9e01-e837801b5ea0");
+        public static readonly Guid s_iidID3D11DeviceContext4 = new("917600da-f58c-4c33-98d8-3e15b390fa24");
+        public static readonly Guid s_iidID3D11Fence = new("affde9d1-1df7-4bb7-8a34-0f46251dab80");
+
+        public const uint GENERIC_ALL = 0x10000000;
+        public const uint D3D_FEATURE_LEVEL_11_0 = 0xb000;
+        public const uint D3D_DRIVER_TYPE_UNKNOWN = 0;
+
+        [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+        public static extern bool CloseHandle(IntPtr hObject);
+
+        [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+        public static extern IntPtr CreateEventW(IntPtr lpEventAttributes, bool bManualReset, bool bInitialState, IntPtr lpName);
+
+        [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+        public static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+        [DllImport("dxgi.dll", ExactSpelling = true)]
+        public static extern int CreateDXGIFactory1(ref Guid riid, out IntPtr ppFactory);
+
+        [DllImport("d3d12.dll", ExactSpelling = true)]
+        public static extern int D3D12CreateDevice(IntPtr pAdapter, uint MinimumFeatureLevel, ref Guid riid, out IntPtr ppDevice);
+
+        [DllImport("d3d11.dll", ExactSpelling = true)]
+        public static extern int D3D11CreateDevice(
+            IntPtr pAdapter,
+            uint DriverType,
+            IntPtr Software,
+            uint Flags,
+            uint* pFeatureLevels,
+            uint FeatureLevels,
+            uint SDKVersion,
+            out IntPtr ppDevice,
+            out uint pFeatureLevel,
+            out IntPtr ppImmediateContext);
+
+        [DllImport("wpfgfx_cor3.dll", EntryPoint = "GraphicsSurfaceImage_GetNativeDevice", ExactSpelling = true)]
+        private static extern int GraphicsSurfaceImage_GetNativeDevice(IntPtr pSurfaceSet, out IntPtr ppD3D12Device);
+
+        public static IntPtr GetWpfD3D12Device()
+        {
+            CheckHr(GraphicsSurfaceImage_GetNativeDevice(IntPtr.Zero, out IntPtr dev), nameof(GraphicsSurfaceImage_GetNativeDevice));
+            return dev;
+        }
+
+        public static List<string> DrainD3D12InfoQueueErrors(IntPtr d3d12Device)
+        {
+            var result = new List<string>();
+            if (d3d12Device == IntPtr.Zero)
+            {
+                return result;
+            }
+
+            var vtbl = *(void***)d3d12Device;
+            Guid iid = s_iidID3D12InfoQueue;
+            IntPtr infoQueue = IntPtr.Zero;
+            int hr = ((delegate* unmanaged[Stdcall]<IntPtr, Guid*, IntPtr*, int>)vtbl[0])(d3d12Device, &iid, &infoQueue);
+            if (hr < 0 || infoQueue == IntPtr.Zero)
+            {
+                // Debug layer not enabled on this run
+                return result;
+            }
+
+            try
+            {
+                var qVtbl = *(void***)infoQueue;
+                ulong count = ((delegate* unmanaged[Stdcall]<IntPtr, ulong>)qVtbl[8])(infoQueue);
+                for (ulong i = 0; i < count; i++)
+                {
+                    nuint byteLen = 0;
+                    ((delegate* unmanaged[Stdcall]<IntPtr, ulong, IntPtr, nuint*, int>)qVtbl[5])(infoQueue, i, IntPtr.Zero, &byteLen);
+                    if (byteLen < 32)
+                    {
+                        continue;
+                    }
+
+                    IntPtr buf = Marshal.AllocHGlobal((int)byteLen);
+                    try
+                    {
+                        if (((delegate* unmanaged[Stdcall]<IntPtr, ulong, IntPtr, nuint*, int>)qVtbl[5])(infoQueue, i, buf, &byteLen) >= 0)
+                        {
+                            int severity = Marshal.ReadInt32(buf, 4);
+                            int id = Marshal.ReadInt32(buf, 8);
+                            if (severity <= 1) // CORRUPTION (0) or ERROR (1)
+                            {
+                                IntPtr descPtr = Marshal.ReadIntPtr(buf, 16);
+                                string msg = descPtr != IntPtr.Zero ? (Marshal.PtrToStringAnsi(descPtr) ?? string.Empty) : string.Empty;
+                                result.Add($"[Severity={severity} ID={id}] {msg}");
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        Marshal.FreeHGlobal(buf);
+                    }
+                }
+            }
+            finally
+            {
+                ReleaseCom(infoQueue);
+            }
+
+            return result;
+        }
+
+        public static IntPtr EnumAdapterByLuid(long luid)
+        {
+            Guid factoryIid = s_iidIDXGIFactory4;
+            CheckHr(CreateDXGIFactory1(ref factoryIid, out IntPtr factory), nameof(CreateDXGIFactory1));
+            try
+            {
+                Guid adapterIid = s_iidIDXGIAdapter1;
+                var vtbl = *(void***)factory;
+                var fn = (delegate* unmanaged[Stdcall]<IntPtr, long, Guid*, IntPtr*, int>)vtbl[26];
+                IntPtr adapter = IntPtr.Zero;
+                CheckHr(fn(factory, luid, &adapterIid, &adapter), "IDXGIFactory4::EnumAdapterByLuid");
+                return adapter;
+            }
+            finally
+            {
+                ReleaseCom(factory);
+            }
+        }
+
+        public static IntPtr QueryInterface(IntPtr unk, Guid iid)
+        {
+            var vtbl = *(void***)unk;
+            var qi = (delegate* unmanaged[Stdcall]<IntPtr, Guid*, IntPtr*, int>)vtbl[0];
+            IntPtr result = IntPtr.Zero;
+            CheckHr(qi(unk, &iid, &result), "IUnknown::QueryInterface");
+            return result;
+        }
+
+        public static void AddRefCom(IntPtr unk)
+        {
+            if (unk != IntPtr.Zero)
+            {
+                var vtbl = *(void***)unk;
+                ((delegate* unmanaged[Stdcall]<IntPtr, uint>)vtbl[1])(unk);
+            }
+        }
+
+        public static void ReleaseCom(IntPtr unk)
+        {
+            if (unk != IntPtr.Zero)
+            {
+                var vtbl = *(void***)unk;
+                ((delegate* unmanaged[Stdcall]<IntPtr, uint>)vtbl[2])(unk);
+            }
+        }
+
+        public static void CheckHr(int hr, string op)
+        {
+            if (hr < 0)
+            {
+                throw new InvalidOperationException($"{op} failed with HRESULT 0x{(uint)hr:X8}");
+            }
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct D3D12_COMMAND_QUEUE_DESC
+    {
+        public int Type;
+        public int Priority;
+        public int Flags;
+        public uint NodeMask;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct D3D12_HEAP_PROPERTIES
+    {
+        public int Type;
+        public int CPUPageProperty;
+        public int MemoryPoolPreference;
+        public uint CreationNodeMask;
+        public uint VisibleNodeMask;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct D3D12_RESOURCE_DESC
+    {
+        public int Dimension;
+        public ulong Alignment;
+        public ulong Width;
+        public uint Height;
+        public ushort DepthOrArraySize;
+        public ushort MipLevels;
+        public uint Format;
+        public uint SampleCount;
+        public uint SampleQuality;
+        public int Layout;
+        public int Flags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct D3D12_DESCRIPTOR_HEAP_DESC
+    {
+        public int Type;
+        public uint NumDescriptors;
+        public int Flags;
+        public uint NodeMask;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct D3D12_RESOURCE_BARRIER
+    {
+        public int Type;
+        public int Flags;
+        public IntPtr pResource;
+        public uint Subresource;
+        public uint StateBefore;
+        public uint StateAfter;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct D3D11_TEXTURE2D_DESC
+    {
+        public uint Width;
+        public uint Height;
+        public uint MipLevels;
+        public uint ArraySize;
+        public uint Format;
+        public uint SampleCount;
+        public uint SampleQuality;
+        public uint Usage;
+        public uint BindFlags;
+        public uint CPUAccessFlags;
+        public uint MiscFlags;
+    }
+
+    private sealed class D3D12Producer : IDisposable
+    {
+        private readonly IntPtr _device;
+        private readonly IntPtr _queue;
+        private readonly IntPtr _allocator;
+        private readonly IntPtr _cmdList;
+        private readonly IntPtr _rtvHeap;
+        private readonly IntPtr _producerFence;
+        private IntPtr _releaseFence;
+        private IntPtr _fenceEvent;
+        private ulong _fenceValue;
+
+        private D3D12Producer(IntPtr device)
+        {
+            _device = device;
+            _fenceEvent = NativeInterop.CreateEventW(IntPtr.Zero, false, false, IntPtr.Zero);
+
+            var devVtbl = *(void***)_device;
+
+            var qDesc = new D3D12_COMMAND_QUEUE_DESC { Type = 0 /* DIRECT */ };
+            Guid qIid = NativeInterop.s_iidID3D12CommandQueue;
+            IntPtr queue = IntPtr.Zero;
+            NativeInterop.CheckHr(
+                ((delegate* unmanaged[Stdcall]<IntPtr, D3D12_COMMAND_QUEUE_DESC*, Guid*, IntPtr*, int>)devVtbl[8])(_device, &qDesc, &qIid, &queue),
+                "CreateCommandQueue");
+            _queue = queue;
+
+            Guid allocIid = NativeInterop.s_iidID3D12CommandAllocator;
+            IntPtr allocator = IntPtr.Zero;
+            NativeInterop.CheckHr(
+                ((delegate* unmanaged[Stdcall]<IntPtr, int, Guid*, IntPtr*, int>)devVtbl[9])(_device, 0, &allocIid, &allocator),
+                "CreateCommandAllocator");
+            _allocator = allocator;
+
+            Guid listIid = NativeInterop.s_iidID3D12GraphicsCommandList;
+            IntPtr cmdList = IntPtr.Zero;
+            NativeInterop.CheckHr(
+                ((delegate* unmanaged[Stdcall]<IntPtr, uint, int, IntPtr, IntPtr, Guid*, IntPtr*, int>)devVtbl[12])(_device, 0, 0, _allocator, IntPtr.Zero, &listIid, &cmdList),
+                "CreateCommandList");
+            _cmdList = cmdList;
+
+            // Close command list initially
+            var listVtbl = *(void***)_cmdList;
+            NativeInterop.CheckHr(((delegate* unmanaged[Stdcall]<IntPtr, int>)listVtbl[9])(_cmdList), "CommandList::Close");
+
+            var heapDesc = new D3D12_DESCRIPTOR_HEAP_DESC { Type = 2 /* RTV */, NumDescriptors = 1 };
+            Guid heapIid = NativeInterop.s_iidID3D12DescriptorHeap;
+            IntPtr rtvHeap = IntPtr.Zero;
+            NativeInterop.CheckHr(
+                ((delegate* unmanaged[Stdcall]<IntPtr, D3D12_DESCRIPTOR_HEAP_DESC*, Guid*, IntPtr*, int>)devVtbl[14])(_device, &heapDesc, &heapIid, &rtvHeap),
+                "CreateDescriptorHeap");
+            _rtvHeap = rtvHeap;
+
+            Guid fenceIid = NativeInterop.s_iidID3D12Fence;
+            IntPtr producerFence = IntPtr.Zero;
+            NativeInterop.CheckHr(
+                ((delegate* unmanaged[Stdcall]<IntPtr, ulong, int, Guid*, IntPtr*, int>)devVtbl[36])(_device, 0, 1 /* D3D12_FENCE_FLAG_SHARED */, &fenceIid, &producerFence),
+                "CreateFence");
+            _producerFence = producerFence;
+        }
+
+        public static D3D12Producer CreateForAdapter(long adapterLuid)
+        {
+            IntPtr adapter = NativeInterop.EnumAdapterByLuid(adapterLuid);
+            try
+            {
+                Guid devIid = NativeInterop.s_iidID3D12Device;
+                NativeInterop.CheckHr(
+                    NativeInterop.D3D12CreateDevice(adapter, NativeInterop.D3D_FEATURE_LEVEL_11_0, ref devIid, out IntPtr device),
+                    nameof(NativeInterop.D3D12CreateDevice));
+                return new D3D12Producer(device);
+            }
+            finally
+            {
+                NativeInterop.ReleaseCom(adapter);
+            }
+        }
+
+        public static D3D12Producer WrapExistingDevice(IntPtr existingDevice)
+        {
+            NativeInterop.AddRefCom(existingDevice);
+            return new D3D12Producer(existingDevice);
+        }
+
+        public SafeHandle CreateProducerFenceSharedHandle() => CreateSharedHandle(_producerFence);
+
+        public SafeHandle CreateSharedHandle(IntPtr d3d12Object)
+        {
+            var devVtbl = *(void***)_device;
+            IntPtr handle = IntPtr.Zero;
+            NativeInterop.CheckHr(
+                ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, uint, IntPtr, IntPtr*, int>)devVtbl[31])(
+                    _device, d3d12Object, IntPtr.Zero, NativeInterop.GENERIC_ALL, IntPtr.Zero, &handle),
+                "ID3D12Device::CreateSharedHandle");
+            return new OwnedNtHandle(handle);
+        }
+
+        public void OpenReleaseFence(SafeHandle releaseFenceHandle)
+        {
+            bool added = false;
+            try
+            {
+                releaseFenceHandle.DangerousAddRef(ref added);
+                var devVtbl = *(void***)_device;
+                Guid fenceIid = NativeInterop.s_iidID3D12Fence;
+                IntPtr releaseFence = IntPtr.Zero;
+                NativeInterop.CheckHr(
+                    ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, Guid*, IntPtr*, int>)devVtbl[32])(
+                        _device, releaseFenceHandle.DangerousGetHandle(), &fenceIid, &releaseFence),
+                    "ID3D12Device::OpenSharedHandle(ReleaseFence)");
+                _releaseFence = releaseFence;
+            }
+            finally
+            {
+                if (added) releaseFenceHandle.DangerousRelease();
+            }
+        }
+
+        public IntPtr CreateSharedTexture2D(uint width, uint height, uint dxgiFormat, uint sampleCount) =>
+            CreateTexture2D(width, height, dxgiFormat, sampleCount, shared: true);
+
+        public IntPtr CreateTexture2D(uint width, uint height, uint dxgiFormat, uint sampleCount, bool shared)
+        {
+            var heapProps = new D3D12_HEAP_PROPERTIES { Type = 1 /* DEFAULT */ };
+            var desc = new D3D12_RESOURCE_DESC
+            {
+                Dimension = 3 /* TEXTURE2D */,
+                Width = width,
+                Height = height,
+                DepthOrArraySize = 1,
+                MipLevels = 1,
+                Format = dxgiFormat,
+                SampleCount = sampleCount,
+                SampleQuality = 0,
+                Layout = 0 /* UNKNOWN */,
+                Flags = 1 /* D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET */,
+            };
+
+            int heapFlags = shared ? 1 /* D3D12_HEAP_FLAG_SHARED */ : 0;
+            Guid resIid = NativeInterop.s_iidID3D12Resource;
+            IntPtr resource = IntPtr.Zero;
+            var devVtbl = *(void***)_device;
+            NativeInterop.CheckHr(
+                ((delegate* unmanaged[Stdcall]<IntPtr, D3D12_HEAP_PROPERTIES*, int, D3D12_RESOURCE_DESC*, uint, IntPtr, Guid*, IntPtr*, int>)devVtbl[27])(
+                    _device, &heapProps, heapFlags, &desc, 0 /* COMMON */, IntPtr.Zero, &resIid, &resource),
+                "ID3D12Device::CreateCommittedResource");
+            return resource;
+        }
+
+        public ulong ClearAndSignal(IntPtr resource, float r, float g, float b, float a, uint sampleCount = 1)
+        {
+            // Wait for our previous command list to finish before resetting allocator
+            WaitFence(_producerFence, _fenceValue);
+
+            var devVtbl = *(void***)_device;
+            var heapVtbl = *(void***)_rtvHeap;
+            nuint rtvCpuHandle = 0;
+            ((delegate* unmanaged[Stdcall]<IntPtr, nuint*, nuint*>)heapVtbl[9])(_rtvHeap, &rtvCpuHandle);
+
+            // Create RTV (null desc works for both 1x and MSAA textures!)
+            ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, nuint, void>)devVtbl[20])(_device, resource, IntPtr.Zero, rtvCpuHandle);
+
+            var allocVtbl = *(void***)_allocator;
+            NativeInterop.CheckHr(((delegate* unmanaged[Stdcall]<IntPtr, int>)allocVtbl[8])(_allocator), "Allocator::Reset");
+
+            var listVtbl = *(void***)_cmdList;
+            NativeInterop.CheckHr(((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, int>)listVtbl[10])(_cmdList, _allocator, IntPtr.Zero), "CommandList::Reset");
+
+            // COMMON (0) -> RENDER_TARGET (4)
+            var toRt = new D3D12_RESOURCE_BARRIER
+            {
+                Type = 0,
+                Flags = 0,
+                pResource = resource,
+                Subresource = 0xFFFFFFFF,
+                StateBefore = 0,
+                StateAfter = 4,
+            };
+            ((delegate* unmanaged[Stdcall]<IntPtr, uint, D3D12_RESOURCE_BARRIER*, void>)listVtbl[26])(_cmdList, 1, &toRt);
+
+            float* color = stackalloc float[4] { r, g, b, a };
+            ((delegate* unmanaged[Stdcall]<IntPtr, nuint, float*, uint, IntPtr, void>)listVtbl[48])(_cmdList, rtvCpuHandle, color, 0, IntPtr.Zero);
+
+            // RENDER_TARGET (4) -> COMMON (0) (required before sharing to WPF)
+            var toCommon = new D3D12_RESOURCE_BARRIER
+            {
+                Type = 0,
+                Flags = 0,
+                pResource = resource,
+                Subresource = 0xFFFFFFFF,
+                StateBefore = 4,
+                StateAfter = 0,
+            };
+            ((delegate* unmanaged[Stdcall]<IntPtr, uint, D3D12_RESOURCE_BARRIER*, void>)listVtbl[26])(_cmdList, 1, &toCommon);
+
+            NativeInterop.CheckHr(((delegate* unmanaged[Stdcall]<IntPtr, int>)listVtbl[9])(_cmdList), "CommandList::Close");
+
+            var qVtbl = *(void***)_queue;
+            IntPtr listPtr = _cmdList;
+            ((delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr*, void>)qVtbl[10])(_queue, 1, &listPtr);
+
+            _fenceValue++;
+            NativeInterop.CheckHr(((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, ulong, int>)qVtbl[14])(_queue, _producerFence, _fenceValue), "CommandQueue::Signal");
+            return _fenceValue;
+        }
+
+        public void WaitReleaseFence(ulong value)
+        {
+            Assert.NotEqual(IntPtr.Zero, _releaseFence);
+            WaitFence(_releaseFence, value);
+        }
+
+        private void WaitFence(IntPtr fence, ulong value)
+        {
+            if (value == 0 || fence == IntPtr.Zero) return;
+            var fVtbl = *(void***)fence;
+            ulong completed = ((delegate* unmanaged[Stdcall]<IntPtr, ulong>)fVtbl[8])(fence);
+            if (completed < value)
+            {
+                NativeInterop.CheckHr(
+                    ((delegate* unmanaged[Stdcall]<IntPtr, ulong, IntPtr, int>)fVtbl[9])(fence, value, _fenceEvent),
+                    "ID3D12Fence::SetEventOnCompletion");
+                uint wait = NativeInterop.WaitForSingleObject(_fenceEvent, 5000);
+                Assert.Equal(0u, wait);
+            }
+        }
+
+        public void Dispose()
+        {
+            WaitFence(_producerFence, _fenceValue);
+            NativeInterop.ReleaseCom(_releaseFence);
+            NativeInterop.ReleaseCom(_producerFence);
+            NativeInterop.ReleaseCom(_rtvHeap);
+            NativeInterop.ReleaseCom(_cmdList);
+            NativeInterop.ReleaseCom(_allocator);
+            NativeInterop.ReleaseCom(_queue);
+            NativeInterop.ReleaseCom(_device);
+            if (_fenceEvent != IntPtr.Zero)
+            {
+                NativeInterop.CloseHandle(_fenceEvent);
+                _fenceEvent = IntPtr.Zero;
+            }
+        }
+    }
+
+    private sealed class D3D11Producer : IDisposable
+    {
+        private readonly IntPtr _device;
+        private readonly IntPtr _device5;
+        private readonly IntPtr _context;
+        private readonly IntPtr _context4;
+        private readonly IntPtr _producerFence;
+        private IntPtr _releaseFence;
+        private ulong _fenceValue;
+
+        private D3D11Producer(IntPtr device, IntPtr context)
+        {
+            _device = device;
+            _context = context;
+            _device5 = NativeInterop.QueryInterface(_device, NativeInterop.s_iidID3D11Device5);
+            _context4 = NativeInterop.QueryInterface(_context, NativeInterop.s_iidID3D11DeviceContext4);
+
+            var dev5Vtbl = *(void***)_device5;
+            Guid fenceIid = NativeInterop.s_iidID3D11Fence;
+            IntPtr producerFence = IntPtr.Zero;
+            NativeInterop.CheckHr(
+                ((delegate* unmanaged[Stdcall]<IntPtr, ulong, uint, Guid*, IntPtr*, int>)dev5Vtbl[68])(
+                    _device5, 0, 2 /* D3D11_FENCE_FLAG_SHARED */, &fenceIid, &producerFence),
+                "ID3D11Device5::CreateFence");
+            _producerFence = producerFence;
+        }
+
+        public static D3D11Producer CreateForAdapter(long adapterLuid)
+        {
+            IntPtr adapter = NativeInterop.EnumAdapterByLuid(adapterLuid);
+            try
+            {
+                uint fl = NativeInterop.D3D_FEATURE_LEVEL_11_0;
+                NativeInterop.CheckHr(
+                    NativeInterop.D3D11CreateDevice(
+                        adapter,
+                        NativeInterop.D3D_DRIVER_TYPE_UNKNOWN,
+                        IntPtr.Zero,
+                        0x20 /* D3D11_CREATE_DEVICE_BGRA_SUPPORT */,
+                        &fl,
+                        1,
+                        7 /* D3D11_SDK_VERSION */,
+                        out IntPtr device,
+                        out _,
+                        out IntPtr context),
+                    nameof(NativeInterop.D3D11CreateDevice));
+                return new D3D11Producer(device, context);
+            }
+            finally
+            {
+                NativeInterop.ReleaseCom(adapter);
+            }
+        }
+
+        public SafeHandle CreateProducerFenceSharedHandle()
+        {
+            var fVtbl = *(void***)_producerFence;
+            IntPtr handle = IntPtr.Zero;
+            NativeInterop.CheckHr(
+                ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, IntPtr, IntPtr*, int>)fVtbl[7])(
+                    _producerFence, IntPtr.Zero, NativeInterop.GENERIC_ALL, IntPtr.Zero, &handle),
+                "ID3D11Fence::CreateSharedHandle");
+            return new OwnedNtHandle(handle);
+        }
+
+        public void OpenReleaseFence(SafeHandle releaseFenceHandle)
+        {
+            bool added = false;
+            try
+            {
+                releaseFenceHandle.DangerousAddRef(ref added);
+                var dev5Vtbl = *(void***)_device5;
+                Guid fenceIid = NativeInterop.s_iidID3D11Fence;
+                IntPtr releaseFence = IntPtr.Zero;
+                NativeInterop.CheckHr(
+                    ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, Guid*, IntPtr*, int>)dev5Vtbl[67])(
+                        _device5, releaseFenceHandle.DangerousGetHandle(), &fenceIid, &releaseFence),
+                    "ID3D11Device5::OpenSharedFence");
+                _releaseFence = releaseFence;
+            }
+            finally
+            {
+                if (added) releaseFenceHandle.DangerousRelease();
+            }
+        }
+
+        public IntPtr CreateSharedTexture2D(uint width, uint height, uint dxgiFormat)
+        {
+            var desc = new D3D11_TEXTURE2D_DESC
+            {
+                Width = width,
+                Height = height,
+                MipLevels = 1,
+                ArraySize = 1,
+                Format = dxgiFormat,
+                SampleCount = 1,
+                SampleQuality = 0,
+                Usage = 0 /* DEFAULT */,
+                BindFlags = 0x20 /* RENDER_TARGET */ | 0x08 /* SHADER_RESOURCE */,
+                CPUAccessFlags = 0,
+                MiscFlags = 0x2 /* SHARED */ | 0x800 /* SHARED_NTHANDLE */,
+            };
+
+            var devVtbl = *(void***)_device;
+            IntPtr tex = IntPtr.Zero;
+            NativeInterop.CheckHr(
+                ((delegate* unmanaged[Stdcall]<IntPtr, D3D11_TEXTURE2D_DESC*, IntPtr, IntPtr*, int>)devVtbl[5])(
+                    _device, &desc, IntPtr.Zero, &tex),
+                "ID3D11Device::CreateTexture2D");
+            return tex;
+        }
+
+        public SafeHandle CreateSharedHandle(IntPtr texture)
+        {
+            IntPtr res1 = NativeInterop.QueryInterface(texture, NativeInterop.s_iidIDXGIResource1);
+            try
+            {
+                var rVtbl = *(void***)res1;
+                IntPtr handle = IntPtr.Zero;
+                NativeInterop.CheckHr(
+                    ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, IntPtr, IntPtr*, int>)rVtbl[13])(
+                        res1, IntPtr.Zero, NativeInterop.GENERIC_ALL, IntPtr.Zero, &handle),
+                    "IDXGIResource1::CreateSharedHandle");
+                return new OwnedNtHandle(handle);
+            }
+            finally
+            {
+                NativeInterop.ReleaseCom(res1);
+            }
+        }
+
+        public ulong ClearAndSignal(IntPtr texture, float r, float g, float b, float a)
+        {
+            var devVtbl = *(void***)_device;
+            IntPtr rtv = IntPtr.Zero;
+            NativeInterop.CheckHr(
+                ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, IntPtr*, int>)devVtbl[9])(_device, texture, IntPtr.Zero, &rtv),
+                "ID3D11Device::CreateRenderTargetView");
+            try
+            {
+                var ctxVtbl = *(void***)_context;
+                float* color = stackalloc float[4] { r, g, b, a };
+                ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, float*, void>)ctxVtbl[50])(_context, rtv, color);
+
+                _fenceValue++;
+                var ctx4Vtbl = *(void***)_context4;
+                NativeInterop.CheckHr(
+                    ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, ulong, int>)ctx4Vtbl[147])(_context4, _producerFence, _fenceValue),
+                    "ID3D11DeviceContext4::Signal");
+
+                ((delegate* unmanaged[Stdcall]<IntPtr, void>)ctxVtbl[111])(_context);
+                return _fenceValue;
+            }
+            finally
+            {
+                NativeInterop.ReleaseCom(rtv);
+            }
+        }
+
+        public void WaitReleaseFence(ulong value)
+        {
+            Assert.NotEqual(IntPtr.Zero, _releaseFence);
+            var fVtbl = *(void***)_releaseFence;
+            var sw = global::System.Diagnostics.Stopwatch.StartNew();
+            while (((delegate* unmanaged[Stdcall]<IntPtr, ulong>)fVtbl[8])(_releaseFence) < value)
+            {
+                Assert.True(sw.ElapsedMilliseconds < 5000, $"Timed out waiting for D3D11 ReleaseFence {value}");
+                global::System.Threading.Thread.Sleep(1);
+            }
+        }
+
+        public void Dispose()
+        {
+            NativeInterop.ReleaseCom(_releaseFence);
+            NativeInterop.ReleaseCom(_producerFence);
+            NativeInterop.ReleaseCom(_context4);
+            NativeInterop.ReleaseCom(_context);
+            NativeInterop.ReleaseCom(_device5);
+            NativeInterop.ReleaseCom(_device);
+        }
+    }
+}

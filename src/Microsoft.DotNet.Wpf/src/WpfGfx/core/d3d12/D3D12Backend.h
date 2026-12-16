@@ -76,4 +76,36 @@ HRESULT D3D12HitTestPathGeometryRelation(
     __out_ecount(1) MilPathsRelation::Enum *pRelation
     );
 
+// Milestone 5: GraphicsSurfaceImage (D3DImage v2) internal composition-thread bridges
+class CD3D12SharedSurfaceSet;
+
+IWGXBitmapSource *GraphicsSurfaceSet_ToBitmapSource(
+    __in_opt CD3D12SharedSurfaceSet *pSurfaceSet
+    );
+
+void GraphicsSurfaceSet_Release(
+    __in_opt CD3D12SharedSurfaceSet *pSurfaceSet
+    );
+
+HRESULT GraphicsSurfaceSet_ProcessPresent(
+    __in_opt CD3D12SharedSurfaceSet *pSurfaceSet,
+    UINT32 slotId,
+    UINT32 prevSlotId,
+    UINT64 producerFenceValue,
+    UINT64 releaseFenceValue,
+    UINT64 presentSequence,
+    __in_ecount_opt(dirtyRectCount) const MilRectL *pDirtyRects,
+    UINT32 dirtyRectCount
+    );
+
+HRESULT GraphicsSurfaceSet_ProcessUnregister(
+    __in_opt CD3D12SharedSurfaceSet *pSurfaceSet,
+    UINT32 slotId,
+    UINT64 releaseFenceValue
+    );
+
+bool GraphicsSurfaceSet_HasContent(
+    __in_opt CD3D12SharedSurfaceSet *pSurfaceSet
+    );
+
 void D3D12ShutdownBackend();

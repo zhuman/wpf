@@ -17,4 +17,19 @@
     <Resource Include="Shaders\InvertTint.ps" />
     <Resource Include="Shaders\WaveDistort.ps" />
   </ItemGroup>
+
+  <!-- Prefer locally built PresentationCore.dll when present so WpfRenderBench tests new APIs (e.g., GraphicsSurfaceImage) -->
+  <PropertyGroup>
+    <LocalPresentationCoreDll>$(MSBuildThisFileDirectory)..\..\..\..\artifacts\bin\PresentationCore\x64\$(Configuration)\net11.0\PresentationCore.dll</LocalPresentationCoreDll>
+  </PropertyGroup>
+  <ItemGroup Condition="Exists('$(LocalPresentationCoreDll)')">
+    <Reference Include="$(LocalPresentationCoreDll)">
+      <Private>true</Private>
+    </Reference>
+  </ItemGroup>
+  <Target Name="RemoveInboxPresentationCore" AfterTargets="ResolveTargetingPackAssets" Condition="Exists('$(LocalPresentationCoreDll)')">
+    <ItemGroup>
+      <Reference Remove="@(Reference)" Condition="'%(Filename)' == 'PresentationCore' and '%(FullPath)' != '$([System.IO.Path]::GetFullPath($(LocalPresentationCoreDll)))'" />
+    </ItemGroup>
+  </Target>
 </Project>

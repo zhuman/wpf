@@ -144,6 +144,7 @@ class CMilSlaveBitmap;
 #include "DropShadowEffect.h"
 
 #include "d3dimage.h"
+#include "graphicssurfaceimage.h"
 
 //
 // Other resources

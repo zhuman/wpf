@@ -62,6 +62,7 @@
     <ClCompile Include="D3D12RenderTargetBase.cpp" />
     <ClCompile Include="D3D12HwndRenderTarget.cpp" />
     <ClCompile Include="D3D12BitmapRenderTarget.cpp" />
+    <ClCompile Include="D3D12SurfaceSharing.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="D3D12ShaderConvBridge.cpp">
@@ -133,6 +134,7 @@
     <ClInclude Include="D3D12RenderTargetBase.h" />
     <ClInclude Include="D3D12HwndRenderTarget.h" />
     <ClInclude Include="D3D12BitmapRenderTarget.h" />
+    <ClInclude Include="D3D12SurfaceSharing.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

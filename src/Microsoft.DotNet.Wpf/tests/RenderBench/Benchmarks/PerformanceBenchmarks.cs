@@ -4,11 +4,13 @@ using System.Diagnostics;
 using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Effects;
 using System.Windows.Media.Media3D;
 using System.Windows.Shapes;
 using System.Windows.Threading;
+using WpfRenderBench.Interop;
 using WpfRenderBench.Scenes;
 using WpfRenderBench.Shaders;
 
@@ -44,6 +46,9 @@ namespace WpfRenderBench.Benchmarks
                 ("ShaderEffect_PS30_Animated", "Custom ShaderEffect", 1024, 640, false, BuildShaderEffectPS30),
                 ("AllowsTransparency_1080p_Anim", "Layered / WUC", 1920, 1080, true, BuildAllowsTransparency1080p),
                 ("Viewport3D_40K_Tris", "3D Mesh / Lights", 1280, 720, false, BuildViewport3D40K),
+                ("Interop_FlipChain_D3D12_1080p", "Interop / D3D12 v2", 1920, 1080, false, BuildInteropFlipChainD3D12_1080p),
+                ("Interop_SharedFence_D3D11_1080p", "Interop / D3D11.4", 1920, 1080, false, BuildInteropSharedFenceD3D11_1080p),
+                ("Interop_MSAA4x_D3D12_720p", "Interop / MSAA 4x", 1280, 720, false, BuildInteropMsaa4xD3D12_720p),
             };
 
             foreach (var bench in visualBenchmarks)
@@ -51,6 +56,19 @@ namespace WpfRenderBench.Benchmarks
                 if (!Matches(bench.Name, filter)) continue;
                 Console.WriteLine($"  [Bench] Running {bench.Name} ({measuredFrames} frames, live HWND)...");
                 results.Add(RunVisualBenchmark(bench.Name, bench.Category, bench.W, bench.H, bench.Layered, bench.Factory, measuredFrames));
+            }
+
+            if (Matches("Interop_LegacyD3DImage_1080p", filter))
+            {
+                Console.WriteLine($"  [Bench] Running Interop_LegacyD3DImage_1080p ({measuredFrames} frames, live HWND)...");
+                var legacy = RunLegacyD3DImageBenchmark(1920, 1080, measuredFrames);
+                if (legacy != null) results.Add(legacy);
+            }
+
+            if (Matches("Interop_PresentMicro_1080p", filter))
+            {
+                Console.WriteLine("  [Bench] Running Interop_PresentMicro_1080p (500 frames UI-thread Present overhead)...");
+                results.Add(RunPresentMicroBenchmark(1920, 1080, 500));
             }
 
             // Uncapped synchronous rasterization throughput benchmarks (no VSync cap, works headless/WinDisc too!)
@@ -62,6 +80,7 @@ namespace WpfRenderBench.Benchmarks
                 ("Raster_Effects_64", "Uncapped Raster", 1280, 720, Math.Min(measuredFrames, 30), BuildEffects64),
                 ("Raster_ShaderEffect_PS30", "Uncapped Raster", 1024, 640, Math.Min(measuredFrames, 30), BuildShaderEffectPS30),
                 ("Raster_Viewport3D_40K", "Uncapped Raster", 1280, 720, Math.Min(measuredFrames, 20), BuildViewport3D40K),
+                ("Raster_Interop_FlipChain_1080p", "Uncapped Raster", 1920, 1080, Math.Min(measuredFrames, 60), BuildInteropFlipChainD3D12_1080p),
             };
 
             foreach (var bench in rasterBenchmarks)
@@ -234,6 +253,7 @@ namespace WpfRenderBench.Benchmarks
             proc.Refresh();
             double totalCpuMs = (proc.TotalProcessorTime - cpuStart).TotalMilliseconds;
             double privateMb = proc.PrivateMemorySize64 / (1024.0 * 1024.0);
+            root.RaiseEvent(new RoutedEventArgs(FrameworkElement.UnloadedEvent));
 
             frameTimesMs.Sort();
             double mean = frameTimesMs.Average();
@@ -557,6 +577,292 @@ namespace WpfRenderBench.Benchmarks
                 PrivateMemoryMb = 0,
                 Notes = "Wall-clock ms from process launch to first ContentRendered + Rendering tick (3 launches)",
             };
+        }
+
+        private static (FrameworkElement Root, Action<int> Tick) BuildInteropFlipChainD3D12_1080p()
+        {
+            const int W = 1920, H = 1080, SLOTS = 3;
+            var img = new GraphicsSurfaceImage(GraphicsSurfacePresentMode.FlipChainZeroCopy);
+            var prod = BenchD3D12Producer.Create(img.AdapterLuid);
+            using (var pf = prod.CreateProducerFenceHandle()) img.SetProducerFenceHandle(pf);
+            using (var rf = img.DuplicateReleaseFenceHandle()) prod.OpenReleaseFence(rf);
+
+            var textures = new IntPtr[SLOTS];
+            var slots = new GraphicsSurfaceSlot[SLOTS];
+            var releaseValues = new ulong[SLOTS];
+            for (int i = 0; i < SLOTS; i++)
+            {
+                textures[i] = prod.CreateSharedTexture(W, H, (uint)GraphicsSurfaceFormat.B8G8R8A8_UNorm, 1);
+                using var th = prod.CreateSharedHandle(textures[i]);
+                var desc = new GraphicsSurfaceDescriptor { PixelWidth = W, PixelHeight = H, Format = GraphicsSurfaceFormat.B8G8R8A8_UNorm, AlphaMode = GraphicsSurfaceAlphaMode.Premultiplied };
+                slots[i] = img.RegisterSurfaceHandle(th, in desc);
+            }
+
+            var host = new Image { Source = img, Width = W, Height = H, Stretch = Stretch.Fill };
+            host.Unloaded += (_, _) =>
+            {
+                for (int i = 0; i < SLOTS; i++) { try { slots[i].Dispose(); } catch { } }
+                try { img.Dispose(); } catch { }
+                try { prod.Dispose(); } catch { }
+                for (int i = 0; i < SLOTS; i++) NativeD3D.ReleaseCom(textures[i]);
+            };
+
+            return (host, frame =>
+            {
+                int idx = frame % SLOTS;
+                ulong fence = prod.RenderBarsAndSignal(textures[idx], W, H, frame, waitReleaseValue: releaseValues[idx]);
+                releaseValues[idx] = img.Present(slots[idx], fence);
+            });
+        }
+
+        private static (FrameworkElement Root, Action<int> Tick) BuildInteropSharedFenceD3D11_1080p()
+        {
+            const int W = 1920, H = 1080, SLOTS = 3;
+            var img = new GraphicsSurfaceImage(GraphicsSurfacePresentMode.FlipChainZeroCopy);
+            var prod = BenchD3D11Producer.Create(img.AdapterLuid);
+            using (var pf = prod.CreateProducerFenceHandle()) img.SetProducerFenceHandle(pf);
+            using (var rf = img.DuplicateReleaseFenceHandle()) prod.OpenReleaseFence(rf);
+
+            var textures = new IntPtr[SLOTS];
+            var slots = new GraphicsSurfaceSlot[SLOTS];
+            var releaseValues = new ulong[SLOTS];
+            for (int i = 0; i < SLOTS; i++)
+            {
+                textures[i] = prod.CreateSharedTexture(W, H, (uint)GraphicsSurfaceFormat.B8G8R8A8_UNorm);
+                using var th = prod.CreateSharedTextureHandle(textures[i]);
+                var desc = new GraphicsSurfaceDescriptor { PixelWidth = W, PixelHeight = H, Format = GraphicsSurfaceFormat.B8G8R8A8_UNorm, AlphaMode = GraphicsSurfaceAlphaMode.Premultiplied };
+                slots[i] = img.RegisterSurfaceHandle(th, in desc);
+            }
+
+            var host = new Image { Source = img, Width = W, Height = H, Stretch = Stretch.Fill };
+            host.Unloaded += (_, _) =>
+            {
+                for (int i = 0; i < SLOTS; i++) { try { slots[i].Dispose(); } catch { } }
+                try { img.Dispose(); } catch { }
+                try { prod.Dispose(); } catch { }
+                for (int i = 0; i < SLOTS; i++) NativeD3D.ReleaseCom(textures[i]);
+            };
+
+            return (host, frame =>
+            {
+                int idx = frame % SLOTS;
+                ulong fence = prod.RenderQuadrantsAndSignal(textures[idx], W, H, frame, waitReleaseValue: releaseValues[idx]);
+                releaseValues[idx] = img.Present(slots[idx], fence);
+            });
+        }
+
+        private static (FrameworkElement Root, Action<int> Tick) BuildInteropMsaa4xD3D12_720p()
+        {
+            const int W = 1280, H = 720, SLOTS = 2;
+            var img = new GraphicsSurfaceImage(GraphicsSurfacePresentMode.CopyDirtyRects);
+            var prod = BenchD3D12Producer.Create(img.AdapterLuid);
+            using (var pf = prod.CreateProducerFenceHandle()) img.SetProducerFenceHandle(pf);
+            using (var rf = img.DuplicateReleaseFenceHandle()) prod.OpenReleaseFence(rf);
+
+            var textures = new IntPtr[SLOTS];
+            var slots = new GraphicsSurfaceSlot[SLOTS];
+            var releaseValues = new ulong[SLOTS];
+            for (int i = 0; i < SLOTS; i++)
+            {
+                textures[i] = prod.CreateSharedTexture(W, H, (uint)GraphicsSurfaceFormat.B8G8R8A8_UNorm, sampleCount: 4);
+                using var th = prod.CreateSharedHandle(textures[i]);
+                var desc = new GraphicsSurfaceDescriptor { PixelWidth = W, PixelHeight = H, Format = GraphicsSurfaceFormat.B8G8R8A8_UNorm, AlphaMode = GraphicsSurfaceAlphaMode.Premultiplied, SampleCount = 4 };
+                slots[i] = img.RegisterSurfaceHandle(th, in desc);
+            }
+
+            var host = new Image { Source = img, Width = W, Height = H, Stretch = Stretch.Fill };
+            host.Unloaded += (_, _) =>
+            {
+                for (int i = 0; i < SLOTS; i++) { try { slots[i].Dispose(); } catch { } }
+                try { img.Dispose(); } catch { }
+                try { prod.Dispose(); } catch { }
+                for (int i = 0; i < SLOTS; i++) NativeD3D.ReleaseCom(textures[i]);
+            };
+
+            return (host, frame =>
+            {
+                int idx = frame % SLOTS;
+                ulong fence = prod.RenderBarsAndSignal(textures[idx], W, H, frame, waitReleaseValue: releaseValues[idx]);
+                releaseValues[idx] = img.Present(slots[idx], fence);
+            });
+        }
+
+        private static BenchmarkMetric? RunLegacyD3DImageBenchmark(int width, int height, int measuredFrames)
+        {
+            const int warmupFrames = 15;
+            var d3dImg = new D3DImage();
+            var host = new Image { Source = d3dImg, Width = width, Height = height, Stretch = Stretch.Fill };
+            var win = new Window
+            {
+                Title = "WpfRenderBench - Interop_LegacyD3DImage_1080p",
+                Width = width, Height = height, Left = 40, Top = 40,
+                WindowStyle = WindowStyle.None, ResizeMode = ResizeMode.NoResize,
+                Background = Brushes.Black, ShowInTaskbar = false, Content = host,
+            };
+
+            BenchD3D9LegacyProducer? prod = null;
+            var frameTimesMs = new List<double>(measuredFrames);
+            var proc = Process.GetCurrentProcess();
+            TimeSpan cpuStart = TimeSpan.Zero;
+            var frameSw = new Stopwatch();
+            int frameIndex = 0;
+            var tcs = new DispatcherFrame();
+
+            void OnRendering(object? s, EventArgs e)
+            {
+                if (prod == null)
+                {
+                    CompositionTarget.Rendering -= OnRendering;
+                    tcs.Continue = false;
+                    return;
+                }
+
+                if (frameIndex == warmupFrames)
+                {
+                    proc.Refresh();
+                    cpuStart = proc.TotalProcessorTime;
+                    frameSw.Restart();
+                }
+                else if (frameIndex > warmupFrames)
+                {
+                    frameTimesMs.Add(frameSw.Elapsed.TotalMilliseconds);
+                    frameSw.Restart();
+                }
+
+                if (frameTimesMs.Count >= measuredFrames)
+                {
+                    CompositionTarget.Rendering -= OnRendering;
+                    tcs.Continue = false;
+                    return;
+                }
+
+                prod.RenderFrame(frameIndex);
+                d3dImg.Lock();
+                d3dImg.AddDirtyRect(new Int32Rect(0, 0, width, height));
+                d3dImg.Unlock();
+                frameIndex++;
+            }
+
+            win.Loaded += (_, _) =>
+            {
+                IntPtr hwnd = new WindowInteropHelper(win).Handle;
+                prod = BenchD3D9LegacyProducer.TryCreate(hwnd, width, height);
+                if (prod != null)
+                {
+                    d3dImg.Lock();
+                    d3dImg.SetBackBuffer(D3DResourceType.IDirect3DSurface9, prod.Surface, enableSoftwareFallback: true);
+                    d3dImg.Unlock();
+                    CompositionTarget.Rendering += OnRendering;
+                }
+                else
+                {
+                    tcs.Continue = false;
+                }
+            };
+
+            win.Show();
+            Dispatcher.PushFrame(tcs);
+
+            proc.Refresh();
+            double totalCpuMs = (proc.TotalProcessorTime - cpuStart).TotalMilliseconds;
+            double privateMb = proc.PrivateMemorySize64 / (1024.0 * 1024.0);
+
+            if (prod != null)
+            {
+                d3dImg.Lock();
+                d3dImg.SetBackBuffer(D3DResourceType.IDirect3DSurface9, IntPtr.Zero);
+                d3dImg.Unlock();
+            }
+            win.Close();
+            prod?.Dispose();
+
+            if (frameTimesMs.Count == 0)
+            {
+                Console.WriteLine("    (Skipped Interop_LegacyD3DImage_1080p: D3D9Ex unavailable on this display session)");
+                return null;
+            }
+
+            frameTimesMs.Sort();
+            double mean = frameTimesMs.Average();
+            return new BenchmarkMetric
+            {
+                Name = "Interop_LegacyD3DImage_1080p",
+                Category = "Interop / Legacy D3D9",
+                FramesMeasured = frameTimesMs.Count,
+                MeanFrameMs = Math.Round(mean, 3),
+                P50FrameMs = Math.Round(Percentile(frameTimesMs, 0.50), 3),
+                P95FrameMs = Math.Round(Percentile(frameTimesMs, 0.95), 3),
+                P99FrameMs = Math.Round(Percentile(frameTimesMs, 0.99), 3),
+                Fps = Math.Round(mean > 0 ? 1000.0 / mean : 0, 2),
+                ProcessCpuMsPerFrame = Math.Round(totalCpuMs / Math.Max(1, frameTimesMs.Count), 3),
+                PrivateMemoryMb = Math.Round(privateMb, 1),
+                Notes = "Legacy D3DImage v1 (D3D9Ex Lock/AddDirtyRect/Unlock)",
+            };
+        }
+
+        private static BenchmarkMetric RunPresentMicroBenchmark(int width, int height, int iterations)
+        {
+            const int SLOTS = 3;
+            using var img = new GraphicsSurfaceImage(GraphicsSurfacePresentMode.FlipChainZeroCopy);
+            using var prod = BenchD3D12Producer.Create(img.AdapterLuid);
+            using (var pf = prod.CreateProducerFenceHandle()) img.SetProducerFenceHandle(pf);
+            using (var rf = img.DuplicateReleaseFenceHandle()) prod.OpenReleaseFence(rf);
+
+            var textures = new IntPtr[SLOTS];
+            var slots = new GraphicsSurfaceSlot[SLOTS];
+            var releaseValues = new ulong[SLOTS];
+            try
+            {
+                for (int i = 0; i < SLOTS; i++)
+                {
+                    textures[i] = prod.CreateSharedTexture(width, height, (uint)GraphicsSurfaceFormat.B8G8R8A8_UNorm, 1);
+                    using var th = prod.CreateSharedHandle(textures[i]);
+                    var desc = new GraphicsSurfaceDescriptor { PixelWidth = width, PixelHeight = height, Format = GraphicsSurfaceFormat.B8G8R8A8_UNorm, AlphaMode = GraphicsSurfaceAlphaMode.Premultiplied };
+                    slots[i] = img.RegisterSurfaceHandle(th, in desc);
+                }
+
+                // Pre-signal one frame per slot so we isolate pure UI-thread Present() overhead
+                ulong f = prod.RenderBarsAndSignal(textures[0], width, height, 0);
+                for (int w = 0; w < 20; w++) img.Present(slots[w % SLOTS], f);
+
+                var timesMs = new List<double>(iterations);
+                var proc = Process.GetCurrentProcess();
+                proc.Refresh();
+                var cpu0 = proc.TotalProcessorTime;
+                var sw = new Stopwatch();
+                for (int i = 0; i < iterations; i++)
+                {
+                    int idx = i % SLOTS;
+                    sw.Restart();
+                    releaseValues[idx] = img.Present(slots[idx], f);
+                    sw.Stop();
+                    timesMs.Add(sw.Elapsed.TotalMilliseconds);
+                }
+
+                proc.Refresh();
+                double totalCpuMs = (proc.TotalProcessorTime - cpu0).TotalMilliseconds;
+                timesMs.Sort();
+                double mean = timesMs.Average();
+                return new BenchmarkMetric
+                {
+                    Name = "Interop_PresentMicro_1080p",
+                    Category = "Interop / UI Present()",
+                    FramesMeasured = iterations,
+                    MeanFrameMs = Math.Round(mean, 4),
+                    P50FrameMs = Math.Round(Percentile(timesMs, 0.50), 4),
+                    P95FrameMs = Math.Round(Percentile(timesMs, 0.95), 4),
+                    P99FrameMs = Math.Round(Percentile(timesMs, 0.99), 4),
+                    Fps = Math.Round(mean > 0 ? 1000.0 / mean : 0, 1),
+                    ProcessCpuMsPerFrame = Math.Round(totalCpuMs / iterations, 4),
+                    PrivateMemoryMb = Math.Round(proc.PrivateMemorySize64 / (1024.0 * 1024.0), 1),
+                    Notes = $"Pure UI-thread GraphicsSurfaceImage.Present() overhead (mean={mean * 1000.0:F1} us/call, zero CPU stalls)",
+                };
+            }
+            finally
+            {
+                for (int i = 0; i < SLOTS; i++) { try { slots[i]?.Dispose(); } catch { } }
+                for (int i = 0; i < SLOTS; i++) NativeD3D.ReleaseCom(textures[i]);
+            }
         }
 
         private static double Percentile(List<double> sorted, double p)

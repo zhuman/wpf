@@ -179,6 +179,9 @@ typedef enum
     /* 0x8b */ MilCmdDrawingGroup                                      = 0x8b,
     /* 0x8c */ MilCmdGuidelineSet                                      = 0x8c,
     /* 0x8d */ MilCmdBitmapCache                                       = 0x8d,
+    /* 0x8e */ MilCmdGraphicsSurfaceImage                              = 0x8e,
+    /* 0x8f */ MilCmdGraphicsSurfaceImagePresent                       = 0x8f,
+    /* 0x90 */ MilCmdGraphicsSurfaceImageUnregister                    = 0x90,
 
 #if DBG
     //
@@ -191,7 +194,7 @@ typedef enum
     // debug/retail and managed/unmanaged code.
     //
 
-    /* 0x8e */ MilCmdValidateStructureOrder                  = 0x8e
+    /* 0x91 */ MilCmdValidateStructureOrder                  = 0x91
 #endif
 } MILCMD;
 

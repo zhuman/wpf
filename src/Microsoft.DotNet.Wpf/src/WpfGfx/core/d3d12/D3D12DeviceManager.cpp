@@ -20,6 +20,7 @@ CD3D12DeviceManager::CD3D12DeviceManager()
     , m_fIsWarp(false)
     , m_backend(WpfRenderBackend::D3D12)
     , m_ulDisplayUniqueness(1)
+    , m_adapterLuid{}
     , m_fenceValue(0)
     , m_hFenceEvent(nullptr)
     , m_wucThreadId(0)
@@ -46,6 +47,20 @@ bool CD3D12DeviceManager::IsInitialized() const
     bool initialized = m_fInitialized;
     LeaveCriticalSection(&m_cs);
     return initialized;
+}
+
+LUID CD3D12DeviceManager::GetAdapterLuid() const
+{
+    EnterCriticalSection(&m_cs);
+    LUID luid = m_adapterLuid;
+    LeaveCriticalSection(&m_cs);
+    return luid;
+}
+
+INT64 CD3D12DeviceManager::GetAdapterLuidInt64() const
+{
+    LUID luid = GetAdapterLuid();
+    return (static_cast<INT64>(luid.HighPart) << 32) | static_cast<UINT32>(luid.LowPart);
 }
 
 HRESULT CD3D12DeviceManager::EnsureInitialized(WpfRenderBackend backend)
@@ -168,6 +183,8 @@ HRESULT CD3D12DeviceManager::InitializeLocked(WpfRenderBackend backend)
 
         m_fIsWarp = true;
     }
+
+    m_adapterLuid = m_spD3D12Device->GetAdapterLuid();
 
     // 3. Create primary DIRECT command queue
     D3D12_COMMAND_QUEUE_DESC queueDesc = {};

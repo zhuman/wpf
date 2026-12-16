@@ -259,6 +259,93 @@ switch (nCmdType)
     }
     break;
 
+    case MilCmdGraphicsSurfaceImage:
+    {
+        #ifdef DEBUG
+        if (cbSize != sizeof(MILCMD_GRAPHICSSURFACEIMAGE))
+        {
+            IFC(WGXERR_UCE_MALFORMEDPACKET);
+        }
+        #endif
+
+        const MILCMD_GRAPHICSSURFACEIMAGE* pCmd =
+            reinterpret_cast<const MILCMD_GRAPHICSSURFACEIMAGE*>(pcvData);
+
+        CMilGraphicsSurfaceImageDuce* pResource =
+            static_cast<CMilGraphicsSurfaceImageDuce*>(pHandleTable->GetResource(
+                pCmd->Handle,
+                TYPE_GRAPHICSSURFACEIMAGE
+                ));
+
+        if (pResource == NULL)
+        {
+            RIP("Invalid resource handle.");
+            IFC(WGXERR_UCE_MALFORMEDPACKET);
+        }
+
+        IFC(pResource->ProcessUpdate(pHandleTable, pCmd));
+    }
+    break;
+
+    case MilCmdGraphicsSurfaceImagePresent:
+    {
+        #ifdef DEBUG
+        if (cbSize < sizeof(MILCMD_GRAPHICSSURFACEIMAGE_PRESENT))
+        {
+            IFC(WGXERR_UCE_MALFORMEDPACKET);
+        }
+        #endif
+
+        const MILCMD_GRAPHICSSURFACEIMAGE_PRESENT* pCmd =
+            reinterpret_cast<const MILCMD_GRAPHICSSURFACEIMAGE_PRESENT*>(pcvData);
+
+        LPCVOID pPayload = reinterpret_cast<LPCVOID>(pCmd + 1);
+        UINT cbPayload = cbSize - sizeof(MILCMD_GRAPHICSSURFACEIMAGE_PRESENT);
+
+        CMilGraphicsSurfaceImageDuce* pResource =
+            static_cast<CMilGraphicsSurfaceImageDuce*>(pHandleTable->GetResource(
+                pCmd->Handle,
+                TYPE_GRAPHICSSURFACEIMAGE
+                ));
+
+        if (pResource == NULL)
+        {
+            RIP("Invalid resource handle.");
+            IFC(WGXERR_UCE_MALFORMEDPACKET);
+        }
+
+        IFC(pResource->ProcessPresent(pHandleTable, pCmd, pPayload, cbPayload));
+    }
+    break;
+
+    case MilCmdGraphicsSurfaceImageUnregister:
+    {
+        #ifdef DEBUG
+        if (cbSize != sizeof(MILCMD_GRAPHICSSURFACEIMAGE_UNREGISTER))
+        {
+            IFC(WGXERR_UCE_MALFORMEDPACKET);
+        }
+        #endif
+
+        const MILCMD_GRAPHICSSURFACEIMAGE_UNREGISTER* pCmd =
+            reinterpret_cast<const MILCMD_GRAPHICSSURFACEIMAGE_UNREGISTER*>(pcvData);
+
+        CMilGraphicsSurfaceImageDuce* pResource =
+            static_cast<CMilGraphicsSurfaceImageDuce*>(pHandleTable->GetResource(
+                pCmd->Handle,
+                TYPE_GRAPHICSSURFACEIMAGE
+                ));
+
+        if (pResource == NULL)
+        {
+            RIP("Invalid resource handle.");
+            IFC(WGXERR_UCE_MALFORMEDPACKET);
+        }
+
+        IFC(pResource->ProcessUnregister(pHandleTable, pCmd));
+    }
+    break;
+
     case MilCmdBitmapSource:
     {
         #ifdef DEBUG

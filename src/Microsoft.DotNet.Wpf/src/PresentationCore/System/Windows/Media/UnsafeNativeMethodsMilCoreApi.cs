@@ -1153,6 +1153,98 @@ namespace MS.Win32.PresentationCore
             [DllImport(DllImport.MilCore, EntryPoint = "InteropDeviceBitmap_GetAsSoftwareBitmap")]
             internal static extern int GetAsSoftwareBitmap(SafeMILHandle pInteropDeviceBitmap, out BitmapSourceSafeMILHandle pIWICBitmapSource);
         }
+
+        internal static class GraphicsSurfaceImageNative
+        {
+            [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+            internal delegate void FrontBufferAvailableCallback([MarshalAs(UnmanagedType.Bool)] bool isAvailable, uint version);
+
+            [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+            internal delegate void AdapterChangedCallback(long oldLuid, long newLuid, [MarshalAs(UnmanagedType.Bool)] bool isSoftware);
+
+            [StructLayout(LayoutKind.Sequential)]
+            internal struct NativeSurfaceDescriptor
+            {
+                public uint Width;
+                public uint Height;
+                public uint DxgiFormat;
+                public uint AlphaMode;
+                public uint SampleCount;
+                public uint PresentMode;
+                public double DpiX;
+                public double DpiY;
+            }
+
+            [DllImport(DllImport.MilCore, EntryPoint = "GraphicsSurfaceImage_Create")]
+            internal static extern int Create(
+                double dpiX,
+                double dpiY,
+                uint version,
+                FrontBufferAvailableCallback pfnAvailable,
+                AdapterChangedCallback pfnAdapterChanged,
+                [MarshalAs(UnmanagedType.Bool)] bool enableSoftwareFallback,
+                out SafeMILHandle ppSharedSurfaceSet);
+
+            [DllImport(DllImport.MilCore, EntryPoint = "GraphicsSurfaceImage_Detach")]
+            internal static extern void Detach(SafeMILHandle pSharedSurfaceSet);
+
+            [DllImport(DllImport.MilCore, EntryPoint = "GraphicsSurfaceImage_SetProducerFenceHandle")]
+            internal static extern int SetProducerFenceHandle(SafeMILHandle pSharedSurfaceSet, IntPtr hFenceNtHandle);
+
+            [DllImport(DllImport.MilCore, EntryPoint = "GraphicsSurfaceImage_DuplicateReleaseFenceHandle")]
+            internal static extern int DuplicateReleaseFenceHandle(SafeMILHandle pSharedSurfaceSet, out IntPtr phFenceNtHandle);
+
+            [DllImport(DllImport.MilCore, EntryPoint = "GraphicsSurfaceImage_GetCompletedReleaseFenceValue")]
+            internal static extern ulong GetCompletedReleaseFenceValue(SafeMILHandle pSharedSurfaceSet);
+
+            [DllImport(DllImport.MilCore, EntryPoint = "GraphicsSurfaceImage_RegisterSurfaceHandle")]
+            internal static extern int RegisterSurfaceHandle(
+                SafeMILHandle pSharedSurfaceSet,
+                uint slotId,
+                IntPtr hSurfaceNtHandle,
+                ref NativeSurfaceDescriptor pDescriptor);
+
+            [DllImport(DllImport.MilCore, EntryPoint = "GraphicsSurfaceImage_RegisterDirect3D12Resource")]
+            internal static extern int RegisterDirect3D12Resource(
+                SafeMILHandle pSharedSurfaceSet,
+                uint slotId,
+                IntPtr pD3D12Resource,
+                ref NativeSurfaceDescriptor pDescriptor);
+
+            [DllImport(DllImport.MilCore, EntryPoint = "GraphicsSurfaceImage_UnregisterSurfaceDirect")]
+            internal static extern int UnregisterSurfaceDirect(
+                SafeMILHandle pSharedSurfaceSet,
+                uint slotId,
+                ulong releaseFenceValue);
+
+            [DllImport(DllImport.MilCore, EntryPoint = "GraphicsSurfaceImage_PresentImmediate")]
+            internal static extern unsafe int PresentImmediate(
+                SafeMILHandle pSharedSurfaceSet,
+                uint slotId,
+                uint prevSlotId,
+                ulong producerFenceValue,
+                ulong releaseFenceValue,
+                ulong presentSequence,
+                MS.Win32.NativeMethods.RECT* pDirtyRects,
+                uint dirtyRectCount);
+
+            [DllImport(DllImport.MilCore, EntryPoint = "GraphicsSurfaceImage_GetAdapterInfo")]
+            internal static extern int GetAdapterInfo(
+                SafeMILHandle pSharedSurfaceSet,
+                out long pAdapterLuid,
+                [MarshalAs(UnmanagedType.Bool)] out bool pIsSoftwareAdapter,
+                [MarshalAs(UnmanagedType.Bool)] out bool pIsFrontBufferAvailable);
+
+            [DllImport(DllImport.MilCore, EntryPoint = "GraphicsSurfaceImage_GetAsSoftwareBitmap")]
+            internal static extern int GetAsSoftwareBitmap(
+                SafeMILHandle pSharedSurfaceSet,
+                out BitmapSourceSafeMILHandle ppIWICBitmapSource);
+
+            [DllImport(DllImport.MilCore, EntryPoint = "GraphicsSurfaceImage_GetNativeDevice")]
+            internal static extern int GetNativeDevice(
+                SafeMILHandle pSharedSurfaceSet,
+                out IntPtr ppD3D12Device);
+        }
     }
 }
 
