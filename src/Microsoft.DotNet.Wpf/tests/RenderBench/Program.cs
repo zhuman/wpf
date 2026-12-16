@@ -1,0 +1,438 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Threading;
+using WpfRenderBench.Benchmarks;
+using WpfRenderBench.Imaging;
+using WpfRenderBench.Scenes;
+using WpfRenderBench.Tests;
+
+namespace WpfRenderBench
+{
+    public sealed class RunReport
+    {
+        public string Backend { get; init; } = "";
+        public string TimestampUtc { get; init; } = "";
+        public string LoadedWpfGfxPath { get; init; } = "";
+        public int RenderingTier { get; init; }
+        public string ProcessRenderMode { get; init; } = "";
+        public string OsVersion { get; init; } = "";
+        public HitTestSuiteResult? HitTest { get; set; }
+        public List<string> CapturedScenes { get; set; } = new();
+        public List<ImageDiffResult> VisualDiffs { get; set; } = new();
+        public List<BenchmarkMetric> Benchmarks { get; set; } = new();
+    }
+
+    public static class Program
+    {
+        [STAThread]
+        public static int Main(string[] args)
+        {
+            string mode = "all";
+            string backend = "d3d9";
+            string? wpfgfxPath = null;
+            string outputDir = Path.Combine(Environment.CurrentDirectory, "renderbench-out");
+            string? compareDir = null;
+            string? filter = null;
+            int frames = 75;
+            bool childColdStart = false;
+
+            for (int i = 0; i < args.Length; i++)
+            {
+                switch (args[i].ToLowerInvariant())
+                {
+                    case "--mode" when i + 1 < args.Length: mode = args[++i].ToLowerInvariant(); break;
+                    case "--backend" when i + 1 < args.Length: backend = args[++i].ToLowerInvariant(); break;
+                    case "--wpfgfx" when i + 1 < args.Length: wpfgfxPath = args[++i]; break;
+                    case "--output" when i + 1 < args.Length: outputDir = args[++i]; break;
+                    case "--compare" when i + 1 < args.Length: compareDir = args[++i]; break;
+                    case "--filter" when i + 1 < args.Length: filter = args[++i]; break;
+                    case "--frames" when i + 1 < args.Length: frames = int.Parse(args[++i]); break;
+                    case "--child-coldstart": childColdStart = true; break;
+                }
+            }
+
+            // CRITICAL: Configure backend env var AND preload private wpfgfx_cor3.dll BEFORE any WPF type loads!
+            ConfigureBackendBeforeWpfInit(backend, wpfgfxPath);
+
+            return RunWpfSession(mode, backend, wpfgfxPath, outputDir, compareDir, filter, frames, childColdStart);
+        }
+
+        private static void ConfigureBackendBeforeWpfInit(string backend, string? wpfgfxPath)
+        {
+            // Ensure WPF still renders offscreen/RTB and software/D3D12 targets even if RDP is disconnected (WinDisc).
+            AppContext.SetSwitch("Switch.System.Windows.Media.ShouldRenderEvenWhenNoDisplayDevicesAreAvailable", true);
+
+            switch (backend)
+            {
+                case "d3d9":
+                case "sw":
+                    Environment.SetEnvironmentVariable("DOTNET_WPF_RENDER_BACKEND", "d3d9");
+                    break;
+                case "d3d12":
+                    Environment.SetEnvironmentVariable("DOTNET_WPF_RENDER_BACKEND", "d3d12");
+                    break;
+                case "d3d12-warp":
+                    Environment.SetEnvironmentVariable("DOTNET_WPF_RENDER_BACKEND", "d3d12-warp");
+                    break;
+                default:
+                    Environment.SetEnvironmentVariable("DOTNET_WPF_RENDER_BACKEND", backend);
+                    break;
+            }
+
+            if (!string.IsNullOrEmpty(wpfgfxPath))
+            {
+                string fullPath = Path.GetFullPath(wpfgfxPath);
+                if (!File.Exists(fullPath))
+                    throw new FileNotFoundException($"Specified --wpfgfx DLL not found: {fullPath}", fullPath);
+
+                // Preloading wpfgfx_cor3.dll into the process causes PresentationCore's DllImport("wpfgfx_cor3.dll")
+                // to bind to this exact binary instead of the shared framework copy!
+                NativeLibrary.Load(fullPath);
+            }
+        }
+
+        // Kept in a separate method so JIT does not load PresentationCore until ConfigureBackendBeforeWpfInit finishes!
+        private static int RunWpfSession(
+            string mode,
+            string backend,
+            string? wpfgfxPath,
+            string outputDir,
+            string? compareDir,
+            string? filter,
+            int frames,
+            bool childColdStart)
+        {
+            if (backend == "sw")
+            {
+                RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly;
+            }
+
+            var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+
+            if (childColdStart)
+            {
+                var win = new Window
+                {
+                    Width = 800, Height = 600, Left = 60, Top = 60,
+                    WindowStyle = WindowStyle.None, ShowInTaskbar = false,
+                    Content = CorrectnessScenes.GetAll()[0].BuildContent(),
+                };
+                win.ContentRendered += (_, _) =>
+                {
+                    EventHandler? onRender = null;
+                    onRender = (_, _) =>
+                    {
+                        CompositionTarget.Rendering -= onRender;
+                        win.Close();
+                        app.Shutdown(0);
+                    };
+                    CompositionTarget.Rendering += onRender;
+                };
+                win.Show();
+                return app.Run();
+            }
+
+            if (mode == "interactive")
+            {
+                RunInteractiveViewer(app, backend);
+                return 0;
+            }
+
+            Directory.CreateDirectory(outputDir);
+            string scenesDir = Path.Combine(outputDir, "scenes");
+            string diffsDir = Path.Combine(outputDir, "diffs");
+            Directory.CreateDirectory(scenesDir);
+
+            // Force wpfgfx initialization by reading RenderCapability.Tier
+            int tier = RenderCapability.Tier >> 16;
+            string loadedGfx = FindLoadedModule("wpfgfx_cor3.dll");
+
+            Console.WriteLine($"=== WpfRenderBench ===");
+            Console.WriteLine($"Backend          : {backend} (DOTNET_WPF_RENDER_BACKEND={Environment.GetEnvironmentVariable("DOTNET_WPF_RENDER_BACKEND")})");
+            Console.WriteLine($"ProcessRenderMode: {RenderOptions.ProcessRenderMode}");
+            Console.WriteLine($"Rendering Tier   : {tier}");
+            Console.WriteLine($"Loaded wpfgfx    : {loadedGfx}");
+            Console.WriteLine($"Output Dir       : {Path.GetFullPath(outputDir)}");
+
+            if (!string.IsNullOrEmpty(wpfgfxPath) &&
+                !string.Equals(Path.GetFullPath(wpfgfxPath), Path.GetFullPath(loadedGfx), StringComparison.OrdinalIgnoreCase))
+            {
+                Console.Error.WriteLine($"WARNING: Expected wpfgfx at '{Path.GetFullPath(wpfgfxPath)}' but loaded '{loadedGfx}'!");
+            }
+
+            var report = new RunReport
+            {
+                Backend = backend,
+                TimestampUtc = DateTime.UtcNow.ToString("O"),
+                LoadedWpfGfxPath = loadedGfx,
+                RenderingTier = tier,
+                ProcessRenderMode = RenderOptions.ProcessRenderMode.ToString(),
+                OsVersion = Environment.OSVersion.VersionString,
+            };
+
+            int exitCode = 0;
+
+            if (mode is "all" or "hittest")
+            {
+                Console.WriteLine("\n--- Geometry Hit-Test Parity Suite ---");
+                report.HitTest = GeometryHitTestSuite.Run();
+                Console.WriteLine($"  Passed: {report.HitTest.Passed}/{report.HitTest.TotalCases} ({report.HitTest.ElapsedMs:F2} ms)");
+                if (report.HitTest.Failed > 0)
+                {
+                    exitCode = 1;
+                    foreach (var f in report.HitTest.Failures)
+                        Console.Error.WriteLine($"  FAIL: {f}");
+                }
+            }
+
+            if (mode is "all" or "visual")
+            {
+                Console.WriteLine("\n--- Visual Correctness Captures ---");
+                foreach (var scene in CorrectnessScenes.GetAll())
+                {
+                    if (!string.IsNullOrWhiteSpace(filter) &&
+                        !scene.Name.Contains(filter, StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    CaptureScene(scene, scenesDir, report.CapturedScenes);
+                }
+
+                if (!string.IsNullOrEmpty(compareDir))
+                {
+                    Console.WriteLine($"\n--- Visual Comparison vs Baseline ({compareDir}) ---");
+                    Directory.CreateDirectory(diffsDir);
+                    string baselineScenesDir = Path.Combine(compareDir, "scenes");
+                    foreach (var captureName in report.CapturedScenes)
+                    {
+                        string basePng = Path.Combine(baselineScenesDir, captureName + ".png");
+                        string candPng = Path.Combine(scenesDir, captureName + ".png");
+                        if (!File.Exists(basePng) || !File.Exists(candPng)) continue;
+
+                        string diffPng = Path.Combine(diffsDir, captureName + "_diff.png");
+                        var diff = ImageCaptureAndCompare.ComparePngs(captureName, basePng, candPng, diffPng);
+                        report.VisualDiffs.Add(diff);
+                        Console.WriteLine($"  {captureName,-40} SSIM={diff.Ssim:F5}  PSNR={diff.PsnrDb,5:F1} dB  MaxDelta={diff.MaxChannelDelta,3}  DiffPx={diff.DifferingPixelPercent:F2}%");
+                    }
+                }
+            }
+
+            if (mode is "all" or "bench")
+            {
+                Console.WriteLine("\n--- Performance Benchmarks ---");
+                report.Benchmarks = PerformanceBenchmarks.RunAll(frames, filter, backend, wpfgfxPath);
+                foreach (var b in report.Benchmarks)
+                {
+                    Console.WriteLine($"  {b.Name,-32} Mean={b.MeanFrameMs,7:F2} ms  P50={b.P50FrameMs,7:F2} ms  P95={b.P95FrameMs,7:F2} ms  FPS={b.Fps,7:F1}  CPU={b.ProcessCpuMsPerFrame,6:F2} ms/f  Mem={b.PrivateMemoryMb,5:F1} MB");
+                }
+            }
+
+            string jsonPath = Path.Combine(outputDir, "results.json");
+            File.WriteAllText(jsonPath, JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true }));
+
+            string mdPath = Path.Combine(outputDir, "report.md");
+            File.WriteAllText(mdPath, FormatMarkdownReport(report));
+
+            Console.WriteLine($"\nSaved report: {mdPath}");
+            app.Shutdown(exitCode);
+            return exitCode;
+        }
+
+        private static void CaptureScene(VisualSceneDefinition scene, string scenesDir, List<string> capturedNames)
+        {
+            Window? backdrop = null;
+            if (scene.IsLayeredTransparentWindow)
+            {
+                backdrop = new Window
+                {
+                    Width = scene.Width, Height = scene.Height,
+                    Left = 80, Top = 80,
+                    WindowStyle = WindowStyle.None,
+                    ResizeMode = ResizeMode.NoResize,
+                    ShowInTaskbar = false,
+                    Background = new LinearGradientBrush(Color.FromRgb(255, 195, 70), Color.FromRgb(65, 195, 225), 0),
+                };
+                backdrop.Show();
+                PumpFrames(3);
+            }
+
+            var content = scene.BuildContent();
+            var win = new Window
+            {
+                Title = scene.Name,
+                Width = scene.Width,
+                Height = scene.Height,
+                Left = 80,
+                Top = 80,
+                WindowStyle = WindowStyle.None,
+                ResizeMode = ResizeMode.NoResize,
+                AllowsTransparency = scene.IsLayeredTransparentWindow,
+                Background = scene.IsLayeredTransparentWindow ? Brushes.Transparent : Brushes.White,
+                ShowInTaskbar = false,
+                Topmost = true,
+                Content = content,
+            };
+
+            win.Show();
+            PumpFrames(6);
+            Thread.Sleep(60); // allow DWM composition flip to settle
+            PumpFrames(2);
+
+            // 1. Capture live composited HWND screen pixels (exercises DWM/WUC SwapChain & AllowsTransparency!)
+            var hwndBmp = ImageCaptureAndCompare.CaptureWindowScreen(win);
+            if (hwndBmp != null)
+            {
+                string hwndName = scene.Name + "_hwnd";
+                ImageCaptureAndCompare.SavePng(hwndBmp, Path.Combine(scenesDir, hwndName + ".png"));
+                capturedNames.Add(hwndName);
+            }
+
+            // 2. Capture RenderTargetBitmap (exercises offscreen BitmapRenderTarget!)
+            if (scene.IsLayeredTransparentWindow)
+            {
+                // Also render the layered scene composited over its gradient backdrop into an RTB for deterministic golden comparison
+                var comp = new Grid
+                {
+                    Width = scene.Width,
+                    Height = scene.Height,
+                    Background = new LinearGradientBrush(Color.FromRgb(255, 195, 70), Color.FromRgb(65, 195, 225), 0),
+                };
+                win.Content = null;
+                comp.Children.Add(content);
+                comp.Measure(new Size(scene.Width, scene.Height));
+                comp.Arrange(new Rect(0, 0, scene.Width, scene.Height));
+                comp.UpdateLayout();
+                var rtbBmp = ImageCaptureAndCompare.RenderVisualToBitmap(comp, scene.Width, scene.Height);
+                string rtbName = scene.Name + "_rtb";
+                ImageCaptureAndCompare.SavePng(rtbBmp, Path.Combine(scenesDir, rtbName + ".png"));
+                capturedNames.Add(rtbName);
+            }
+            else
+            {
+                var rtbBmp = ImageCaptureAndCompare.RenderVisualToBitmap(content, scene.Width, scene.Height);
+                string rtbName = scene.Name + "_rtb";
+                ImageCaptureAndCompare.SavePng(rtbBmp, Path.Combine(scenesDir, rtbName + ".png"));
+                capturedNames.Add(rtbName);
+            }
+
+            Console.WriteLine($"  Captured {scene.Name} (hwnd={(hwndBmp != null ? "ok" : "skip")}, rtb=ok)");
+
+            win.Close();
+            backdrop?.Close();
+            PumpFrames(2);
+        }
+
+        private static void PumpFrames(int count)
+        {
+            int remaining = count;
+            var frame = new DispatcherFrame();
+            void OnRender(object? s, EventArgs e)
+            {
+                if (--remaining <= 0)
+                {
+                    CompositionTarget.Rendering -= OnRender;
+                    frame.Continue = false;
+                }
+            }
+            CompositionTarget.Rendering += OnRender;
+            Dispatcher.PushFrame(frame);
+        }
+
+        private static void RunInteractiveViewer(Application app, string backend)
+        {
+            var scenes = CorrectnessScenes.GetAll();
+            var list = new ListBox { Width = 260, Margin = new Thickness(8) };
+            foreach (var s in scenes) list.Items.Add(s.Name);
+
+            var host = new ContentControl { Margin = new Thickness(8) };
+            list.SelectionChanged += (_, _) =>
+            {
+                if (list.SelectedIndex >= 0)
+                    host.Content = scenes[list.SelectedIndex].BuildContent();
+            };
+
+            var root = new DockPanel();
+            DockPanel.SetDock(list, Dock.Left);
+            root.Children.Add(list);
+            root.Children.Add(new Viewbox { Child = host });
+
+            var win = new Window
+            {
+                Title = $"WpfRenderBench Interactive ({backend}) - {FindLoadedModule("wpfgfx_cor3.dll")}",
+                Width = 1120,
+                Height = 680,
+                Content = root,
+            };
+            list.SelectedIndex = 0;
+            app.ShutdownMode = ShutdownMode.OnMainWindowClose;
+            app.Run(win);
+        }
+
+        private static string FindLoadedModule(string dllName)
+        {
+            using var proc = Process.GetCurrentProcess();
+            foreach (ProcessModule mod in proc.Modules)
+            {
+                if (string.Equals(Path.GetFileName(mod.FileName), dllName, StringComparison.OrdinalIgnoreCase))
+                    return mod.FileName;
+            }
+            return "(not loaded)";
+        }
+
+        private static string FormatMarkdownReport(RunReport r)
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine($"# WpfRenderBench Report — `{r.Backend}`");
+            sb.AppendLine();
+            sb.AppendLine($"- **Timestamp (UTC)**: `{r.TimestampUtc}`");
+            sb.AppendLine($"- **Loaded `wpfgfx_cor3.dll`**: `{r.LoadedWpfGfxPath}`");
+            sb.AppendLine($"- **Rendering Tier**: `{r.RenderingTier}` | **ProcessRenderMode**: `{r.ProcessRenderMode}`");
+            sb.AppendLine($"- **OS**: `{r.OsVersion}`");
+            sb.AppendLine();
+
+            if (r.HitTest != null)
+            {
+                sb.AppendLine("## Geometry Hit-Test Parity");
+                sb.AppendLine($"- Passed: **{r.HitTest.Passed} / {r.HitTest.TotalCases}** in `{r.HitTest.ElapsedMs:F2} ms`");
+                foreach (var fail in r.HitTest.Failures)
+                    sb.AppendLine($"  - FAIL: `{fail}`");
+                sb.AppendLine();
+            }
+
+            if (r.VisualDiffs.Count > 0)
+            {
+                sb.AppendLine("## Visual Comparison vs Baseline");
+                sb.AppendLine("| Scene | SSIM | PSNR (dB) | MAE | Max Δ | Diff Pixels % |");
+                sb.AppendLine("|---|---:|---:|---:|---:|---:|");
+                foreach (var d in r.VisualDiffs)
+                {
+                    sb.AppendLine($"| `{d.SceneName}` | {d.Ssim:F5} | {d.PsnrDb:F2} | {d.MeanAbsError:F3} | {d.MaxChannelDelta} | {d.DifferingPixelPercent:F3}% |");
+                }
+                sb.AppendLine();
+            }
+
+            if (r.Benchmarks.Count > 0)
+            {
+                sb.AppendLine("## Performance Benchmarks");
+                sb.AppendLine("| Benchmark | Category | Mean (ms) | P50 (ms) | P95 (ms) | P99 (ms) | FPS / Rate | CPU (ms/f) | Mem (MB) |");
+                sb.AppendLine("|---|---|---:|---:|---:|---:|---:|---:|---:|");
+                foreach (var b in r.Benchmarks)
+                {
+                    sb.AppendLine($"| `{b.Name}` | {b.Category} | {b.MeanFrameMs:F2} | {b.P50FrameMs:F2} | {b.P95FrameMs:F2} | {b.P99FrameMs:F2} | {b.Fps:F1} | {b.ProcessCpuMsPerFrame:F2} | {b.PrivateMemoryMb:F1} |");
+                }
+            }
+
+            return sb.ToString();
+        }
+    }
+}

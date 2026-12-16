@@ -1,0 +1,3 @@
+<Project>
+  <!-- Standalone isolation from Arcade root Directory.Build.props so WpfRenderBench builds rapidly with standard dotnet build -->
+</Project>
