@@ -41,7 +41,7 @@ namespace WpfRenderBench
         public static int Main(string[] args)
         {
             string mode = "all";
-            string backend = "d3d9";
+            string backend = "d3d12";
             string? wpfgfxPath = null;
             string outputDir = Path.Combine(Environment.CurrentDirectory, "renderbench-out");
             string? compareDir = null;

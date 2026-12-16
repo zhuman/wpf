@@ -11,7 +11,7 @@
 namespace
 {
     volatile LONG g_backendInitialized = 0;
-    WpfRenderBackend g_cachedBackend = WpfRenderBackend::D3D9;
+    WpfRenderBackend g_cachedBackend = WpfRenderBackend::D3D12;
 
     WpfRenderBackend ParseBackendEnvVar()
     {
@@ -19,18 +19,22 @@ namespace
         DWORD len = GetEnvironmentVariableW(L"DOTNET_WPF_RENDER_BACKEND", buf, ARRAYSIZE(buf));
         if (len == 0 || len >= ARRAYSIZE(buf))
         {
-            return WpfRenderBackend::D3D9;
+            return WpfRenderBackend::D3D12;
         }
 
-        if (_wcsicmp(buf, L"d3d12") == 0)
+        if (_wcsicmp(buf, L"d3d9") == 0)
         {
-            return WpfRenderBackend::D3D12;
+            return WpfRenderBackend::D3D9;
         }
         if (_wcsicmp(buf, L"d3d12-warp") == 0 || _wcsicmp(buf, L"d3d12_warp") == 0 || _wcsicmp(buf, L"warp") == 0)
         {
             return WpfRenderBackend::D3D12Warp;
         }
-        return WpfRenderBackend::D3D9;
+        if (_wcsicmp(buf, L"d3d12") == 0)
+        {
+            return WpfRenderBackend::D3D12;
+        }
+        return WpfRenderBackend::D3D12;
     }
 }
 
