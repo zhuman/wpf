@@ -84,6 +84,18 @@ public:
     HRESULT RegisterNotifiers(CMilSlaveHandleTable *pHandleTable);
     override void UnRegisterNotifiers();
 
+    void CalculateOffset(
+        __in bool isScaled,
+        __in_opt const CMILMatrix *pScaleTransform,
+        __out float *offsetX,
+        __out float *offsetY
+        );
+
+    double GetBlurRadius();
+    double GetOpacity();
+    MilColorF GetColor();
+    MilEffectRenderingBias::Enum GetRenderingBias() const { return m_data.m_RenderingBias; }
+
 private:
 
     static inline bool IsOpaque(UINT pixel)
@@ -125,22 +137,9 @@ private:
         __in float destinationHeight
         );
 
-    void CalculateOffset(
-        __in bool isScaled, 
-        __in_opt const CMILMatrix *pScaleTransform,
-        __out float *offsetX,
-        __out float *offsetY
-        );
-
-    double GetBlurRadius();
-
     double GetDirection();
 
     double GetShadowDepth();
-
-    double GetOpacity();
-
-    MilColorF GetColor();
 
     HRESULT TransformBoundsInternal(
         __in bool isForClipping,

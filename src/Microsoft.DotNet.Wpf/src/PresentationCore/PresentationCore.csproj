@@ -668,7 +668,10 @@
     <Compile Include="System\Windows\Input\Stylus\Wisp\WispTabletDevice.cs" />
     <Compile Include="System\Windows\Input\Stylus\Wisp\WispTabletDeviceCollection.cs" />
     <Compile Include="System\Windows\InterOp\CursorInteropHelper.cs" />
+    <Compile Include="System\Windows\InterOp\CompositionInterop.cs" />
+    <Compile Include="System\Windows\InterOp\CompositionLayerBitmapSource.cs" />
     <Compile Include="System\Windows\InterOp\D3DImage.cs" />
+    <Compile Include="System\Windows\InterOp\GraphicsSurfaceImage.cs" />
     <Compile Include="System\Windows\InterOp\HwndAppCommandInputProvider.cs" />
     <Compile Include="System\Windows\InterOp\HwndKeyboardInputProvider.cs" />
     <Compile Include="System\Windows\InterOp\HwndMouseInputProvider.cs" />
@@ -1395,9 +1398,7 @@
   <ItemGroup>
     <!-- required for internals access -->
     <ProjectReference Include="$(WpfSourceDir)WindowsBase\WindowsBase.csproj" />
-    <ProjectReference Include="$(WpfSourceDir)DirectWriteForwarder\DirectWriteForwarder.vcxproj">
-      <UndefineProperties>TargetFramework;TargetFrameworks</UndefineProperties>
-    </ProjectReference>
+    <ProjectReference Include="$(WpfSourceDir)DirectWriteForwarder\DirectWriteForwarder.csproj" />
     <ProjectReference Include="$(WpfSourceDir)System.Xaml\System.Xaml.csproj" />
     <ProjectReference Include="$(WpfSourceDir)System.Windows.Input.Manipulations\System.Windows.Input.Manipulations.csproj" />
     <ProjectReference Include="$(WpfSourceDir)System.Windows.Primitives\System.Windows.Primitives.csproj" />

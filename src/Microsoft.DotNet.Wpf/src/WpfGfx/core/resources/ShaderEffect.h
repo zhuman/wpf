@@ -30,6 +30,7 @@ class CMilShaderEffectDuce :
     public CMilEffectDuce
 {
     friend class CResourceFactory;
+    friend class CD3D12ShaderEffectPipeline;
 
 protected:
 

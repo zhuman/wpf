@@ -57,6 +57,19 @@ public:
     HRESULT GetAsSoftwareBitmap(__deref_out IWICBitmapSource **ppIBitmapSource);
     HRESULT GetSoftwareBitmapSource(__deref_out IWGXBitmapSource **ppBitmapSource);
 
+    STDMETHOD(Lock)(
+        __in_ecount_opt(1) const WICRect *prcLock,
+        DWORD dwFlags,
+        __deref_out_ecount(1) IWGXBitmapLock **ppILock
+        ) override;
+
+    STDMETHOD(CopyPixels)(
+        __in_ecount_opt(1) const WICRect *prc,
+        __in UINT cbStride,
+        __in UINT cbBufferSize,
+        __out_ecount(cbBufferSize) BYTE *pvPixels
+        ) override;
+
     DECLARE_METERHEAP_ALLOC(ProcessHeap, Mt(CInteropDeviceBitmap));
 
 protected:
@@ -136,6 +149,10 @@ private:
     // Software copy of the user's surface. NULL unless software fallback is enabled
     // and the front buffer is unavailable.
     IWGXBitmap *m_pISoftwareBitmap;
+
+    // Compatibility backing used when rendering legacy D3D9 D3DImage on the D3D12 backend.
+    bool m_fD3D12BackendCompat;
+    IWGXBitmap *m_pD3D12CompatBitmap;
 };
 
 

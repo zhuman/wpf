@@ -20,6 +20,112 @@
 
 #include "precomp.hpp"
 #include "milav.tmh"
+#include "d3d12\D3D12Backend.h"
+
+void AvMediaInstanceAddRef(
+    __in_opt MediaInstance *pInstance
+    )
+{
+    if (pInstance != NULL)
+    {
+        pInstance->AddRef();
+    }
+}
+
+void AvMediaInstanceRelease(
+    __in_opt MediaInstance *pInstance
+    )
+{
+    if (pInstance != NULL)
+    {
+        pInstance->Release();
+    }
+}
+
+UINT AvMediaInstanceGetId(
+    __in_opt MediaInstance *pInstance
+    )
+{
+    return (pInstance != NULL) ? pInstance->GetID() : 0;
+}
+
+HRESULT AvMediaInstanceRaiseEvent(
+    __in_opt MediaInstance *pInstance,
+    __in AVEvent eventType,
+    __in HRESULT failureHr
+    )
+{
+    if (pInstance == NULL)
+    {
+        return E_INVALIDARG;
+    }
+
+    return pInstance->GetMediaEventProxy().RaiseEvent(eventType, failureHr);
+}
+
+HRESULT AvMediaInstanceRegisterResource(
+    __in_opt MediaInstance *pInstance,
+    __in CMilSlaveVideo *pSlaveVideo
+    )
+{
+    if (pInstance == NULL || pSlaveVideo == NULL)
+    {
+        return E_INVALIDARG;
+    }
+
+    return pInstance->GetCompositionNotifier().RegisterResource(pSlaveVideo);
+}
+
+void AvMediaInstanceUnregisterResource(
+    __in_opt MediaInstance *pInstance,
+    __in CMilSlaveVideo *pSlaveVideo
+    )
+{
+    if (pInstance != NULL && pSlaveVideo != NULL)
+    {
+        pInstance->GetCompositionNotifier().UnregisterResource(pSlaveVideo);
+    }
+}
+
+void AvMediaInstanceNotifyComposition(
+    __in_opt MediaInstance *pInstance
+    )
+{
+    if (pInstance != NULL)
+    {
+        pInstance->GetCompositionNotifier().NotifyComposition();
+    }
+}
+
+void AvMediaInstanceInvalidateSampleTime(
+    __in_opt MediaInstance *pInstance
+    )
+{
+    if (pInstance != NULL)
+    {
+        pInstance->GetCompositionNotifier().InvalidateLastCompositionSampleTime();
+    }
+}
+
+void AvMediaInstanceNeedUIFrameUpdate(
+    __in_opt MediaInstance *pInstance
+    )
+{
+    if (pInstance != NULL)
+    {
+        pInstance->GetCompositionNotifier().NeedUIFrameUpdate();
+    }
+}
+
+void AvMediaInstanceShutdownEvents(
+    __in_opt MediaInstance *pInstance
+    )
+{
+    if (pInstance != NULL)
+    {
+        pInstance->GetMediaEventProxy().Shutdown();
+    }
+}
 
 //+-----------------------------------------------------------------------------
 //
@@ -153,6 +259,21 @@ ChoosePlayer(
             "Creating real player" #
             " [%u,]",
             pMediaInstance->GetID());
+
+        // Under the D3D12 rendering backend, prefer the native Media Foundation
+        // IMFMediaEngine pipeline (Direct Composition swapchain + GPU Frame Server),
+        // falling back cleanly to CWmpPlayer if disabled or if MF is unavailable.
+        if (IsD3D12BackendEnabled() && IsD3D12MediaEngineEnabled())
+        {
+            HRESULT hrMediaEngine = D3D12CreateMediaEnginePlayer(
+                pMediaInstance,
+                canOpenAnyMedia,
+                ppMedia);
+            if (SUCCEEDED(hrMediaEngine) && *ppMedia != NULL)
+            {
+                goto Cleanup;
+            }
+        }
 
         //
         // All failures from the player are now considered fatal.

@@ -2053,6 +2053,15 @@ namespace System.Windows
 
             base.OnPropertyChanged(e);
 
+            // When IsColorFontEnabled transitions between Default(false) and an explicit Local/Style(false)
+            // value (or ClearValue back to Default while detached), DependencyObject notifies OnPropertyChanged
+            // with IsAValueChange == false without invoking PropertyChangedCallback. Sync the Visual's UCE
+            // override so an explicit false blocks UCE inheritance when attached under an enabled ancestor.
+            if (dp == TextOptions.IsColorFontEnabledProperty && !e.IsAValueChange)
+            {
+                pushIsColorFontEnabled();
+            }
+
             if (e.IsAValueChange || e.IsASubPropertyChange)
             {
                 //
@@ -2400,6 +2409,11 @@ namespace System.Windows
                 new FrameworkPropertyMetadata(
                     new PropertyChangedCallback(TextRenderingMode_Changed)));
 
+            TextOptions.IsColorFontEnabledProperty.OverrideMetadata(
+                typeof(FrameworkElement),
+                new FrameworkPropertyMetadata(
+                    new PropertyChangedCallback(IsColorFontEnabled_Changed)));
+
         }
 
         private static void TextRenderingMode_Changed(DependencyObject d, DependencyPropertyChangedEventArgs e)
@@ -2421,6 +2435,25 @@ namespace System.Windows
             if (vs.BaseValueSource > BaseValueSource.Inherited)
             {
                 base.VisualTextRenderingMode = TextOptions.GetTextRenderingMode(this);
+            }
+        }
+
+        private static void IsColorFontEnabled_Changed(DependencyObject d, DependencyPropertyChangedEventArgs e)
+        {
+            FrameworkElement fe = (FrameworkElement) d;
+            fe.pushIsColorFontEnabled();
+        }
+
+        internal virtual void pushIsColorFontEnabled()
+        {
+            System.Windows.ValueSource vs = DependencyPropertyHelper.GetValueSource(this, TextOptions.IsColorFontEnabledProperty);
+            if (vs.BaseValueSource > BaseValueSource.Inherited)
+            {
+                base.VisualIsColorFontEnabled = TextOptions.GetIsColorFontEnabled(this);
+            }
+            else
+            {
+                base.VisualIsColorFontEnabled = null;
             }
         }
 

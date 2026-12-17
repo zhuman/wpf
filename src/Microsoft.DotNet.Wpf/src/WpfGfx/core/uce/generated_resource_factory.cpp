@@ -333,6 +333,10 @@ HRESULT CResourceFactory::Create(
         pResource = new CMilD3DImageDuce(pComposition);
         break;
 
+    case TYPE_GRAPHICSSURFACEIMAGE:
+        pResource = new CMilGraphicsSurfaceImageDuce(pComposition);
+        break;
+
     default:
         RIP("Invalid resource type.");
         IFC(WGXERR_UCE_MALFORMEDPACKET);

@@ -59,7 +59,7 @@ namespace MS.Internal.PtsHost
         /// Acquires new PTS Context and associates it with new owner.
         /// </summary>
         /// <param name="ptsContext">Context used to communicate with PTS component.</param>
-        internal static PtsHost AcquireContext(PtsContext ptsContext, TextFormattingMode textFormattingMode)
+        internal static PtsHost AcquireContext(PtsContext ptsContext, TextFormattingMode textFormattingMode, bool isColorFontEnabled = false)
         {
             PtsCache ptsCache = ptsContext.Dispatcher.PtsCache as PtsCache;
             if (ptsCache == null)
@@ -67,7 +67,7 @@ namespace MS.Internal.PtsHost
                 ptsCache = new PtsCache(ptsContext.Dispatcher);
                 ptsContext.Dispatcher.PtsCache = ptsCache;
             }
-            return ptsCache.AcquireContextCore(ptsContext, textFormattingMode);
+            return ptsCache.AcquireContextCore(ptsContext, textFormattingMode, isColorFontEnabled);
         }
 
         /// <summary>
@@ -174,7 +174,7 @@ namespace MS.Internal.PtsHost
         /// </summary>
         /// <param name="ptsContext">Context used to communicate with PTS component.</param>
         /// <returns>PtsHost associated with new owner.</returns>
-        private PtsHost AcquireContextCore(PtsContext ptsContext, TextFormattingMode textFormattingMode)
+        private PtsHost AcquireContextCore(PtsContext ptsContext, TextFormattingMode textFormattingMode, bool isColorFontEnabled)
         {
             int index;
 
@@ -182,7 +182,10 @@ namespace MS.Internal.PtsHost
             for (index = 0; index < _contextPool.Count; index++)
             {
                 if (!_contextPool[index].InUse &&
-                    _contextPool[index].IsOptimalParagraphEnabled == ptsContext.IsOptimalParagraphEnabled)
+                    _contextPool[index].IsOptimalParagraphEnabled == ptsContext.IsOptimalParagraphEnabled &&
+                    (!ptsContext.IsOptimalParagraphEnabled ||
+                        (_contextPool[index].TextFormattingMode == textFormattingMode &&
+                         _contextPool[index].IsColorFontEnabled == isColorFontEnabled)))
                 {
                     break;
                 }
@@ -194,8 +197,10 @@ namespace MS.Internal.PtsHost
             {
                 _contextPool.Add(new ContextDesc());
                 _contextPool[index].IsOptimalParagraphEnabled = ptsContext.IsOptimalParagraphEnabled;
+                _contextPool[index].TextFormattingMode = textFormattingMode;
+                _contextPool[index].IsColorFontEnabled = isColorFontEnabled;
                 _contextPool[index].PtsHost = new PtsHost();
-                _contextPool[index].PtsHost.Context = CreatePTSContext(index, textFormattingMode);
+                _contextPool[index].PtsHost.Context = CreatePTSContext(index, textFormattingMode, isColorFontEnabled);
             }
 #pragma warning restore IDE0017
 
@@ -418,7 +423,7 @@ namespace MS.Internal.PtsHost
         /// </summary>
         /// <param name="index">Index to free entry in the PTS Context pool.</param>
         /// <returns>PTS Context ID.</returns>
-        private IntPtr CreatePTSContext(int index, TextFormattingMode textFormattingMode)
+        private IntPtr CreatePTSContext(int index, TextFormattingMode textFormattingMode, bool isColorFontEnabled)
         {
             PtsHost ptsHost;
             IntPtr installedObjects;
@@ -449,7 +454,7 @@ namespace MS.Internal.PtsHost
 
                 _contextPool[index].TextPenaltyModule = penaltyModule;
                 _contextPool[index].ContextInfo.ptsPenaltyModule = ptsPenaltyModule;
-                _contextPool[index].TextFormatter = TextFormatter.CreateFromContext(textFormatterContext, textFormattingMode);
+                _contextPool[index].TextFormatter = TextFormatter.CreateFromContext(textFormatterContext, textFormattingMode, isColorFontEnabled);
 
                 // Explicitly take the penalty module object out of finalization queue;
                 // PTSCache must manage lifetime of the penalty module explicitly by calling
@@ -794,6 +799,8 @@ namespace MS.Internal.PtsHost
             internal TextFormatter TextFormatter;
             internal TextPenaltyModule TextPenaltyModule;
             internal bool IsOptimalParagraphEnabled;
+            internal TextFormattingMode TextFormattingMode;
+            internal bool IsColorFontEnabled;
             internal WeakReference Owner;
             internal bool InUse;
         }

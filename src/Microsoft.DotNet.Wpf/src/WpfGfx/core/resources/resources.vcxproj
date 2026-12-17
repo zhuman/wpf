@@ -69,6 +69,7 @@
     <ClCompile Include="combinedgeometry.cpp" />
     <ClCompile Include="currentvalue.cpp" />
     <ClCompile Include="d3dimage.cpp" />
+    <ClCompile Include="graphicssurfaceimage.cpp" />
     <ClCompile Include="dashStyle.cpp" />
     <ClCompile Include="DeviceAlignedIntermediateRealizer.cpp" />
     <ClCompile Include="diffusematerial.cpp" />

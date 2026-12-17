@@ -2651,6 +2651,12 @@ Debug.Assert(lineCount == LineCount);
             get
             {
                 TextFormattingMode textFormattingMode = TextOptions.GetTextFormattingMode(this);
+                bool isColorFontEnabled = TextOptions.GetIsColorFontEnabled(this);
+                if (isColorFontEnabled)
+                {
+                    return System.Windows.Media.TextFormatting.TextFormatter.FromCurrentDispatcher(textFormattingMode, isColorFontEnabled: true);
+                }
+
                 if (TextFormattingMode.Display == textFormattingMode)
                 {
                     if (_textFormatterDisplay == null)

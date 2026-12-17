@@ -140,6 +140,14 @@ public:
         __in UINT localSpaceRadius,
         __out UINT *scaledRadius
         );
+
+    void GetScaledRadius(
+        __in const CMILMatrix *pScaleTransform,
+        __out UINT* pRadius
+        );
+
+    MilKernelType::Enum GetKernelType() const { return m_data.m_KernelType; }
+    MilEffectRenderingBias::Enum GetRenderingBias() const { return m_data.m_RenderingBias; }
     
 protected:
 
@@ -158,11 +166,6 @@ protected:
 
 private:
     double GetRadius();
-
-    void GetScaledRadius(
-        __in const CMILMatrix *pScaleTransform,
-        __out UINT* pRadius
-        );
 
     static void CalculateSamplingWeights(
         __in UINT radius,

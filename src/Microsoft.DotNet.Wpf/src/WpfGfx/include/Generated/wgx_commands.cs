@@ -60,6 +60,35 @@ namespace System.Windows.Media.Composition
         [FieldOffset(8)] internal UInt64 hEvent;
         };
         [StructLayout(LayoutKind.Explicit, Pack=1)]
+        internal struct MILCMD_GRAPHICSSURFACEIMAGE
+        {
+        [FieldOffset(0)] internal MILCMD Type;
+        [FieldOffset(4)] internal DUCE.ResourceHandle Handle;
+        [FieldOffset(8)] internal UInt64 pSharedSurfaceSet;
+        };
+        [StructLayout(LayoutKind.Explicit, Pack=1)]
+        internal struct MILCMD_GRAPHICSSURFACEIMAGE_PRESENT
+        {
+        [FieldOffset(0)] internal MILCMD Type;
+        [FieldOffset(4)] internal DUCE.ResourceHandle Handle;
+        [FieldOffset(8)] internal UInt32 SlotId;
+        [FieldOffset(12)] internal UInt32 PrevSlotId;
+        [FieldOffset(16)] internal UInt64 ProducerFenceValue;
+        [FieldOffset(24)] internal UInt64 ReleaseFenceValue;
+        [FieldOffset(32)] internal UInt64 PresentSequence;
+        [FieldOffset(40)] internal UInt32 DirtyRectCount;
+        [FieldOffset(44)] internal UInt32 Reserved;
+        };
+        [StructLayout(LayoutKind.Explicit, Pack=1)]
+        internal struct MILCMD_GRAPHICSSURFACEIMAGE_UNREGISTER
+        {
+        [FieldOffset(0)] internal MILCMD Type;
+        [FieldOffset(4)] internal DUCE.ResourceHandle Handle;
+        [FieldOffset(8)] internal UInt32 SlotId;
+        [FieldOffset(12)] internal UInt32 Reserved;
+        [FieldOffset(16)] internal UInt64 ReleaseFenceValue;
+        };
+        [StructLayout(LayoutKind.Explicit, Pack=1)]
         internal struct MILCMD_BITMAP_INVALIDATE
         {
         [FieldOffset(0)] internal MILCMD Type;
@@ -193,6 +222,14 @@ namespace System.Windows.Media.Composition
         [FieldOffset(0)] internal MILCMD Type;
         [FieldOffset(4)] internal DUCE.ResourceHandle Handle;
         [FieldOffset(8)] internal MilRenderOptions renderOptions;
+        };
+        [StructLayout(LayoutKind.Explicit, Pack=1)]
+        internal struct MILCMD_VISUAL_SETCOLORFONTMODE
+        {
+        [FieldOffset(0)] internal MILCMD Type;
+        [FieldOffset(4)] internal DUCE.ResourceHandle Handle;
+        [FieldOffset(8)] internal MilColorFontMode mode;
+        [FieldOffset(12)] internal UInt32 colorPaletteIndex;
         };
         [StructLayout(LayoutKind.Explicit, Pack=1)]
         internal struct MILCMD_VISUAL_SETCONTENT

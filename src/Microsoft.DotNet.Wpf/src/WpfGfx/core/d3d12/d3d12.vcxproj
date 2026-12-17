@@ -1,0 +1,145 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" ToolsVersion="17.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|arm64">
+      <Configuration>Debug</Configuration>
+      <Platform>arm64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Debug|Win32">
+      <Configuration>Debug</Configuration>
+      <Platform>Win32</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|arm64">
+      <Configuration>Release</Configuration>
+      <Platform>arm64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|Win32">
+      <Configuration>Release</Configuration>
+      <Platform>Win32</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup>
+    <ConfigurationType>StaticLibrary</ConfigurationType>
+    <CLRSupport>false</CLRSupport>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <Import Project="$(WpfCppProps)" />
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <PropertyGroup Label="Globals">
+    <VCProjectVersion>15.0</VCProjectVersion>
+    <ProjectGuid>{D3D12B8F-41A2-4C6E-9A5D-2F1E8B7C3012}</ProjectGuid>
+    <Keyword>Win32Proj</Keyword>
+    <OutputName>d3d12</OutputName>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <PrecompiledHeader>Use</PrecompiledHeader>
+      <PrecompiledHeaderFile>precomp.hpp</PrecompiledHeaderFile>
+      <AdditionalIncludeDirectories>%(AdditionalIncludeDirectories);$(MsBuildThisFileDirectory)</AdditionalIncludeDirectories>
+      <DisableSpecificWarnings>%(DisableSpecificWarnings);4100;4189;4244;4267;4458</DisableSpecificWarnings>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="precomp.cpp">
+      <PrecompiledHeader>Create</PrecompiledHeader>
+    </ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="D3D12Backend.cpp" />
+    <ClCompile Include="D3D12DeviceManager.cpp" />
+    <ClCompile Include="D3D12GeometryCache.cpp" />
+    <ClCompile Include="D3D12Mesh3DPipeline.cpp" />
+    <ClCompile Include="D3D12ShaderEffectPipeline.cpp" />
+    <ClCompile Include="D3D12LayeredRegionTracker.cpp" />
+    <ClCompile Include="D3D12WucLayerHost.cpp" />
+    <ClCompile Include="D3D12WucHost.cpp" />
+    <ClCompile Include="D3D12RenderTargetBase.cpp" />
+    <ClCompile Include="D3D12HwndRenderTarget.cpp" />
+    <ClCompile Include="D3D12BitmapRenderTarget.cpp" />
+    <ClCompile Include="D3D12SurfaceSharing.cpp" />
+    <ClCompile Include="D3D12MediaEnginePlayer.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="D3D12ShaderConvBridge.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <AdditionalIncludeDirectories>%(AdditionalIncludeDirectories);$(MsBuildThisFileDirectory)shaderconv\Inc</AdditionalIncludeDirectories>
+      <DisableSpecificWarnings>%(DisableSpecificWarnings);4100;4127;4189;4201;4244;4267;4458</DisableSpecificWarnings>
+    </ClCompile>
+    <ClCompile Include="shaderconv\ShaderBinary\ShaderBinary.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <AdditionalIncludeDirectories>%(AdditionalIncludeDirectories);$(MsBuildThisFileDirectory)shaderconv\Inc;$(MsBuildThisFileDirectory)shaderconv\ShaderBinary</AdditionalIncludeDirectories>
+      <DisableSpecificWarnings>%(DisableSpecificWarnings);4018;4100;4127;4189;4201;4244;4245;4267;4310;4324;4389;4456;4457;4458;4459;4505;4701;4702;4706;4996</DisableSpecificWarnings>
+    </ClCompile>
+    <ClCompile Include="shaderconv\ShaderConv\context.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <AdditionalIncludeDirectories>%(AdditionalIncludeDirectories);$(MsBuildThisFileDirectory)shaderconv\Inc;$(MsBuildThisFileDirectory)shaderconv\ShaderConv</AdditionalIncludeDirectories>
+      <DisableSpecificWarnings>%(DisableSpecificWarnings);4018;4100;4127;4189;4201;4244;4245;4267;4310;4324;4389;4456;4457;4458;4459;4505;4701;4702;4706;4996;5051</DisableSpecificWarnings>
+    </ClCompile>
+    <ClCompile Include="shaderconv\ShaderConv\disasm20.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <AdditionalIncludeDirectories>%(AdditionalIncludeDirectories);$(MsBuildThisFileDirectory)shaderconv\Inc;$(MsBuildThisFileDirectory)shaderconv\ShaderConv</AdditionalIncludeDirectories>
+      <DisableSpecificWarnings>%(DisableSpecificWarnings);4018;4100;4127;4189;4201;4244;4245;4267;4310;4324;4389;4456;4457;4458;4459;4505;4701;4702;4706;4996;5051</DisableSpecificWarnings>
+    </ClCompile>
+    <ClCompile Include="shaderconv\ShaderConv\gsconv.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <AdditionalIncludeDirectories>%(AdditionalIncludeDirectories);$(MsBuildThisFileDirectory)shaderconv\Inc;$(MsBuildThisFileDirectory)shaderconv\ShaderConv</AdditionalIncludeDirectories>
+      <DisableSpecificWarnings>%(DisableSpecificWarnings);4018;4100;4127;4189;4201;4244;4245;4267;4310;4324;4389;4456;4457;4458;4459;4505;4701;4702;4706;4996;5051</DisableSpecificWarnings>
+    </ClCompile>
+    <ClCompile Include="shaderconv\ShaderConv\psconv.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <AdditionalIncludeDirectories>%(AdditionalIncludeDirectories);$(MsBuildThisFileDirectory)shaderconv\Inc;$(MsBuildThisFileDirectory)shaderconv\ShaderConv</AdditionalIncludeDirectories>
+      <DisableSpecificWarnings>%(DisableSpecificWarnings);4018;4100;4127;4189;4201;4244;4245;4267;4310;4324;4389;4456;4457;4458;4459;4505;4701;4702;4706;4996</DisableSpecificWarnings>
+    </ClCompile>
+    <ClCompile Include="shaderconv\ShaderConv\ShaderBinaryEx.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <AdditionalIncludeDirectories>%(AdditionalIncludeDirectories);$(MsBuildThisFileDirectory)shaderconv\Inc;$(MsBuildThisFileDirectory)shaderconv\ShaderConv</AdditionalIncludeDirectories>
+      <DisableSpecificWarnings>%(DisableSpecificWarnings);4018;4100;4127;4189;4201;4244;4245;4267;4310;4324;4389;4456;4457;4458;4459;4505;4701;4702;4706;4996</DisableSpecificWarnings>
+    </ClCompile>
+    <ClCompile Include="shaderconv\ShaderConv\ShaderConv.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <AdditionalIncludeDirectories>%(AdditionalIncludeDirectories);$(MsBuildThisFileDirectory)shaderconv\Inc;$(MsBuildThisFileDirectory)shaderconv\ShaderConv</AdditionalIncludeDirectories>
+      <DisableSpecificWarnings>%(DisableSpecificWarnings);4018;4100;4127;4189;4201;4244;4245;4267;4310;4324;4389;4456;4457;4458;4459;4505;4701;4702;4706;4996</DisableSpecificWarnings>
+    </ClCompile>
+    <ClCompile Include="shaderconv\ShaderConv\tlvsconv.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <AdditionalIncludeDirectories>%(AdditionalIncludeDirectories);$(MsBuildThisFileDirectory)shaderconv\Inc;$(MsBuildThisFileDirectory)shaderconv\ShaderConv</AdditionalIncludeDirectories>
+      <DisableSpecificWarnings>%(DisableSpecificWarnings);4018;4100;4127;4189;4201;4244;4245;4267;4310;4324;4389;4456;4457;4458;4459;4505;4701;4702;4706;4996</DisableSpecificWarnings>
+    </ClCompile>
+    <ClCompile Include="shaderconv\ShaderConv\translator.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <AdditionalIncludeDirectories>%(AdditionalIncludeDirectories);$(MsBuildThisFileDirectory)shaderconv\Inc;$(MsBuildThisFileDirectory)shaderconv\ShaderConv</AdditionalIncludeDirectories>
+      <DisableSpecificWarnings>%(DisableSpecificWarnings);4018;4100;4127;4189;4201;4244;4245;4267;4310;4324;4389;4456;4457;4458;4459;4505;4701;4702;4706;4996</DisableSpecificWarnings>
+    </ClCompile>
+    <ClCompile Include="shaderconv\ShaderConv\vsconv.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <AdditionalIncludeDirectories>%(AdditionalIncludeDirectories);$(MsBuildThisFileDirectory)shaderconv\Inc;$(MsBuildThisFileDirectory)shaderconv\ShaderConv</AdditionalIncludeDirectories>
+      <DisableSpecificWarnings>%(DisableSpecificWarnings);4018;4100;4127;4189;4201;4244;4245;4267;4310;4324;4389;4456;4457;4458;4459;4505;4701;4702;4706;4996</DisableSpecificWarnings>
+    </ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="precomp.hpp" />
+    <ClInclude Include="D3D12Backend.h" />
+    <ClInclude Include="D3D12DeviceManager.h" />
+    <ClInclude Include="D3D12GeometryCache.h" />
+    <ClInclude Include="D3D12Mesh3DPipeline.h" />
+    <ClInclude Include="D3D12Mesh3DShaders.h" />
+    <ClInclude Include="D3D12ShaderConvBridge.h" />
+    <ClInclude Include="D3D12ShaderEffectPipeline.h" />
+    <ClInclude Include="D3D12LayeredRegionTracker.h" />
+    <ClInclude Include="D3D12WucLayerHost.h" />
+    <ClInclude Include="D3D12WucHost.h" />
+    <ClInclude Include="D3D12RenderTargetBase.h" />
+    <ClInclude Include="D3D12HwndRenderTarget.h" />
+    <ClInclude Include="D3D12BitmapRenderTarget.h" />
+    <ClInclude Include="D3D12SurfaceSharing.h" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

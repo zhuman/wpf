@@ -1,0 +1,63 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <PlatformTarget>x64</PlatformTarget>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <StartupObject>WpfRenderBench.Program</StartupObject>
+    <AssemblyName>WpfRenderBench</AssemblyName>
+    <RootNamespace>WpfRenderBench</RootNamespace>
+    <NoWarn>$(NoWarn);CA1416</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Resource Include="Shaders\InvertTint.ps" />
+    <Resource Include="Shaders\WaveDistort.ps" />
+  </ItemGroup>
+
+  <!-- Prefer locally built WPF assemblies when present so WpfRenderBench tests new APIs -->
+  <PropertyGroup>
+    <LocalWindowsBaseDll>$(MSBuildThisFileDirectory)..\..\..\..\artifacts\bin\WindowsBase\x64\$(Configuration)\net11.0\WindowsBase.dll</LocalWindowsBaseDll>
+    <LocalDirectWriteForwarderDll>$(MSBuildThisFileDirectory)..\..\..\..\artifacts\bin\DirectWriteForwarder\x64\$(Configuration)\net11.0\DirectWriteForwarder.dll</LocalDirectWriteForwarderDll>
+    <LocalPresentationCoreDll>$(MSBuildThisFileDirectory)..\..\..\..\artifacts\bin\PresentationCore\x64\$(Configuration)\net11.0\PresentationCore.dll</LocalPresentationCoreDll>
+    <LocalPresentationFrameworkDll>$(MSBuildThisFileDirectory)..\..\..\..\artifacts\bin\PresentationFramework\x64\$(Configuration)\net11.0\PresentationFramework.dll</LocalPresentationFrameworkDll>
+    <LocalReachFrameworkDll>$(MSBuildThisFileDirectory)..\..\..\..\artifacts\bin\ReachFramework\x64\$(Configuration)\net11.0\ReachFramework.dll</LocalReachFrameworkDll>
+  </PropertyGroup>
+  <ItemGroup Condition="Exists('$(LocalWindowsBaseDll)')">
+    <Reference Include="$(LocalWindowsBaseDll)">
+      <Private>true</Private>
+    </Reference>
+  </ItemGroup>
+  <ItemGroup Condition="Exists('$(LocalDirectWriteForwarderDll)')">
+    <Reference Include="$(LocalDirectWriteForwarderDll)">
+      <Private>true</Private>
+    </Reference>
+  </ItemGroup>
+  <ItemGroup Condition="Exists('$(LocalPresentationCoreDll)')">
+    <Reference Include="$(LocalPresentationCoreDll)">
+      <Private>true</Private>
+    </Reference>
+  </ItemGroup>
+  <ItemGroup Condition="Exists('$(LocalPresentationFrameworkDll)')">
+    <Reference Include="$(LocalPresentationFrameworkDll)">
+      <Private>true</Private>
+    </Reference>
+  </ItemGroup>
+  <ItemGroup Condition="Exists('$(LocalReachFrameworkDll)')">
+    <Reference Include="$(LocalReachFrameworkDll)">
+      <Private>true</Private>
+    </Reference>
+  </ItemGroup>
+  <Target Name="RemoveInboxWpfAssemblies" AfterTargets="ResolveTargetingPackAssets">
+    <ItemGroup>
+      <Reference Remove="@(Reference)" Condition="Exists('$(LocalWindowsBaseDll)') and '%(Filename)' == 'WindowsBase' and '%(FullPath)' != '$([System.IO.Path]::GetFullPath($(LocalWindowsBaseDll)))'" />
+      <Reference Remove="@(Reference)" Condition="Exists('$(LocalDirectWriteForwarderDll)') and '%(Filename)' == 'DirectWriteForwarder' and '%(FullPath)' != '$([System.IO.Path]::GetFullPath($(LocalDirectWriteForwarderDll)))'" />
+      <Reference Remove="@(Reference)" Condition="Exists('$(LocalPresentationCoreDll)') and '%(Filename)' == 'PresentationCore' and '%(FullPath)' != '$([System.IO.Path]::GetFullPath($(LocalPresentationCoreDll)))'" />
+      <Reference Remove="@(Reference)" Condition="Exists('$(LocalPresentationFrameworkDll)') and '%(Filename)' == 'PresentationFramework' and '%(FullPath)' != '$([System.IO.Path]::GetFullPath($(LocalPresentationFrameworkDll)))'" />
+      <Reference Remove="@(Reference)" Condition="Exists('$(LocalReachFrameworkDll)') and '%(Filename)' == 'ReachFramework' and '%(FullPath)' != '$([System.IO.Path]::GetFullPath($(LocalReachFrameworkDll)))'" />
+    </ItemGroup>
+  </Target>
+</Project>

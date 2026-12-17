@@ -54,6 +54,18 @@ namespace System.Windows.Media
                 TextOptionsInternal.TextHintingModeProperty.AddOwner(
                         typeof(TextOptions));
 
+        /// <summary> Color font enabled property </summary>
+        public static readonly DependencyProperty IsColorFontEnabledProperty =
+                DependencyProperty.RegisterAttached(
+                        "IsColorFontEnabled",
+                        typeof(bool),
+                        typeof(TextOptions),
+                        new FrameworkPropertyMetadata(
+                                false,
+                                FrameworkPropertyMetadataOptions.AffectsMeasure
+                                    | FrameworkPropertyMetadataOptions.AffectsRender
+                                    | FrameworkPropertyMetadataOptions.Inherits));
+
         #endregion Dependency Properties
 
         
@@ -100,6 +112,21 @@ namespace System.Windows.Media
             ArgumentNullException.ThrowIfNull(element);
 
             return (TextHintingMode)element.GetValue(TextHintingModeProperty);
+        }
+
+        public static void SetIsColorFontEnabled(DependencyObject element, bool value)
+        {
+            ArgumentNullException.ThrowIfNull(element);
+
+            element.SetValue(IsColorFontEnabledProperty, value);
+        }
+
+        [AttachedPropertyBrowsableForType(typeof(DependencyObject))]
+        public static bool GetIsColorFontEnabled(DependencyObject element)
+        {
+            ArgumentNullException.ThrowIfNull(element);
+
+            return (bool)element.GetValue(IsColorFontEnabledProperty);
         }
 
         #endregion Attached Properties Getters and Setters

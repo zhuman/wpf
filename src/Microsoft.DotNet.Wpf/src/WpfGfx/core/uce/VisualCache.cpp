@@ -10,6 +10,7 @@
 //-----------------------------------------------------------------------------
 
 #include "precomp.hpp"
+#include "..\d3d12\D3D12Backend.h"
 
 MtDefine(CMilVisualCache, MILRender, "VisualCache resource");
 
@@ -477,7 +478,8 @@ CMilVisualCache::Update(
         //
         
         if (hasResidentDisplay || 
-            parentRTType == SWRasterRenderTarget) 
+            parentRTType == SWRasterRenderTarget ||
+            IsD3D12BackendEnabled()) 
         {        
             IFC(GetRealizationDimensions(pIRTInternal, &realizationDimensions));
             
@@ -727,7 +729,8 @@ CMilVisualCache::GetRenderTargetBitmap (
 
     DWORD rtType;
     IFC(pBaseIRT->GetType(&rtType));
-    if (HasRenderingModeChanged(rtType))
+    if (HasRenderingModeChanged(rtType) ||
+        (IsD3D12BackendEnabled() && m_pIRenderTargetBitmap == NULL))
     {
         fNeedsDisplayUpdate = true;
     }

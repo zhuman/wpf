@@ -23,6 +23,7 @@ Environment:
 --*/
 
 #include "precomp.hpp"
+#include "..\d3d12\D3D12Backend.h"
 
 MtDefine(DashArray, MILRender, "DashArray");
 
@@ -701,6 +702,25 @@ HRESULT WINAPI MilUtility_PathGeometryHitTest(
     IFCNULL(pHitPoint);
     IFCNULL(pfIsHit);
 
+    if (IsD3D12BackendEnabled())
+    {
+        HRESULT hrD2D = D3D12HitTestPathGeometry(
+            pMatrix,
+            pPenData,
+            pDashArray,
+            fillRule,
+            pPathData,
+            nSize,
+            rThreshold,
+            fRelative,
+            pHitPoint,
+            pfIsHit);
+        if (hrD2D == S_OK)
+        {
+            goto Cleanup;
+        }
+    }
+
     {
         BOOL fIsNear;
         CMILMatrix matrix(pMatrix);
@@ -772,6 +792,26 @@ HRESULT WINAPI MilUtility_PathGeometryHitTestPathGeometry(
     IFCNULL(pPathData1);
     IFCNULL(pPathData2);
     IFCNULL(pRelation);
+
+    if (IsD3D12BackendEnabled())
+    {
+        HRESULT hrD2D = D3D12HitTestPathGeometryRelation(
+            pMatrix1,
+            fillRule1,
+            pPathData1,
+            nSize1,
+            pMatrix2,
+            fillRule2,
+            pPathData2,
+            nSize2,
+            rTolerance,
+            fRelative,
+            pRelation);
+        if (hrD2D == S_OK)
+        {
+            goto Cleanup;
+        }
+    }
 
     {
         CMILMatrix matrix1(pMatrix1);

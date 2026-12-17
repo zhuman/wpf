@@ -197,6 +197,21 @@ public:
         return (m_pPath->Flags & MilPathGeometryFlags::IsRegionData) != 0;
     }
 
+    virtual bool TryGetRawPathData(
+        __deref_out_opt const MilPathGeometry **ppPathData,
+        __out_ecount(1) UINT *pnSize,
+        __deref_out_opt const CMILMatrix **ppMatrix) const
+    {
+        if (!m_pPath || m_nSize < sizeof(MilPathGeometry))
+        {
+            return false;
+        }
+        if (ppPathData) *ppPathData = m_pPath;
+        if (pnSize) *pnSize = m_nSize;
+        if (ppMatrix) *ppMatrix = m_pMatrix;
+        return true;
+    }
+
     // Other methods
     bool NextFigure() const;
     bool PrevFigure() const;

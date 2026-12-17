@@ -11341,6 +11341,23 @@ namespace System.Windows.Interop
         public static bool IsBrowserHosted { get { throw null; } }
         public static System.Uri Source { get { throw null; } }
     }
+    public partial class CompositionVisualHost : System.Windows.FrameworkElement, System.IDisposable
+    {
+        public static readonly System.Windows.DependencyProperty FallbackColorProperty;
+        public static readonly System.Windows.DependencyProperty IsPromotedHitTestVisibleProperty;
+        public static readonly System.Windows.DependencyProperty VisualPointerProperty;
+        public CompositionVisualHost() { }
+        public System.Windows.Media.Color FallbackColor { get { throw null; } set { } }
+        public bool IsPromotedHitTestVisible { get { throw null; } set { } }
+        public System.IntPtr VisualPointer { get { throw null; } set { } }
+        public void Dispose() { }
+        protected virtual void Dispose(bool disposing) { }
+        protected override void OnDpiChanged(System.Windows.DpiScale oldDpi, System.Windows.DpiScale newDpi) { }
+        protected override void OnRender(System.Windows.Media.DrawingContext drawingContext) { }
+        protected internal override void OnRenderSizeChanged(System.Windows.SizeChangedInfo sizeInfo) { }
+        public void SetSolidColorVisual(System.Windows.Media.Color color, double cornerRadius = 0, bool animatePulse = false) { }
+        public void SetVisual(System.IntPtr wucVisualPointer) { }
+    }
     public sealed partial class DynamicScriptObject : System.Dynamic.DynamicObject
     {
         internal DynamicScriptObject() { }
@@ -11405,6 +11422,25 @@ namespace System.Windows.Interop
         System.Windows.Threading.DispatcherOperationCallback RefreshCallback { get; set; }
         System.Windows.Threading.DispatcherOperationCallback StopCallback { get; set; }
         void UpdateProgress(long bytesDownloaded, long bytesTotal);
+    }
+    public partial class SwapChainSurfaceHost : System.Windows.FrameworkElement, System.IDisposable
+    {
+        public static readonly System.Windows.DependencyProperty FallbackColorProperty;
+        public static readonly System.Windows.DependencyProperty IsPromotedHitTestVisibleProperty;
+        public static readonly System.Windows.DependencyProperty SurfaceHandleProperty;
+        public static readonly System.Windows.DependencyProperty SwapChainPointerProperty;
+        public SwapChainSurfaceHost() { }
+        public System.Windows.Media.Color FallbackColor { get { throw null; } set { } }
+        public bool IsPromotedHitTestVisible { get { throw null; } set { } }
+        public System.IntPtr SurfaceHandle { get { throw null; } set { } }
+        public System.IntPtr SwapChainPointer { get { throw null; } set { } }
+        public void Dispose() { }
+        protected virtual void Dispose(bool disposing) { }
+        protected override void OnDpiChanged(System.Windows.DpiScale oldDpi, System.Windows.DpiScale newDpi) { }
+        protected override void OnRender(System.Windows.Media.DrawingContext drawingContext) { }
+        protected internal override void OnRenderSizeChanged(System.Windows.SizeChangedInfo sizeInfo) { }
+        public void SetSurfaceHandle(System.IntPtr sharedSurfaceHandle) { }
+        public void SetSwapChain(System.IntPtr dxgiSwapChainPointer) { }
     }
     public sealed partial class WindowInteropHelper
     {
@@ -11773,12 +11809,15 @@ namespace System.Windows.Media
     }
     public static partial class TextOptions
     {
+        public static readonly System.Windows.DependencyProperty IsColorFontEnabledProperty;
         public static readonly System.Windows.DependencyProperty TextFormattingModeProperty;
         public static readonly System.Windows.DependencyProperty TextHintingModeProperty;
         public static readonly System.Windows.DependencyProperty TextRenderingModeProperty;
+        public static bool GetIsColorFontEnabled(System.Windows.DependencyObject element) { throw null; }
         public static System.Windows.Media.TextFormattingMode GetTextFormattingMode(System.Windows.DependencyObject element) { throw null; }
         public static System.Windows.Media.TextHintingMode GetTextHintingMode(System.Windows.DependencyObject element) { throw null; }
         public static System.Windows.Media.TextRenderingMode GetTextRenderingMode(System.Windows.DependencyObject element) { throw null; }
+        public static void SetIsColorFontEnabled(System.Windows.DependencyObject element, bool value) { }
         public static void SetTextFormattingMode(System.Windows.DependencyObject element, System.Windows.Media.TextFormattingMode value) { }
         public static void SetTextHintingMode(System.Windows.DependencyObject element, System.Windows.Media.TextHintingMode value) { }
         public static void SetTextRenderingMode(System.Windows.DependencyObject element, System.Windows.Media.TextRenderingMode value) { }

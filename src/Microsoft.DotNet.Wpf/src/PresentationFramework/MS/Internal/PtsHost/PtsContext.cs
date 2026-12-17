@@ -40,17 +40,19 @@ namespace MS.Internal.PtsHost
         /// required. The first element always contains index to the next
         /// free entry. All free entries are forming a linked list.
         /// </remarks>
-        internal PtsContext(bool isOptimalParagraphEnabled, TextFormattingMode textFormattingMode)
+        internal PtsContext(bool isOptimalParagraphEnabled, TextFormattingMode textFormattingMode, bool isColorFontEnabled = false)
         {
             _pages = new ArrayList(1);
             _pageBreakRecords = new ArrayList(1);
             _unmanagedHandles = new HandleIndex[_defaultHandlesCapacity]; // Limit initial size
             _isOptimalParagraphEnabled = isOptimalParagraphEnabled;
+            _textFormattingMode = textFormattingMode;
+            _isColorFontEnabled = isColorFontEnabled;
 
             BuildFreeList(1); // 1 is the first free index in UnmanagedHandles array
 
             // Acquire PTS Context
-            _ptsHost = PtsCache.AcquireContext(this, textFormattingMode);
+            _ptsHost = PtsCache.AcquireContext(this, textFormattingMode, isColorFontEnabled);
         }
 
         #endregion Constructors
@@ -388,6 +390,16 @@ namespace MS.Internal.PtsHost
             get { return _isOptimalParagraphEnabled; }
         }
 
+        internal TextFormattingMode TextFormattingMode
+        {
+            get { return _textFormattingMode; }
+        }
+
+        internal bool IsColorFontEnabled
+        {
+            get { return _isColorFontEnabled; }
+        }
+
         /// <summary>
         /// Text formatter context for this pts context
         /// </summary>
@@ -599,6 +611,9 @@ namespace MS.Internal.PtsHost
         /// Whether optimal paragraph is enabled for this ptscontext
         /// </summary>
         private bool _isOptimalParagraphEnabled;
+
+        private TextFormattingMode _textFormattingMode;
+        private bool _isColorFontEnabled;
 
         /// <summary>
         /// TextFormatter - Used only in optimal mode

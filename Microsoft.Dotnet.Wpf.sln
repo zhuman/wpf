@@ -33,7 +33,7 @@ Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "Microsoft.DotNet.Wpf.Projec
 EndProject
 Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "WindowsBase", "src\Microsoft.DotNet.Wpf\src\WindowsBase\WindowsBase.csproj", "{FA69991B-9696-42D0-A5C7-F5E73F0DEE9E}"
 EndProject
-Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "DirectWriteForwarder", "src\Microsoft.DotNet.Wpf\src\DirectWriteForwarder\DirectWriteForwarder.vcxproj", "{50A5318F-3B9A-48B9-9615-D5FA9D6D9C3E}"
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "DirectWriteForwarder", "src\Microsoft.DotNet.Wpf\src\DirectWriteForwarder\DirectWriteForwarder.csproj", "{50A5318F-3B9A-48B9-9615-D5FA9D6D9C3E}"
 EndProject
 Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "PresentationCore", "src\Microsoft.DotNet.Wpf\src\PresentationCore\PresentationCore.csproj", "{74C63A45-EAE5-407A-9F89-E0C6BC604841}"
 EndProject
@@ -496,16 +496,14 @@ Global
 		{50A5318F-3B9A-48B9-9615-D5FA9D6D9C3E}.Debug|arm64.Build.0 = Debug|arm64
 		{50A5318F-3B9A-48B9-9615-D5FA9D6D9C3E}.Debug|x64.ActiveCfg = Debug|x64
 		{50A5318F-3B9A-48B9-9615-D5FA9D6D9C3E}.Debug|x64.Build.0 = Debug|x64
-		{50A5318F-3B9A-48B9-9615-D5FA9D6D9C3E}.Debug|x86.ActiveCfg = Debug|Win32
-		{50A5318F-3B9A-48B9-9615-D5FA9D6D9C3E}.Debug|x86.Build.0 = Debug|Win32
-		{50A5318F-3B9A-48B9-9615-D5FA9D6D9C3E}.Debug|x86.Deploy.0 = Debug|Win32
+		{50A5318F-3B9A-48B9-9615-D5FA9D6D9C3E}.Debug|x86.ActiveCfg = Debug|x86
+		{50A5318F-3B9A-48B9-9615-D5FA9D6D9C3E}.Debug|x86.Build.0 = Debug|x86
 		{50A5318F-3B9A-48B9-9615-D5FA9D6D9C3E}.Release|arm64.ActiveCfg = Release|arm64
 		{50A5318F-3B9A-48B9-9615-D5FA9D6D9C3E}.Release|arm64.Build.0 = Release|arm64
 		{50A5318F-3B9A-48B9-9615-D5FA9D6D9C3E}.Release|x64.ActiveCfg = Release|x64
 		{50A5318F-3B9A-48B9-9615-D5FA9D6D9C3E}.Release|x64.Build.0 = Release|x64
-		{50A5318F-3B9A-48B9-9615-D5FA9D6D9C3E}.Release|x86.ActiveCfg = Release|Win32
-		{50A5318F-3B9A-48B9-9615-D5FA9D6D9C3E}.Release|x86.Build.0 = Release|Win32
-		{50A5318F-3B9A-48B9-9615-D5FA9D6D9C3E}.Release|x86.Deploy.0 = Release|Win32
+		{50A5318F-3B9A-48B9-9615-D5FA9D6D9C3E}.Release|x86.ActiveCfg = Release|x86
+		{50A5318F-3B9A-48B9-9615-D5FA9D6D9C3E}.Release|x86.Build.0 = Release|x86
 		{74C63A45-EAE5-407A-9F89-E0C6BC604841}.Debug|arm64.ActiveCfg = Debug|arm64
 		{74C63A45-EAE5-407A-9F89-E0C6BC604841}.Debug|arm64.Build.0 = Debug|arm64
 		{74C63A45-EAE5-407A-9F89-E0C6BC604841}.Debug|x64.ActiveCfg = Debug|x64

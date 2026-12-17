@@ -88,6 +88,35 @@ typedef struct
 {
     MILCMD Type;
     HMIL_RESOURCE Handle;
+    UINT64 pSharedSurfaceSet;
+} MILCMD_GRAPHICSSURFACEIMAGE;
+
+typedef struct
+{
+    MILCMD Type;
+    HMIL_RESOURCE Handle;
+    UINT32 SlotId;
+    UINT32 PrevSlotId;
+    UINT64 ProducerFenceValue;
+    UINT64 ReleaseFenceValue;
+    UINT64 PresentSequence;
+    UINT32 DirtyRectCount;
+    UINT32 Reserved;
+} MILCMD_GRAPHICSSURFACEIMAGE_PRESENT;
+
+typedef struct
+{
+    MILCMD Type;
+    HMIL_RESOURCE Handle;
+    UINT32 SlotId;
+    UINT32 Reserved;
+    UINT64 ReleaseFenceValue;
+} MILCMD_GRAPHICSSURFACEIMAGE_UNREGISTER;
+
+typedef struct
+{
+    MILCMD Type;
+    HMIL_RESOURCE Handle;
     IWICBitmapSource* pIBitmap;
 } MILCMD_BITMAP_SOURCE;
 
@@ -239,6 +268,14 @@ typedef struct
     HMIL_RESOURCE Handle;
     MilRenderOptions renderOptions;
 } MILCMD_VISUAL_SETRENDEROPTIONS;
+
+typedef struct
+{
+    MILCMD Type;
+    HMIL_RESOURCE Handle;
+    MilColorFontMode::Enum mode;
+    UINT32 colorPaletteIndex;
+} MILCMD_VISUAL_SETCOLORFONTMODE;
 
 typedef struct
 {

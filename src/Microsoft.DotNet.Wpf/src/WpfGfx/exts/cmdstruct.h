@@ -178,5 +178,9 @@ static MILCOMMAND MarshalCommands[] =
     /* 0x8b */ { "MILCMD_DRAWINGGROUP", "milcore!MILCMD_DRAWINGGROUP", true, false, 0, 0, 0 }, // MilCmdDrawingGroup
     /* 0x8c */ { "MILCMD_GUIDELINESET", "milcore!MILCMD_GUIDELINESET", true, false, 0, 0, 0 }, // MilCmdGuidelineSet
     /* 0x8d */ { "MILCMD_BITMAPCACHE", "milcore!MILCMD_BITMAPCACHE", false, false, 0, 0, 0 }, // MilCmdBitmapCache
+    /* 0x8e */ { "MILCMD_GRAPHICSSURFACEIMAGE", "milcore!MILCMD_GRAPHICSSURFACEIMAGE", false, false, 0, 0, 0 }, // MilCmdGraphicsSurfaceImage
+    /* 0x8f */ { "MILCMD_GRAPHICSSURFACEIMAGE_PRESENT", "milcore!MILCMD_GRAPHICSSURFACEIMAGE_PRESENT", true, false, 0, 0, 0 }, // MilCmdGraphicsSurfaceImagePresent
+    /* 0x90 */ { "MILCMD_GRAPHICSSURFACEIMAGE_UNREGISTER", "milcore!MILCMD_GRAPHICSSURFACEIMAGE_UNREGISTER", false, false, 0, 0, 0 }, // MilCmdGraphicsSurfaceImageUnregister
+    /* 0x91 */ { "MILCMD_VISUAL_SETCOLORFONTMODE", "milcore!MILCMD_VISUAL_SETCOLORFONTMODE", false, false, 0, 0, 0 }, // MilCmdVisualSetColorFontMode
 };
 

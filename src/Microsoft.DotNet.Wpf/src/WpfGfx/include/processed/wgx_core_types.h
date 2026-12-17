@@ -556,6 +556,29 @@ BEGIN_MILENUM( MilTextHintingMode )
 END_MILENUM
 
 //
+// Enum used for specifying whether OpenType color fonts (COLR/SVG/bitmap)
+// are enabled for text rendering in a visual subtree.
+//
+BEGIN_MILENUM( MilColorFontMode )
+    //
+    // Inherit from parent visual (defaults to Disabled at root)
+    //
+    Auto = 0,
+
+    //
+    // Render glyphs strictly monochrome
+    //
+    Disabled = 1,
+
+    //
+    // Render OpenType color glyphs when present
+    //
+    Enabled = 2,
+
+    Last,
+END_MILENUM
+
+//
 // Type of blur kernel to use.
 //
 BEGIN_MILENUM( MilKernelType )
@@ -1792,7 +1815,8 @@ enum MIL_RESOURCE_TYPE
     /* 0x5f */ TYPE_BITMAPSOURCE = 95,
     /* 0x60 */ TYPE_DOUBLEBUFFEREDBITMAP = 96,
     /* 0x61 */ TYPE_D3DIMAGE = 97,
-    /* 0x62 */ TYPE_LAST = 98,
+    /* 0x62 */ TYPE_GRAPHICSSURFACEIMAGE = 98,
+    /* 0x63 */ TYPE_LAST = 99,
     /* ---- */ TYPE_FORCE_DWORD = 0xFFFFFFFF
 };
 
@@ -1966,6 +1990,10 @@ typedef enum
     /* 0x8b */ MilCmdDrawingGroup                            = 0x8b,
     /* 0x8c */ MilCmdGuidelineSet                            = 0x8c,
     /* 0x8d */ MilCmdBitmapCache                             = 0x8d,
+    /* 0x8e */ MilCmdGraphicsSurfaceImage                    = 0x8e,
+    /* 0x8f */ MilCmdGraphicsSurfaceImagePresent             = 0x8f,
+    /* 0x90 */ MilCmdGraphicsSurfaceImageUnregister          = 0x90,
+    /* 0x91 */ MilCmdVisualSetColorFontMode                  = 0x91,
 
 #if DBG
     //
@@ -1978,7 +2006,7 @@ typedef enum
     // debug/retail and managed/unmanaged code.
     //
 
-    /* 0x8e */ MilCmdValidateStructureOrder                  = 0x8e
+    /* 0x91 */ MilCmdValidateStructureOrder                  = 0x91
 #endif
 } MILCMD;
 
@@ -2054,6 +2082,35 @@ struct MILCMD_D3DIMAGE_PRESENT
     MILCMD Type;
     HMIL_RESOURCE Handle;
     UINT64 hEvent;
+};
+
+struct MILCMD_GRAPHICSSURFACEIMAGE
+{
+    MILCMD Type;
+    HMIL_RESOURCE Handle;
+    UINT64 pSharedSurfaceSet;
+};
+
+struct MILCMD_GRAPHICSSURFACEIMAGE_PRESENT
+{
+    MILCMD Type;
+    HMIL_RESOURCE Handle;
+    UINT32 SlotId;
+    UINT32 PrevSlotId;
+    UINT64 ProducerFenceValue;
+    UINT64 ReleaseFenceValue;
+    UINT64 PresentSequence;
+    UINT32 DirtyRectCount;
+    UINT32 Reserved;
+};
+
+struct MILCMD_GRAPHICSSURFACEIMAGE_UNREGISTER
+{
+    MILCMD Type;
+    HMIL_RESOURCE Handle;
+    UINT32 SlotId;
+    UINT32 Reserved;
+    UINT64 ReleaseFenceValue;
 };
 
 struct MILCMD_BITMAP_SOURCE
@@ -2210,6 +2267,14 @@ struct MILCMD_VISUAL_SETRENDEROPTIONS
     MILCMD Type;
     HMIL_RESOURCE Handle;
     MilRenderOptions renderOptions;
+};
+
+struct MILCMD_VISUAL_SETCOLORFONTMODE
+{
+    MILCMD Type;
+    HMIL_RESOURCE Handle;
+    MilColorFontMode::Enum mode;
+    UINT32 colorPaletteIndex;
 };
 
 struct MILCMD_VISUAL_SETCONTENT

@@ -84,6 +84,12 @@ namespace System.Windows.Interop
         private static WindowMessage s_DisplayDevicesAvailabilityChanged;
 
         /// <summary>
+        /// Posted by the native D3D12 layered region tracker when a new throttled HRGN is ready
+        /// to apply on the HWND's owning UI thread via SetWindowRgn.
+        /// </summary>
+        private static WindowMessage s_applyLayeredRegion;
+
+        /// <summary>
         /// This is returned by <see cref="HandleMessage(WindowMessage, IntPtr, IntPtr)"/>
         /// when a Window message handled exclusively by it.
         /// </summary>
@@ -209,6 +215,8 @@ namespace System.Windows.Interop
             s_needsRePresentOnWake = UnsafeNativeMethods.RegisterWindowMessage("NeedsRePresentOnWake");
             s_DisplayDevicesAvailabilityChanged =
                 UnsafeNativeMethods.RegisterWindowMessage("DisplayDevicesAvailabilityChanged");
+            s_applyLayeredRegion =
+                UnsafeNativeMethods.RegisterWindowMessage("WPF_D3D12_APPLY_LAYERED_RGN");
         }
 
         /// <summary>
@@ -948,7 +956,15 @@ namespace System.Windows.Interop
             // fact when adding additional custom-message handling here. So far,
             // the custom-messages being handled here seem immune to the possibility
             // of this HwndTarget having been disposed.
-            if (msg == s_DisplayDevicesAvailabilityChanged)
+            if (msg == s_applyLayeredRegion)
+            {
+                if (!IsDisposed && _hWnd.h != IntPtr.Zero)
+                {
+                    MS.Win32.PresentationCore.UnsafeNativeMethods.MilWuc.ApplyPendingLayeredRegion(_hWnd.h);
+                }
+                return Handled;
+            }
+            else if (msg == s_DisplayDevicesAvailabilityChanged)
             {
                 _displayDevicesAvailable = (wparam.ToInt32() != 0);
                 if (_displayDevicesAvailable && _wasWmPaintProcessingDeferred)
@@ -1150,9 +1166,22 @@ namespace System.Windows.Interop
                         {
                             if(UsesPerPixelOpacity)
                             {
-                                // We need layered composition to accomplish per-pixel opacity.
-                                //
-                                styleStruct->styleNew |= NativeMethods.WS_EX_LAYERED;
+                                bool useGpuLayered =
+                                    ((styleStruct->styleOld & NativeMethods.WS_EX_NOREDIRECTIONBITMAP) != 0) ||
+                                    (((styleStruct->styleOld & NativeMethods.WS_EX_LAYERED) == 0) &&
+                                     MS.Win32.PresentationCore.UnsafeNativeMethods.MilWuc.IsGpuLayeredPresentEnabled());
+
+                                if (useGpuLayered)
+                                {
+                                    // Preserve GPU-flipped WUC no-redirection style instead of forcing GDI WS_EX_LAYERED.
+                                    styleStruct->styleNew |= NativeMethods.WS_EX_NOREDIRECTIONBITMAP;
+                                    styleStruct->styleNew &= (~NativeMethods.WS_EX_LAYERED);
+                                }
+                                else
+                                {
+                                    // We need layered composition to accomplish per-pixel opacity.
+                                    styleStruct->styleNew |= NativeMethods.WS_EX_LAYERED;
+                                }
                             }
                             else
                             {
@@ -1368,9 +1397,10 @@ namespace System.Windows.Interop
             // which would mean we need to do a full paint when it
             // won't cause a problem.
             //
+            bool isGpuLayered = (retval & NativeMethods.WS_EX_NOREDIRECTIONBITMAP) != 0;
+            bool isGdiLayered = (retval & NativeMethods.WS_EX_LAYERED) != 0;
             if (rcPaint.IsEmpty
-                && ((retval & NativeMethods.WS_EX_LAYERED) != 0)
-                && !UnsafeNativeMethods.GetLayeredWindowAttributes(_hWnd.MakeHandleRef(this), IntPtr.Zero, IntPtr.Zero, IntPtr.Zero)
+                && (isGpuLayered || (isGdiLayered && !UnsafeNativeMethods.GetLayeredWindowAttributes(_hWnd.MakeHandleRef(this), IntPtr.Zero, IntPtr.Zero, IntPtr.Zero)))
                 && !_isSessionDisconnected
                 && !_isMinimized
                 && (!_isSuspended || (UnsafeNativeMethods.GetSystemMetrics(SM.REMOTESESSION) != 0))) // Checking if we are in a remote session works around the fact that power
@@ -2150,6 +2180,7 @@ namespace System.Windows.Interop
             Int32 exStyle = UnsafeNativeMethods.GetWindowLong(_hWnd.MakeHandleRef(this), NativeMethods.GWL_EXSTYLE);
 
             bool isLayered = (exStyle & NativeMethods.WS_EX_LAYERED) != 0;
+            bool isGpuLayered = (exStyle & NativeMethods.WS_EX_NOREDIRECTIONBITMAP) != 0;
 
             bool isChild = (style & NativeMethods.WS_CHILD) != 0;
             bool isRTL = (exStyle & NativeMethods.WS_EX_LAYOUTRTL) != 0;
@@ -2173,7 +2204,15 @@ namespace System.Windows.Interop
                 flags |= MILTransparencyFlags.PerPixelAlpha;
             }
 
-            if (!isLayered && flags != MILTransparencyFlags.Opaque)
+            if (isGpuLayered && flags != MILTransparencyFlags.Opaque)
+            {
+                // GPU-flipped WUC layered window: never apply GDI WS_EX_LAYERED or UpdateLayeredWindow.
+                if (isLayered)
+                {
+                    UnsafeNativeMethods.SetWindowLong(_hWnd.MakeHandleRef(this), NativeMethods.GWL_EXSTYLE, new IntPtr(exStyle & ~NativeMethods.WS_EX_LAYERED));
+                }
+            }
+            else if (!isLayered && flags != MILTransparencyFlags.Opaque)
             {
                 // The window is not layered, but it should be -- set the layered flag.
                 UnsafeNativeMethods.SetWindowLong(_hWnd.MakeHandleRef(this), NativeMethods.GWL_EXSTYLE, new IntPtr(exStyle | NativeMethods.WS_EX_LAYERED));
@@ -2183,7 +2222,7 @@ namespace System.Windows.Interop
                 // The window is layered but should not be -- unset the layered flag.
                 UnsafeNativeMethods.SetWindowLong(_hWnd.MakeHandleRef(this), NativeMethods.GWL_EXSTYLE, new IntPtr(exStyle & ~NativeMethods.WS_EX_LAYERED));
             }
-            else if(isLayered && flags != MILTransparencyFlags.Opaque && _isRenderTargetEnabled && (width == 0 || height == 0))
+            else if(isLayered && !isGpuLayered && flags != MILTransparencyFlags.Opaque && _isRenderTargetEnabled && (width == 0 || height == 0))
             {
                 // The window is already layered, and it should be.  But we are enabling a window
                 // that is has a 0-size dimension.  This may cause us to leave the last sprite

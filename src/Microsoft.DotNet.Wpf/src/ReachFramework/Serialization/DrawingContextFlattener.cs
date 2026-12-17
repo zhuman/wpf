@@ -45,6 +45,9 @@ namespace System.Windows.Xps.Serialization
         // Pushed combined clipping in world space.
         private List<Geometry> _fullClip = new List<Geometry>();
 
+        // Pushed effective TextOptions.IsColorFontEnabled state.
+        private List<bool> _colorFontEnabled = new List<bool>();
+
         private Size     _pageSize;
 
         // Used to track visual brushes whos visuals are being traversed. We do this to detect cycles in the visual tree
@@ -75,7 +78,8 @@ namespace System.Windows.Xps.Serialization
             String nameAttr,
             Visual node,
             Uri navigateUri,
-            EdgeMode edgeMode)
+            EdgeMode edgeMode,
+            bool? isColorFontEnabled = null)
         {
             Debug.Assert(Utility.IsValid(opacity), "Invalid opacity should clip subtree");
 
@@ -125,6 +129,7 @@ namespace System.Windows.Xps.Serialization
             }
 
             _fullClip.Add(clip);
+            _colorFontEnabled.Add(isColorFontEnabled ?? IsColorFontEnabled);
         }
 
         /// <summary>
@@ -135,11 +140,31 @@ namespace System.Windows.Xps.Serialization
             _dc.Pop();
 
             Debug.Assert(_fullTransform.Count == _fullClip.Count);
+            Debug.Assert(_fullTransform.Count == _colorFontEnabled.Count);
 
             int lastIndex = _fullTransform.Count - 1;
 
             _fullTransform.RemoveAt(lastIndex);
             _fullClip.RemoveAt(lastIndex);
+            _colorFontEnabled.RemoveAt(lastIndex);
+        }
+
+        /// <summary>
+        /// Effective TextOptions.IsColorFontEnabled value at the current tree depth.
+        /// </summary>
+        public bool IsColorFontEnabled
+        {
+            get
+            {
+                if (_colorFontEnabled.Count == 0)
+                {
+                    return false;
+                }
+                else
+                {
+                    return _colorFontEnabled[_colorFontEnabled.Count - 1];
+                }
+            }
         }
 
         /// <summary>
@@ -445,6 +470,80 @@ namespace System.Windows.Xps.Serialization
         {
             if (glyphRun != null)
             {
+                if (IsColorFontEnabled)
+                {
+                    ColorGlyphRunDecomposeStatus status = glyphRun.TryTranslateColorGlyphRun(out ColorGlyphRunLayer[] layers);
+
+                    if (status == ColorGlyphRunDecomposeStatus.VectorLayers)
+                    {
+                        if (layers != null && layers.Length > 0)
+                        {
+                            Brush reducedForeground = null;
+                            bool foregroundReduced = false;
+
+                            for (int i = 0; i < layers.Length; i++)
+                            {
+                                ColorGlyphRunLayer layer = layers[i];
+                                Brush layerBrush;
+                                if (layer.UseForegroundBrush)
+                                {
+                                    if (!foregroundReduced)
+                                    {
+                                        reducedForeground = ReduceBrush(foreground, glyphRun.ComputeInkBoundingBox());
+                                        foregroundReduced = true;
+                                    }
+                                    layerBrush = reducedForeground;
+                                }
+                                else
+                                {
+                                    SolidColorBrush solidBrush = new SolidColorBrush(layer.Color);
+                                    solidBrush.Freeze();
+                                    layerBrush = solidBrush;
+                                }
+
+                                _dc.DrawGlyphRun(layerBrush, layer.GlyphRun);
+                            }
+                        }
+
+                        return;
+                    }
+
+                    if (status == ColorGlyphRunDecomposeStatus.RequiresRasterization)
+                    {
+                        Rect bounds = glyphRun.ComputeInkBoundingBox();
+                        Rect alignmentBox = glyphRun.ComputeAlignmentBox();
+                        if (!alignmentBox.IsEmpty)
+                        {
+                            alignmentBox.Offset(glyphRun.BaselineOrigin.X, glyphRun.BaselineOrigin.Y);
+                            bounds.Union(alignmentBox);
+                        }
+
+                        foreground = ReduceBrush(foreground, bounds);
+
+                        if (Utility.IsRenderVisible(bounds))
+                        {
+                            GlyphRunDrawing glyphDrawing = new GlyphRunDrawing(foreground, glyphRun);
+                            BitmapSource bitmap = Utility.RasterizeDrawing(
+                                glyphDrawing,
+                                bounds,
+                                Transform,
+                                out Matrix bitmapToDrawingTransform,
+                                isColorFontEnabled: true);
+
+                            if (bitmap != null)
+                            {
+                                _dc.Push(bitmapToDrawingTransform, null, 1.0, null, Rect.Empty, /*onePrimitive=*/true, null, null, null, EdgeMode.Unspecified);
+                                _dc.DrawImage(bitmap, new Rect(0, 0, bitmap.Width, bitmap.Height));
+                                _dc.Pop();
+                                return;
+                            }
+                        }
+
+                        _dc.DrawGlyphRun(foreground, glyphRun);
+                        return;
+                    }
+                }
+
                 foreground = ReduceBrush(foreground, glyphRun.ComputeInkBoundingBox());
 
                 // foreground may be null, but glyphrun may still be a hyperlink

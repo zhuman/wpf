@@ -405,8 +405,7 @@ namespace System.Windows.Media.TextFormatting
 
             return
                     _shapeTypeface.Equals(charShape._shapeTypeface)
-                // Extended characters need to be shaped by surrogate shaper. They cannot be shaped together with non-exteneded characters.
-                && (_textItem.HasExtendedCharacter) == (charShape._textItem.HasExtendedCharacter)
+                // DirectWrite shapes mixed BMP and supplementary characters together (e.g. ZWJ emoji sequences across Runs).
                 && _emSize == charShape._emSize
                 && (
                     _properties.CultureInfo == null ?

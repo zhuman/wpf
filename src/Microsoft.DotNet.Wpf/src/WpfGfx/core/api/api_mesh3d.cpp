@@ -63,6 +63,10 @@ CMILMesh3D::CMILMesh3D(
     
     m_fIsColorCacheValid = false;
 
+    static volatile LONG64 s_nextMeshId = 0;
+    m_uMeshId = static_cast<UINT64>(InterlockedIncrement64(&s_nextMeshId));
+    m_uGeometryVersion = 1;
+
     IFC(SizeTMult(sizeof(m_pvec3Vertices[0]), m_cVertices, &m_cbPositions));
     IFC(SizeTMult(sizeof(m_pvec3Normals[0]), m_cVertices, &m_cbNormals));
     IFC(SizeTMult(sizeof(m_pvec2TextureCoordinates[0]), m_cVertices, &m_cbTextureCoordinates));
@@ -486,6 +490,7 @@ CMILMesh3D::CopyPositionsFrom(
                 pVertexPositions,
                 m_cbPositions
                 );
+            ++m_uGeometryVersion;
 
 #ifdef DBG
             m_fDBGPositionsSet = TRUE;
@@ -541,6 +546,7 @@ CMILMesh3D::CopyNormalsFrom(
             );
     }
 
+    ++m_uGeometryVersion;
     RRETURN(S_OK);
 }
 
@@ -591,6 +597,7 @@ CMILMesh3D::CopyTextureCoordinatesFrom(
                 m_cbTextureCoordinates
                 );
         }
+        ++m_uGeometryVersion;
     }
 
 Cleanup:
@@ -647,6 +654,7 @@ CMILMesh3D::CopyTextureCoordinatesFromDoubles(
                 m_cbTextureCoordinates
                 );
         }
+        ++m_uGeometryVersion;
     }
 
     RRETURN(S_OK);
@@ -680,6 +688,7 @@ CMILMesh3D::CopyIndicesFrom(
                 rgIndices,
                 m_cbIndices
                 );
+            ++m_uGeometryVersion;
 #ifdef DBG
             m_fDBGIndicesSet = TRUE;
 #endif
@@ -750,6 +759,7 @@ CMILMesh3D::NotifyPositionChange(
     )
 {
     m_fBoundsValid = FALSE;
+    ++m_uGeometryVersion;
 
 #ifdef DBG
     m_fDBGPositionsSet = TRUE;
@@ -774,6 +784,7 @@ CMILMesh3D::NotifyIndicesChange(
     BOOL fCalculateNormals
     )
 {
+    ++m_uGeometryVersion;
 #ifdef DBG
     m_fDBGIndicesSet = TRUE;
 #endif

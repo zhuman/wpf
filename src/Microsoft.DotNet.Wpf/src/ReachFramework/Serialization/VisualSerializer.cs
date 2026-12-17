@@ -1602,7 +1602,18 @@ namespace System.Windows.Xps.Serialization
 
             for (int i = 0; i < glyphRun.Characters.Count; i++)
             {
-                if (!IsXmlValidChar(glyphRun.Characters[i]))
+                char ch = glyphRun.Characters[i];
+                if (char.IsHighSurrogate(ch)
+                    && i + 1 < glyphRun.Characters.Count
+                    && char.IsLowSurrogate(glyphRun.Characters[i + 1]))
+                {
+                    // Valid UTF-16 surrogate pair encodes a Unicode scalar in U+10000..U+10FFFF,
+                    // which is valid per XML 1.0 Section 2.2 (#x10000-#x10FFFF).
+                    i++;
+                    continue;
+                }
+
+                if (!IsXmlValidChar(ch))
                 {
                     if (filteredCharacters == null)
                     {

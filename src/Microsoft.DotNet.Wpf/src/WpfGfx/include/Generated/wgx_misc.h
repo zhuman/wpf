@@ -468,6 +468,29 @@ BEGIN_MILENUM( MilTextHintingMode )
 END_MILENUM
 
 //
+// Enum used for specifying whether OpenType color fonts (COLR/SVG/bitmap)
+// are enabled for text rendering in a visual subtree.
+//
+BEGIN_MILENUM( MilColorFontMode )
+    //
+    // Inherit from parent visual (defaults to Disabled at root)
+    //
+    Auto = 0,
+
+    //
+    // Render glyphs strictly monochrome
+    //
+    Disabled = 1,
+
+    //
+    // Render OpenType color glyphs when present
+    //
+    Enabled = 2,
+
+    Last,
+END_MILENUM
+
+//
 // Type of blur kernel to use.
 //
 BEGIN_MILENUM( MilKernelType )

@@ -30,10 +30,12 @@ namespace MS.Internal.Shaping
     internal class GlyphingCache
     {
         private readonly SizeLimitedCache<Typeface, TypefaceMap> _sizeLimitedCache;
+        private readonly bool _isColorFontEnabled;
     
-        internal GlyphingCache(int capacity)
+        internal GlyphingCache(int capacity, bool isColorFontEnabled = false)
         {
-            _sizeLimitedCache  = new SizeLimitedCache<Typeface, TypefaceMap>(capacity);
+            _sizeLimitedCache   = new SizeLimitedCache<Typeface, TypefaceMap>(capacity);
+            _isColorFontEnabled = isColorFontEnabled;
         }
 
         internal void GetShapeableText(
@@ -99,7 +101,8 @@ namespace MS.Internal.Shaping
                     key.CanonicalStyle,
                     key.CanonicalWeight,
                     key.CanonicalStretch,
-                    key.NullFont
+                    key.NullFont,
+                    _isColorFontEnabled
                     );
                 
                 _sizeLimitedCache.Add(

@@ -403,4 +403,40 @@ CMilPixelShaderDuce::GetShaderMajorVersion()
     }
 }
 
+HRESULT
+CMilPixelShaderDuce::GetD3D9Bytecode(
+    __deref_out_bcount(*pcbSize) const BYTE **ppBytecode,
+    __out UINT *pcbSize
+    )
+{
+    HRESULT hr = S_OK;
+
+    if (m_data.m_cbPixelShaderBytecodeSize != 0 &&
+        m_data.m_pPixelShaderBytecodeData != NULL &&
+        !m_ignoreHwShader)
+    {
+        *ppBytecode = reinterpret_cast<const BYTE *>(m_data.m_pPixelShaderBytecodeData);
+        *pcbSize = m_data.m_cbPixelShaderBytecodeSize;
+    }
+    else
+    {
+        IFC(EnsurePassThroughShaderResourceRead());
+        *ppBytecode = reinterpret_cast<const BYTE *>(m_pPassThroughShaderBytecodeData);
+        *pcbSize = m_cbPassThroughShaderBytecodeSize;
+    }
+
+Cleanup:
+    RRETURN(hr);
+}
+
+void
+CMilPixelShaderDuce::NotifyBadShader()
+{
+    if (m_pComposition != NULL)
+    {
+        m_pComposition->SetPendingBadShaderNotification();
+    }
+    m_ignoreHwShader = true;
+}
+
 

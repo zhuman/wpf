@@ -716,6 +716,20 @@ CMilVisual::ProcessSetRenderOptions(
     return S_OK;
 }
 
+HRESULT
+CMilVisual::ProcessSetColorFontMode(
+    __in_ecount(1) CMilSlaveHandleTable* pHandleTable,
+    __in_ecount(1) const MILCMD_VISUAL_SETCOLORFONTMODE* pCmd
+    )
+{
+    m_colorFontMode = pCmd->mode;
+    m_colorFontPaletteIndex = pCmd->colorPaletteIndex;
+
+    CMilVisual::PropagateFlags(this, FALSE, TRUE);
+
+    return S_OK;
+}
+
 HRESULT 
 CMilVisual::ProcessSetContent(
     __in_ecount(1) const CMilSlaveHandleTable* pHandleTable,

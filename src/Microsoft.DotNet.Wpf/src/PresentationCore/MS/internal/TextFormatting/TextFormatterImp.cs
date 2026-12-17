@@ -19,6 +19,7 @@ namespace MS.Internal.TextFormatting
         private bool                                    _multipleContextProhibited; // prohibit multiple contexts within the same formatter
         private GlyphingCache                           _glyphingCache;             // Glyphing cache for font linking process
         private TextFormattingMode                      _textFormattingMode;
+        private readonly bool                           _isColorFontEnabled;
         private TextAnalyzer                            _textAnalyzer;              // TextAnalyzer used for shaping process
 
         private const int MaxGlyphingCacheCapacity = 16;
@@ -27,13 +28,17 @@ namespace MS.Internal.TextFormatting
         /// Construct an instance of TextFormatter implementation
         /// </summary>
         internal TextFormatterImp(TextFormattingMode textFormattingMode)
-            : this(null, textFormattingMode)
+            : this(null, textFormattingMode, false)
+        { }
+
+        internal TextFormatterImp(TextFormattingMode textFormattingMode, bool isColorFontEnabled)
+            : this(null, textFormattingMode, isColorFontEnabled)
         { }
 
         /// <summary>
         /// Construct an instance of TextFormatter implementation
         /// </summary>
-        internal TextFormatterImp() : this(null, TextFormattingMode.Ideal)
+        internal TextFormatterImp() : this(null, TextFormattingMode.Ideal, false)
         {}
 
         /// <summary>
@@ -47,8 +52,13 @@ namespace MS.Internal.TextFormatting
         /// version of PTLS.
         /// </remarks>
         internal TextFormatterImp(TextFormatterContext soleContext, TextFormattingMode textFormattingMode)
+            : this(soleContext, textFormattingMode, false)
+        { }
+
+        internal TextFormatterImp(TextFormatterContext soleContext, TextFormattingMode textFormattingMode, bool isColorFontEnabled)
         {
             _textFormattingMode = textFormattingMode;
+            _isColorFontEnabled = isColorFontEnabled;
 
             if (soleContext != null)
                 _contextList.Add(soleContext);
@@ -742,13 +752,15 @@ namespace MS.Internal.TextFormatting
         /// GlyphingCache stores the mapping from Unicode scalar value to the physical font that is
         /// used to display it.
         /// </summary>
+        internal bool IsColorFontEnabled => _isColorFontEnabled;
+
         internal GlyphingCache GlyphingCache
         {
             get
             {
                 if (_glyphingCache == null)
                 {
-                    _glyphingCache = new GlyphingCache(MaxGlyphingCacheCapacity);
+                    _glyphingCache = new GlyphingCache(MaxGlyphingCacheCapacity, _isColorFontEnabled);
                 }
 
                 return _glyphingCache;

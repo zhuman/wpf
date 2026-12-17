@@ -4778,6 +4778,41 @@ namespace System.Windows.Interop
     {
         public static System.Windows.Input.Cursor Create(System.Runtime.InteropServices.SafeHandle cursorHandle) { throw null; }
     }
+    public static partial class CompositionInterop
+    {
+        public static bool IsGpuLayeredPresentationEnabled { get { throw null; } }
+        public static bool IsNoRedirectionWindowEnabled { get { throw null; } }
+        public static bool ApplyPendingLayeredRegion(System.IntPtr hwnd) { throw null; }
+        public static System.IntPtr GetCompositorPointer() { throw null; }
+        public static bool TryGetLayeredRegionStatistics(System.IntPtr hwnd, out System.Windows.Interop.LayeredRegionStatistics statistics) { throw null; }
+        public static bool TryGetWindowDiagnostics(System.IntPtr hwnd, out System.Windows.Interop.CompositionWindowDiagnostics diagnostics) { throw null; }
+    }
+    public readonly partial struct CompositionWindowDiagnostics
+    {
+        public bool HasNoRedirectionBitmap { get { throw null; } }
+        public bool HasOpaqueBackgroundVisual { get { throw null; } }
+        public bool IsGpuLayeredActive { get { throw null; } }
+        public bool IsLegacyLayeredFallback { get { throw null; } }
+        public bool IsOverlayAllocated { get { throw null; } }
+        public bool IsOverlayVisible { get { throw null; } }
+        public bool IsUsingWuc { get { throw null; } }
+        public uint PromotedLayerCount { get { throw null; } }
+        public uint PromotedVideoCount { get { throw null; } }
+        public uint SandwichSplitCount { get { throw null; } }
+    }
+    public readonly partial struct LayeredRegionStatistics
+    {
+        public bool HasCustomRegion { get { throw null; } }
+        public bool IsGpuLayeredActive { get { throw null; } }
+        public uint LastRectCount { get { throw null; } }
+        public uint LastUpdateDurationMicroseconds { get { throw null; } }
+        public ulong LastUpdateTickMs { get { throw null; } }
+        public uint MinIntervalMs { get { throw null; } }
+        public uint RegionUpdateCount { get { throw null; } }
+        public uint SetWindowRgnCount { get { throw null; } }
+        public uint SkippedUnchangedCount { get { throw null; } }
+        public uint ThrottledFrameCount { get { throw null; } }
+    }
     public partial class D3DImage : System.Windows.Media.ImageSource
     {
         public static readonly System.Windows.DependencyProperty IsFrontBufferAvailableProperty;
@@ -4810,6 +4845,84 @@ namespace System.Windows.Interop
     public enum D3DResourceType
     {
         IDirect3DSurface9 = 0,
+    }
+    public sealed partial class GraphicsAdapterChangedEventArgs : System.EventArgs
+    {
+        public GraphicsAdapterChangedEventArgs(long previousAdapterLuid, long newAdapterLuid, bool isSoftwareAdapter) { }
+        public bool IsSoftwareAdapter { get { throw null; } }
+        public long NewAdapterLuid { get { throw null; } }
+        public long PreviousAdapterLuid { get { throw null; } }
+    }
+    public enum GraphicsSurfaceAlphaMode
+    {
+        Premultiplied = 0,
+        Ignore = 1,
+        Straight = 2,
+    }
+    public readonly partial struct GraphicsSurfaceDescriptor
+    {
+        public System.Windows.Interop.GraphicsSurfaceAlphaMode AlphaMode { get { throw null; } init { } }
+        public double DpiX { get { throw null; } init { } }
+        public double DpiY { get { throw null; } init { } }
+        public System.Windows.Interop.GraphicsSurfaceFormat Format { get { throw null; } init { } }
+        public int PixelHeight { get { throw null; } init { } }
+        public int PixelWidth { get { throw null; } init { } }
+        public int SampleCount { get { throw null; } init { } }
+    }
+    public enum GraphicsSurfaceFormat
+    {
+        R16G16B16A16_Float = 10,
+        R10G10B10A2_UNorm = 24,
+        R8G8B8A8_UNorm = 28,
+        B8G8R8A8_UNorm = 87,
+        B8G8R8A8_UNorm_SRgb = 91,
+    }
+    public sealed partial class GraphicsSurfaceImage : System.Windows.Media.ImageSource, System.IDisposable
+    {
+        public static readonly System.Windows.DependencyProperty IsFrontBufferAvailableProperty;
+        public GraphicsSurfaceImage(System.Windows.Interop.GraphicsSurfacePresentMode presentMode = System.Windows.Interop.GraphicsSurfacePresentMode.FlipChainZeroCopy, bool enableSoftwareFallback = false) { }
+        public long AdapterLuid { get { throw null; } }
+        public override double Height { get { throw null; } }
+        public bool IsFrontBufferAvailable { get { throw null; } }
+        public bool IsSoftwareAdapter { get { throw null; } }
+        public override System.Windows.Media.ImageMetadata Metadata { get { throw null; } }
+        public int PixelHeight { get { throw null; } }
+        public int PixelWidth { get { throw null; } }
+        public System.Windows.Interop.GraphicsSurfacePresentMode PresentMode { get { throw null; } }
+        public override double Width { get { throw null; } }
+        public event System.EventHandler<System.Windows.Interop.GraphicsAdapterChangedEventArgs> AdapterChanged { add { } remove { } }
+        public event System.Windows.DependencyPropertyChangedEventHandler IsFrontBufferAvailableChanged { add { } remove { } }
+        protected override void CloneCore(System.Windows.Freezable sourceFreezable) { }
+        protected override void CloneCurrentValueCore(System.Windows.Freezable sourceFreezable) { }
+        public System.Windows.Media.Imaging.BitmapSource CopyBackBuffer() { throw null; }
+        protected override System.Windows.Freezable CreateInstanceCore() { throw null; }
+        public void Dispose() { }
+        public System.Runtime.InteropServices.SafeHandle DuplicateReleaseFenceHandle() { throw null; }
+        ~GraphicsSurfaceImage() { }
+        protected override bool FreezeCore(bool isChecking) { throw null; }
+        protected override void GetAsFrozenCore(System.Windows.Freezable sourceFreezable) { }
+        protected override void GetCurrentValueAsFrozenCore(System.Windows.Freezable sourceFreezable) { }
+        public ulong GetCompletedReleaseFenceValue() { throw null; }
+        public ulong Present(System.Windows.Interop.GraphicsSurfaceSlot slot, ulong producerFenceValue, System.ReadOnlySpan<System.Windows.Int32Rect> dirtyRects = default(System.ReadOnlySpan<System.Windows.Int32Rect>)) { throw null; }
+        public System.Windows.Interop.GraphicsSurfaceSlot RegisterDirect3D12Resource(System.IntPtr d3d12Resource, in System.Windows.Interop.GraphicsSurfaceDescriptor descriptor) { throw null; }
+        public System.Windows.Interop.GraphicsSurfaceSlot RegisterSurfaceHandle(System.Runtime.InteropServices.SafeHandle textureNtHandle, in System.Windows.Interop.GraphicsSurfaceDescriptor descriptor) { throw null; }
+        public void SetProducerFenceHandle(System.Runtime.InteropServices.SafeHandle fenceNtHandle) { }
+        public System.Windows.Interop.GraphicsSurfaceSlot TryAcquireAvailableSlot() { throw null; }
+        public void UnregisterSurface(System.Windows.Interop.GraphicsSurfaceSlot slot) { }
+    }
+    public enum GraphicsSurfacePresentMode
+    {
+        FlipChainZeroCopy = 0,
+        CopyDirtyRects = 1,
+    }
+    public sealed partial class GraphicsSurfaceSlot : System.IDisposable
+    {
+        internal GraphicsSurfaceSlot() { }
+        public System.Windows.Interop.GraphicsSurfaceDescriptor Descriptor { get { throw null; } }
+        public bool IsDisposed { get { throw null; } }
+        public ulong LastReleaseFenceValue { get { throw null; } }
+        public int SlotIndex { get { throw null; } }
+        public void Dispose() { }
     }
     public partial class HwndSource : System.Windows.PresentationSource, System.IDisposable, System.Windows.Interop.IKeyboardInputSink, System.Windows.Interop.IWin32Window
     {
@@ -7747,6 +7860,7 @@ namespace System.Windows.Media
         protected internal System.Windows.Media.Geometry VisualClip { get { throw null; } protected set { } }
         protected internal System.Windows.Media.EdgeMode VisualEdgeMode { get { throw null; } protected set { } }
         protected internal System.Windows.Media.Effects.Effect VisualEffect { get { throw null; } protected set { } }
+        protected internal bool? VisualIsColorFontEnabled { get { throw null; } set { } }
         protected internal System.Windows.Vector VisualOffset { get { throw null; } protected set { } }
         protected internal double VisualOpacity { get { throw null; } protected set { } }
         protected internal System.Windows.Media.Brush VisualOpacityMask { get { throw null; } protected set { } }

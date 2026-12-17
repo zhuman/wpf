@@ -18,6 +18,7 @@
 
 #include "hw\D3DDeviceManager.h"
 #include "hw\HwGraphicsCards.h"
+#include "d3d12\D3D12Backend.h"
 
 using DpiAwarenessContext = wpf::util::DpiAwarenessContext;
 using DpiAwarenssContextValue = wpf::util::DpiAwarenessContextValue;
@@ -2118,6 +2119,20 @@ CDisplaySet::GetGraphicsAccelerationCaps(
     __out_ecount(1) MilGraphicsAccelerationCaps *pGraphicsAccelerationCaps
     ) const
 {
+    if (IsD3D12BackendEnabled())
+    {
+        ULONG ulUniqueness = m_ulDisplayUniquenessLoader;
+        D3D12QueryGraphicsAccelerationCaps(
+            fReturnCommonMinimum,
+            &ulUniqueness,
+            pGraphicsAccelerationCaps);
+        if (pulDisplayUniqueness)
+        {
+            *pulDisplayUniqueness = ulUniqueness;
+        }
+        return;
+    }
+
     MilGraphicsAccelerationCaps caps;
 
     if (pulDisplayUniqueness)

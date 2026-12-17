@@ -10,6 +10,7 @@
 //------------------------------------------------------------------------------
 
 #include "precomp.hpp"
+#include "..\d3d12\D3D12Backend.h"
 
 #if PRERELEASE
 //
@@ -669,6 +670,11 @@ HRESULT CComposition::ProcessComposition(
     // 
     if (displaySetChanged)
     {
+        if (IsD3D12BackendEnabled())
+        {
+            GetVisualCacheManagerNoRef()->NotifyDeviceLost();
+        }
+
         // If the display set changed we lost the device and therefore let all our 
         // listeners know.
         ProcessRenderingStatus(RENDERING_STATUS_DEVICE_LOST);

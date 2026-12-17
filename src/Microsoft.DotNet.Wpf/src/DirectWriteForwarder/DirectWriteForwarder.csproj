@@ -1,0 +1,72 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <DefineConstants>$(DefineConstants);DIRECTWRITE_FORWARDER</DefineConstants>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <EnablePInvokeAnalyzer>false</EnablePInvokeAnalyzer>
+    <ProjectGuid>{50A5318F-3B9A-48B9-9615-D5FA9D6D9C3E}</ProjectGuid>
+    <Platforms>x86;x64;arm64</Platforms>
+    <NoWarn>$(NoWarn);0618</NoWarn>
+    <PackageVersion>$(AssemblyVersion)</PackageVersion>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="$(WpfSharedDir)\RefAssemblyAttrs.cs" />
+    <Compile Include="AssemblyAttrs.cs" />
+    <Compile Include="NativeWPFDLLLoader.cs" />
+    <Compile Include="Util2.cs" />
+
+    <Compile Include="DWriteWrapper\Native\DWriteNative.cs" />
+    <Compile Include="DWriteWrapper\NativePointerWrapper.cs" />
+    <Compile Include="DWriteWrapper\DWriteInterfaces.cs" />
+    <Compile Include="DWriteWrapper\Enums.cs" />
+    <Compile Include="DWriteWrapper\Structs.cs" />
+    <Compile Include="DWriteWrapper\DWriteTypeConverter.cs" />
+    <Compile Include="DWriteWrapper\IClassification.cs" />
+    <Compile Include="DWriteWrapper\IFontSource.cs" />
+    <Compile Include="DWriteWrapper\ItemizerHelper.cs" />
+    <Compile Include="DWriteWrapper\ItemSpan.cs" />
+    <Compile Include="DWriteWrapper\LocalizedErrorMsgs.cs" />
+    <Compile Include="DWriteWrapper\Factory.cs" />
+    <Compile Include="DWriteWrapper\FontFile.cs" />
+    <Compile Include="DWriteWrapper\FontFileLoader.cs" />
+    <Compile Include="DWriteWrapper\FontFileStream.cs" />
+    <Compile Include="DWriteWrapper\FontFileEnumerator.cs" />
+    <Compile Include="DWriteWrapper\Font.cs" />
+    <Compile Include="DWriteWrapper\FontFace.cs" />
+    <Compile Include="DWriteWrapper\FontList.cs" />
+    <Compile Include="DWriteWrapper\FontFamily.cs" />
+    <Compile Include="DWriteWrapper\FontCollection.cs" />
+    <Compile Include="DWriteWrapper\LocalizedStrings.cs" />
+    <Compile Include="DWriteWrapper\ItemProps.cs" />
+    <Compile Include="DWriteWrapper\SystemFontFallback.cs" />
+    <Compile Include="DWriteWrapper\TextItemizer.cs" />
+    <Compile Include="DWriteWrapper\TextAnalyzer.cs" />
+
+    <Compile Include="TrueTypeSubsetter\TrueTypeSubsetter.cs" />
+    <Compile Include="TrueTypeSubsetter\TtfDelta\TtfDeltaTypes.cs" />
+    <Compile Include="TrueTypeSubsetter\TtfDelta\TtfControlTables.cs" />
+    <Compile Include="TrueTypeSubsetter\TtfDelta\TtfAcc.cs" />
+    <Compile Include="TrueTypeSubsetter\TtfDelta\TtfTabl1.cs" />
+    <Compile Include="TrueTypeSubsetter\TtfDelta\TtfTable.cs" />
+    <Compile Include="TrueTypeSubsetter\TtfDelta\ModGlyf.cs" />
+    <Compile Include="TrueTypeSubsetter\TtfDelta\MtxCalc.cs" />
+    <Compile Include="TrueTypeSubsetter\TtfDelta\ModCmap.cs" />
+    <Compile Include="TrueTypeSubsetter\TtfDelta\ModTable.cs" />
+    <Compile Include="TrueTypeSubsetter\TtfDelta\ModSbit.cs" />
+    <Compile Include="TrueTypeSubsetter\TtfDelta\AutoMap.cs" />
+    <Compile Include="TrueTypeSubsetter\TtfDelta\MakeGlst.cs" />
+    <Compile Include="TrueTypeSubsetter\TtfDelta\TtfDelta.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="$(WpfSourceDir)WindowsBase\WindowsBase.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="$(SystemIOPackagingPackage)" Version="$(SystemIOPackagingVersion)" />
+  </ItemGroup>
+</Project>

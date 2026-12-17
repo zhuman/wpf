@@ -4150,7 +4150,9 @@ Cleanup:
 //------------------------------------------------------------------------------
 
 HRESULT CDrawingContext::PushRenderOptions(
-    __in_ecount(1) const MilRenderOptions* pRenderOptions
+    __in_ecount(1) const MilRenderOptions* pRenderOptions,
+    MilColorFontMode::Enum colorFontMode,
+    UINT32 colorFontPaletteIndex
     )
 {
     HRESULT hr = S_OK;
@@ -4168,6 +4170,8 @@ HRESULT CDrawingContext::PushRenderOptions(
     savedRenderOptions.ClearTypeHint              = m_fClearTypeHint;
     savedRenderOptions.TextRenderingMode          = m_renderState.TextRenderingMode;
     savedRenderOptions.TextHintingMode            = m_renderState.TextHintingMode;
+    savedRenderOptions.ColorFontMode              = m_renderState.ColorFontMode;
+    savedRenderOptions.ColorFontPaletteIndex      = m_renderState.ColorFontPaletteIndex;
 
     MIL_THR(m_renderOptionsStack.Push(savedRenderOptions));
 
@@ -4235,6 +4239,12 @@ HRESULT CDrawingContext::PushRenderOptions(
         m_renderState.TextHintingMode = pRenderOptions->TextHintingMode;
     }
 
+    if (colorFontMode != MilColorFontMode::Auto)
+    {
+        m_renderState.ColorFontMode = colorFontMode;
+        m_renderState.ColorFontPaletteIndex = colorFontPaletteIndex;
+    }
+
 Cleanup:
     RRETURN(hr);
 }
@@ -4277,6 +4287,8 @@ HRESULT CDrawingContext::PopRenderOptions()
     m_fClearTypeHint                    = savedRenderOptions.ClearTypeHint;
     m_renderState.TextRenderingMode     = savedRenderOptions.TextRenderingMode;
     m_renderState.TextHintingMode       = savedRenderOptions.TextHintingMode;
+    m_renderState.ColorFontMode         = savedRenderOptions.ColorFontMode;
+    m_renderState.ColorFontPaletteIndex = savedRenderOptions.ColorFontPaletteIndex;
 
 Cleanup:
     RRETURN(hr);
@@ -4762,7 +4774,7 @@ CDrawingContext::PreSubgraph(__out_ecount(1) BOOL *pfVisitChildren)
     // First, we handle the node's render options, as this may affect the bounds
     //
 
-    if (pNode->m_renderOptionsFlags)
+    if (pNode->m_renderOptionsFlags || pNode->m_colorFontMode != MilColorFontMode::Auto)
     {
         MilRenderOptions renderOptions;
         renderOptions.Flags             = pNode->m_renderOptionsFlags;
@@ -4773,7 +4785,10 @@ CDrawingContext::PreSubgraph(__out_ecount(1) BOOL *pfVisitChildren)
         renderOptions.TextRenderingMode = static_cast<MilTextRenderingMode::Enum>(pNode->m_textRenderingMode);
         renderOptions.TextHintingMode   = static_cast<MilTextHintingMode::Enum>(pNode->m_textHintingMode);       
 
-        IFC(PushRenderOptions(&renderOptions));
+        IFC(PushRenderOptions(
+            &renderOptions,
+            static_cast<MilColorFontMode::Enum>(pNode->m_colorFontMode),
+            pNode->m_colorFontPaletteIndex));
     }
     
     localBounds = CRectF<CoordinateSpace::LocalRendering>::ReinterpretNonSpaceTyped(pNode->m_Bounds);
@@ -5186,7 +5201,7 @@ CDrawingContext::PostSubgraph()
     }
 
     // Next, we consider the render options.
-    if (pNode->m_renderOptionsFlags)
+    if (pNode->m_renderOptionsFlags || pNode->m_colorFontMode != MilColorFontMode::Auto)
     {
         PopRenderOptions();
     } 

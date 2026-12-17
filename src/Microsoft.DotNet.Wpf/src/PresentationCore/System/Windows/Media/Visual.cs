@@ -104,7 +104,8 @@ namespace System.Windows.Media
             | VisualProxyFlags.IsClearTypeHintDirty
             | VisualProxyFlags.IsCacheModeDirty
             | VisualProxyFlags.IsTextRenderingModeDirty
-            | VisualProxyFlags.IsTextHintingModeDirty;
+            | VisualProxyFlags.IsTextHintingModeDirty
+            | VisualProxyFlags.IsColorFontModeDirty;
 
 
         /// <summary>
@@ -1249,6 +1250,7 @@ namespace System.Windows.Media
                     UpdateOpacity(channel, handle, flags, isOnChannel);
                     UpdateOpacityMask(channel, handle, flags, isOnChannel);
                     UpdateRenderOptions(channel, handle, flags, isOnChannel);
+                    UpdateColorFontMode(channel, handle, flags, isOnChannel);
                     UpdateChildren(ctx, handle);
                     UpdateScrollableAreaClip(channel, handle, flags, isOnChannel);
 
@@ -1708,6 +1710,34 @@ namespace System.Windows.Media
                     VisualProxyFlags.IsTextRenderingModeDirty |
                     VisualProxyFlags.IsTextHintingModeDirty
                     );
+            }
+        }
+
+        private void UpdateColorFontMode(DUCE.Channel channel,
+                                         DUCE.ResourceHandle handle,
+                                         VisualProxyFlags flags,
+                                         bool isOnChannel)
+        {
+            if ((flags & VisualProxyFlags.IsColorFontModeDirty) != 0)
+            {
+                bool? colorFontEnabled = ColorFontModeField.GetValue(this);
+                if (isOnChannel || colorFontEnabled.HasValue)
+                {
+                    MilColorFontMode mode = colorFontEnabled.HasValue
+                        ? (colorFontEnabled.Value ? MilColorFontMode.Enabled : MilColorFontMode.Disabled)
+                        : MilColorFontMode.Auto;
+
+                    DUCE.CompositionNode.SetColorFontMode(
+                        handle,
+                        mode,
+                        0,
+                        channel);
+                }
+
+                SetFlags(
+                    channel,
+                    false,
+                    VisualProxyFlags.IsColorFontModeDirty);
             }
         }
 
@@ -3700,6 +3730,38 @@ namespace System.Windows.Media
         }
 
         /// <summary>
+        /// Gets or sets whether OpenType color font rendering is enabled for this Visual subtree.
+        /// Null inherits from the parent Visual (defaulting to disabled at the root).
+        /// </summary>
+        protected internal bool? VisualIsColorFontEnabled
+        {
+            get
+            {
+                VerifyAPIReadOnly();
+
+                return ColorFontModeField.GetValue(this);
+            }
+            set
+            {
+                VerifyAPIReadWrite();
+
+                if (ColorFontModeField.GetValue(this) == value)
+                {
+                    return;
+                }
+
+                ColorFontModeField.SetValue(this, value);
+
+                SetFlagsOnAllChannels(true, VisualProxyFlags.IsColorFontModeDirty);
+
+                PropagateFlags(
+                    this,
+                    VisualFlags.None,
+                    VisualProxyFlags.IsSubtreeDirtyForRender);
+            }
+        }
+
+        /// <summary>
         /// OpacityMask Property -
         /// Gets or sets the optional OpacityMask.  If set, the Brush's opacity will
         /// be combined multiplicitively with the Visual's rendered content.
@@ -5354,6 +5416,7 @@ namespace System.Windows.Media
 
         private static readonly UncommonField<TextRenderingMode> TextRenderingModeField = new UncommonField<TextRenderingMode>();
         private static readonly UncommonField<TextHintingMode> TextHintingModeField = new UncommonField<TextHintingMode>();
+        private static readonly UncommonField<bool?> ColorFontModeField = new UncommonField<bool?>(null);
 
         private Vector _offset;
         private VisualFlags _flags;

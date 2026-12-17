@@ -1153,6 +1153,193 @@ namespace MS.Win32.PresentationCore
             [DllImport(DllImport.MilCore, EntryPoint = "InteropDeviceBitmap_GetAsSoftwareBitmap")]
             internal static extern int GetAsSoftwareBitmap(SafeMILHandle pInteropDeviceBitmap, out BitmapSourceSafeMILHandle pIWICBitmapSource);
         }
+
+        internal static class GraphicsSurfaceImageNative
+        {
+            [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+            internal delegate void FrontBufferAvailableCallback([MarshalAs(UnmanagedType.Bool)] bool isAvailable, uint version);
+
+            [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+            internal delegate void AdapterChangedCallback(long oldLuid, long newLuid, [MarshalAs(UnmanagedType.Bool)] bool isSoftware);
+
+            [StructLayout(LayoutKind.Sequential)]
+            internal struct NativeSurfaceDescriptor
+            {
+                public uint Width;
+                public uint Height;
+                public uint DxgiFormat;
+                public uint AlphaMode;
+                public uint SampleCount;
+                public uint PresentMode;
+                public double DpiX;
+                public double DpiY;
+            }
+
+            [DllImport(DllImport.MilCore, EntryPoint = "GraphicsSurfaceImage_Create")]
+            internal static extern int Create(
+                double dpiX,
+                double dpiY,
+                uint version,
+                FrontBufferAvailableCallback pfnAvailable,
+                AdapterChangedCallback pfnAdapterChanged,
+                [MarshalAs(UnmanagedType.Bool)] bool enableSoftwareFallback,
+                out SafeMILHandle ppSharedSurfaceSet);
+
+            [DllImport(DllImport.MilCore, EntryPoint = "GraphicsSurfaceImage_Detach")]
+            internal static extern void Detach(SafeMILHandle pSharedSurfaceSet);
+
+            [DllImport(DllImport.MilCore, EntryPoint = "GraphicsSurfaceImage_SetProducerFenceHandle")]
+            internal static extern int SetProducerFenceHandle(SafeMILHandle pSharedSurfaceSet, IntPtr hFenceNtHandle);
+
+            [DllImport(DllImport.MilCore, EntryPoint = "GraphicsSurfaceImage_DuplicateReleaseFenceHandle")]
+            internal static extern int DuplicateReleaseFenceHandle(SafeMILHandle pSharedSurfaceSet, out IntPtr phFenceNtHandle);
+
+            [DllImport(DllImport.MilCore, EntryPoint = "GraphicsSurfaceImage_GetCompletedReleaseFenceValue")]
+            internal static extern ulong GetCompletedReleaseFenceValue(SafeMILHandle pSharedSurfaceSet);
+
+            [DllImport(DllImport.MilCore, EntryPoint = "GraphicsSurfaceImage_RegisterSurfaceHandle")]
+            internal static extern int RegisterSurfaceHandle(
+                SafeMILHandle pSharedSurfaceSet,
+                uint slotId,
+                IntPtr hSurfaceNtHandle,
+                ref NativeSurfaceDescriptor pDescriptor);
+
+            [DllImport(DllImport.MilCore, EntryPoint = "GraphicsSurfaceImage_RegisterDirect3D12Resource")]
+            internal static extern int RegisterDirect3D12Resource(
+                SafeMILHandle pSharedSurfaceSet,
+                uint slotId,
+                IntPtr pD3D12Resource,
+                ref NativeSurfaceDescriptor pDescriptor);
+
+            [DllImport(DllImport.MilCore, EntryPoint = "GraphicsSurfaceImage_UnregisterSurfaceDirect")]
+            internal static extern int UnregisterSurfaceDirect(
+                SafeMILHandle pSharedSurfaceSet,
+                uint slotId,
+                ulong releaseFenceValue);
+
+            [DllImport(DllImport.MilCore, EntryPoint = "GraphicsSurfaceImage_PresentImmediate")]
+            internal static extern unsafe int PresentImmediate(
+                SafeMILHandle pSharedSurfaceSet,
+                uint slotId,
+                uint prevSlotId,
+                ulong producerFenceValue,
+                ulong releaseFenceValue,
+                ulong presentSequence,
+                MS.Win32.NativeMethods.RECT* pDirtyRects,
+                uint dirtyRectCount);
+
+            [DllImport(DllImport.MilCore, EntryPoint = "GraphicsSurfaceImage_GetAdapterInfo")]
+            internal static extern int GetAdapterInfo(
+                SafeMILHandle pSharedSurfaceSet,
+                out long pAdapterLuid,
+                [MarshalAs(UnmanagedType.Bool)] out bool pIsSoftwareAdapter,
+                [MarshalAs(UnmanagedType.Bool)] out bool pIsFrontBufferAvailable);
+
+            [DllImport(DllImport.MilCore, EntryPoint = "GraphicsSurfaceImage_GetAsSoftwareBitmap")]
+            internal static extern int GetAsSoftwareBitmap(
+                SafeMILHandle pSharedSurfaceSet,
+                out BitmapSourceSafeMILHandle ppIWICBitmapSource);
+
+            [DllImport(DllImport.MilCore, EntryPoint = "GraphicsSurfaceImage_GetNativeDevice")]
+            internal static extern int GetNativeDevice(
+                SafeMILHandle pSharedSurfaceSet,
+                out IntPtr ppD3D12Device);
+        }
+
+        internal static class MilWuc
+        {
+            [StructLayout(LayoutKind.Sequential)]
+            internal struct NativeLayeredRegionStats
+            {
+                public uint StructSize;
+                public uint RegionUpdateCount;
+                public uint SetWindowRgnCount;
+                public uint SkippedUnchangedCount;
+                public uint ThrottledFrameCount;
+                public uint LastRectCount;
+                public uint MinIntervalMs;
+                public uint HasCustomRegion;
+                public uint IsGpuLayeredActive;
+                public uint LastUpdateDurationUs;
+                public ulong LastUpdateTickMs;
+            }
+
+            [StructLayout(LayoutKind.Sequential)]
+            internal struct NativeWindowDiagnostics
+            {
+                public uint StructSize;
+                public uint IsUsingWuc;
+                public uint IsGpuLayeredActive;
+                public uint IsLegacyLayeredFallback;
+                public uint PromotedLayerCount;
+                public uint PromotedVideoCount;
+                public uint IsOverlayAllocated;
+                public uint IsOverlayVisible;
+                public uint SandwichSplitCount;
+                public uint HasNoRedirectionBitmap;
+                public uint HasOpaqueBackgroundVisual;
+            }
+
+            [DllImport(DllImport.MilCore, EntryPoint = "MilWuc_IsNoRedirectionWindowEnabled")]
+            [return: MarshalAs(UnmanagedType.Bool)]
+            internal static extern bool IsNoRedirectionWindowEnabled();
+
+            [DllImport(DllImport.MilCore, EntryPoint = "MilWuc_IsGpuLayeredPresentEnabled")]
+            [return: MarshalAs(UnmanagedType.Bool)]
+            internal static extern bool IsGpuLayeredPresentEnabled();
+
+            [DllImport(DllImport.MilCore, EntryPoint = "MilWuc_GetApplyLayeredRegionMessage")]
+            internal static extern uint GetApplyLayeredRegionMessage();
+
+            [DllImport(DllImport.MilCore, EntryPoint = "MilWuc_ApplyPendingLayeredRegion")]
+            internal static extern int ApplyPendingLayeredRegion(IntPtr hwnd);
+
+            [DllImport(DllImport.MilCore, EntryPoint = "MilWuc_GetLayeredRegionStats")]
+            internal static extern int GetLayeredRegionStats(IntPtr hwnd, ref NativeLayeredRegionStats pStats);
+
+            [DllImport(DllImport.MilCore, EntryPoint = "MilWuc_GetWindowDiagnostics")]
+            internal static extern int GetWindowDiagnostics(IntPtr hwnd, ref NativeWindowDiagnostics pDiag);
+
+            [DllImport(DllImport.MilCore, EntryPoint = "MilWuc_GetCompositor")]
+            internal static extern int GetCompositor(out IntPtr ppCompositor);
+
+            [DllImport(DllImport.MilCore, EntryPoint = "MilWuc_CreatePromotedLayer")]
+            internal static extern int CreatePromotedLayer(
+                uint width,
+                uint height,
+                uint fallbackArgb,
+                out ulong pLayerId,
+                out BitmapSourceSafeMILHandle ppWicBitmap,
+                out BitmapSourceSafeMILHandle ppDuceWrapper);
+
+            [DllImport(DllImport.MilCore, EntryPoint = "MilWuc_DestroyPromotedLayer")]
+            internal static extern int DestroyPromotedLayer(ulong layerId);
+
+            [DllImport(DllImport.MilCore, EntryPoint = "MilWuc_SetPromotedLayerSize")]
+            internal static extern int SetPromotedLayerSize(ulong layerId, uint width, uint height);
+
+            [DllImport(DllImport.MilCore, EntryPoint = "MilWuc_SetPromotedLayerHitTestVisible")]
+            internal static extern int SetPromotedLayerHitTestVisible(ulong layerId, [MarshalAs(UnmanagedType.Bool)] bool fHitTestVisible);
+
+            [DllImport(DllImport.MilCore, EntryPoint = "MilWuc_SetPromotedLayerSwapChain")]
+            internal static extern int SetPromotedLayerSwapChain(ulong layerId, IntPtr pSwapChain);
+
+            [DllImport(DllImport.MilCore, EntryPoint = "MilWuc_SetPromotedLayerSurfaceHandle")]
+            internal static extern int SetPromotedLayerSurfaceHandle(ulong layerId, IntPtr hSurfaceHandle);
+
+            [DllImport(DllImport.MilCore, EntryPoint = "MilWuc_SetPromotedLayerCustomVisual")]
+            internal static extern int SetPromotedLayerCustomVisual(ulong layerId, IntPtr pWucVisual);
+
+            [DllImport(DllImport.MilCore, EntryPoint = "MilWuc_SetPromotedLayerSolidColorVisual")]
+            internal static extern int SetPromotedLayerSolidColorVisual(
+                ulong layerId,
+                uint argb,
+                float cornerRadius,
+                [MarshalAs(UnmanagedType.Bool)] bool fAnimatePulse);
+
+            [DllImport(DllImport.MilCore, EntryPoint = "MilWuc_SetPromotedLayerFallbackPixels")]
+            internal static extern int SetPromotedLayerFallbackPixels(ulong layerId, uint fallbackArgb);
+        }
     }
 }
 

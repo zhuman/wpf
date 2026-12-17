@@ -126,6 +126,19 @@ EXPORTS
     InteropDeviceBitmap_AddDirtyRect
     InteropDeviceBitmap_GetAsSoftwareBitmap
 
+    GraphicsSurfaceImage_Create
+    GraphicsSurfaceImage_Detach
+    GraphicsSurfaceImage_GetAdapterInfo
+    GraphicsSurfaceImage_SetProducerFenceHandle
+    GraphicsSurfaceImage_DuplicateReleaseFenceHandle
+    GraphicsSurfaceImage_RegisterSurfaceHandle
+    GraphicsSurfaceImage_RegisterDirect3D12Resource
+    GraphicsSurfaceImage_UnregisterSurfaceDirect
+    GraphicsSurfaceImage_PresentImmediate
+    GraphicsSurfaceImage_GetCompletedReleaseFenceValue
+    GraphicsSurfaceImage_GetAsSoftwareBitmap
+    GraphicsSurfaceImage_GetNativeDevice
+
     MilGlyphRun_GetGlyphOutline
     MilGlyphRun_ReleasePathGeometryData
 
@@ -139,4 +152,21 @@ EXPORTS
     RenderOptions_IsSoftwareRenderingForcedForProcess
     RenderOptions_EnableHardwareAccelerationInRdp
     WpfGfx_SetDisableBoundsCheckProtection
+
+    MilWuc_IsNoRedirectionWindowEnabled
+    MilWuc_IsGpuLayeredPresentEnabled
+    MilWuc_GetApplyLayeredRegionMessage
+    MilWuc_ApplyPendingLayeredRegion
+    MilWuc_GetLayeredRegionStats
+    MilWuc_GetWindowDiagnostics
+    MilWuc_GetCompositor
+    MilWuc_CreatePromotedLayer
+    MilWuc_DestroyPromotedLayer
+    MilWuc_SetPromotedLayerSize
+    MilWuc_SetPromotedLayerHitTestVisible
+    MilWuc_SetPromotedLayerSwapChain
+    MilWuc_SetPromotedLayerSurfaceHandle
+    MilWuc_SetPromotedLayerCustomVisual
+    MilWuc_SetPromotedLayerSolidColorVisual
+    MilWuc_SetPromotedLayerFallbackPixels
 

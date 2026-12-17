@@ -588,6 +588,16 @@ internal struct MilRenderOptions
 };
 
 /// <summary>
+///     MilColorFontMode
+/// </summary>
+internal enum MilColorFontMode
+{
+    Auto = 0,
+    Disabled = 1,
+    Enabled = 2,
+};
+
+/// <summary>
 ///     MilMatrix3x2D
 /// </summary>
 [StructLayout(LayoutKind.Sequential, Pack=1)]
@@ -767,6 +777,10 @@ internal enum MILCMD
     /* 0x8b */ MilCmdDrawingGroup                            = 0x8b,
     /* 0x8c */ MilCmdGuidelineSet                            = 0x8c,
     /* 0x8d */ MilCmdBitmapCache                             = 0x8d,
+    /* 0x8e */ MilCmdGraphicsSurfaceImage                    = 0x8e,
+    /* 0x8f */ MilCmdGraphicsSurfaceImagePresent             = 0x8f,
+    /* 0x90 */ MilCmdGraphicsSurfaceImageUnregister          = 0x90,
+    /* 0x91 */ MilCmdVisualSetColorFontMode                  = 0x91,
 
 #if DBG
     //
@@ -779,7 +793,7 @@ internal enum MILCMD
     // debug/retail and managed/unmanaged code.
     //
 
-    /* 0x8e */ MilCmdValidateStructureOrder                  = 0x8e
+    /* 0x91 */ MilCmdValidateStructureOrder                  = 0x91
 #endif
 };
 
@@ -889,6 +903,7 @@ internal enum MILCMD
             /* 0x5f */ TYPE_BITMAPSOURCE = 95,
             /* 0x60 */ TYPE_DOUBLEBUFFEREDBITMAP = 96,
             /* 0x61 */ TYPE_D3DIMAGE = 97,
+            /* 0x62 */ TYPE_GRAPHICSSURFACEIMAGE = 98,
         };
     }
 

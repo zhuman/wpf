@@ -87,7 +87,20 @@ public:
     {
         // Implementation not mandatory
         return false;
-    }    
+    }
+
+    // Allows the D3D12/D2D backend to retrieve untransformed raw MilPathGeometry bytes
+    // for zero-copy content-hashed ID2D1PathGeometry sharing between rendering and hit-testing.
+    virtual bool TryGetRawPathData(
+        __deref_out_opt const MilPathGeometry **ppPathData,
+        __out_ecount(1) UINT *pnSize,
+        __deref_out_opt const CMILMatrix **ppMatrix) const
+    {
+        UNREFERENCED_PARAMETER(ppPathData);
+        UNREFERENCED_PARAMETER(pnSize);
+        UNREFERENCED_PARAMETER(ppMatrix);
+        return false;
+    }
 
     virtual HRESULT GetTightBounds(
         __out_ecount(1) CMilRectF &rect

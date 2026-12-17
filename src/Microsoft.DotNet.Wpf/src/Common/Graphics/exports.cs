@@ -1857,6 +1857,28 @@ namespace System.Windows.Media.Composition
                 }
 }
 
+            internal static void SetColorFontMode(
+                DUCE.ResourceHandle hCompositionNode,
+                MilColorFontMode mode,
+                uint colorPaletteIndex,
+                Channel channel)
+            {
+                DUCE.MILCMD_VISUAL_SETCOLORFONTMODE command;
+
+                command.Type = MILCMD.MilCmdVisualSetColorFontMode;
+                command.Handle = hCompositionNode;
+                command.mode = mode;
+                command.colorPaletteIndex = colorPaletteIndex;
+
+                unsafe
+                {
+                    channel.SendCommand(
+                        (byte*)&command,
+                        sizeof(DUCE.MILCMD_VISUAL_SETCOLORFONTMODE)
+                        );
+                }
+            }
+
             internal static void RemoveChild(
                 DUCE.ResourceHandle hCompositionNode,
                 DUCE.ResourceHandle hChild,

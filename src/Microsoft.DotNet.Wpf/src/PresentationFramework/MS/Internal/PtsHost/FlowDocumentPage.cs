@@ -859,6 +859,23 @@ namespace MS.Internal.PtsHost
                 }
                 this.PageVisual.Child = pageVisual; // No-op if already connected.
 
+                // Propagate TextOptions.IsColorFontEnabled from FlowDocument onto PageVisual so both
+                // live rendering and detached XPS/printing walks honor color font settings.
+                DependencyObject propertyOwner = _structuralCache.PropertyOwner;
+                ValueSource colorFontSource = DependencyPropertyHelper.GetValueSource(propertyOwner, TextOptions.IsColorFontEnabledProperty);
+                if (colorFontSource.BaseValueSource > BaseValueSource.Inherited)
+                {
+                    this.PageVisual.VisualIsColorFontEnabled = TextOptions.GetIsColorFontEnabled(propertyOwner);
+                }
+                else if (TextOptions.GetIsColorFontEnabled(propertyOwner))
+                {
+                    this.PageVisual.VisualIsColorFontEnabled = true;
+                }
+                else
+                {
+                    this.PageVisual.VisualIsColorFontEnabled = null;
+                }
+
                 // DocumentPage.Visual for printing scenarions needs to be always returned
                 // in LeftToRight FlowDirection. Hence, if the document is RightToLeft,
                 // mirroring transform need to be applied to the content of DocumentPage.Visual.
