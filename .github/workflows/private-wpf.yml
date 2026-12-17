@@ -1,0 +1,80 @@
+name: Private WPF packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      baseline_version:
+        description: Published Windows Desktop pack version compatible with this source revision
+        required: true
+        type: string
+      package_version:
+        description: Unique private version, e.g. 11.0.2-zhuman.1
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      BASELINE_VERSION: ${{ inputs.baseline_version }}
+      PACKAGE_VERSION: ${{ inputs.package_version }}
+      DOTNET_NOLOGO: 'true'
+      DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate package versions
+        run: |
+          foreach ($version in @($env:BASELINE_VERSION, $env:PACKAGE_VERSION)) {
+            if ($version -notmatch '^11\.0\.\d+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?$') {
+              throw "Expected an explicit .NET 11 package version, got: $version"
+            }
+          }
+          if ($env:PACKAGE_VERSION -notmatch '-' -or $env:PACKAGE_VERSION -eq $env:BASELINE_VERSION) {
+            throw 'Select a distinct, immutable private prerelease package version.'
+          }
+
+      - name: Build and repackage WPF for all Windows architectures
+        run: |
+          New-Item -ItemType Directory -Path .\artifacts\private-transports -Force | Out-Null
+          foreach ($platform in @('x64', 'x86', 'arm64')) {
+            & .\build.cmd -c Release -platform $platform -pack -ci -bl /p:BuildWithNetFrameworkHostedCompiler=false
+            if ($LASTEXITCODE -ne 0) { throw "WPF $platform build failed: $LASTEXITCODE" }
+            .\eng\Repackage-Wpf.ps1 `
+              -BaselineVersion $env:BASELINE_VERSION `
+              -PackageVersion $env:PACKAGE_VERSION `
+              -RuntimeIdentifier "win-$platform" `
+              -RepositoryUrl "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY"
+            Move-Item -LiteralPath .\artifacts\packaging\Release\Microsoft.DotNet.Wpf.GitHub `
+              -Destination ".\artifacts\private-transports\win-$platform"
+          }
+
+      - name: Build, publish, and run a consumer
+        run: |
+          & .\.dotnet\dotnet.exe --info
+          $env:PATH = "$PWD\.dotnet;$env:PATH"
+          .\eng\Test-PrivateWpf.ps1 `
+            -PackageDirectory .\artifacts\packages\PrivateWpf `
+            -PackageVersion $env:PACKAGE_VERSION
+
+      - name: Upload framework packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: private-wpf-all-architectures
+          path: artifacts\packages\PrivateWpf\*.nupkg
+          if-no-files-found: error
+
+      - name: Upload build diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: private-wpf-build-logs
+          path: artifacts\log
+          if-no-files-found: ignore

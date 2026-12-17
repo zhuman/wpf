@@ -1,5 +1,9 @@
 # Packaging
 
+For this fork's consumer-ready runtime and targeting packs, see
+[Private WPF framework packages](private-framework-packages.md). The transport
+packages described below are inputs to that repackaging step.
+
 Packaging is implemented in the following files:
 
 ```
