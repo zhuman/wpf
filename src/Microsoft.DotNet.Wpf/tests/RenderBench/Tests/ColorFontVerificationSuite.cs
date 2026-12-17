@@ -1,13 +1,20 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
+using System.IO.Packaging;
+using System.Linq;
+using System.Text;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Documents;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
+using System.Windows.Xps;
+using System.Windows.Xps.Packaging;
+using System.Xml.Linq;
 
 namespace WpfRenderBench.Tests
 {
@@ -491,9 +498,298 @@ namespace WpfRenderBench.Tests
                 Check("LiveHwnd_And_ShowcaseArtifact", false, $"{ex.GetType().Name}: {ex.Message}");
             }
 
+            // ------------------------------------------------------------------
+            // 13. XPS Color Font Serialization (Option B) & Reload Round-Trip
+            // ------------------------------------------------------------------
+            try
+            {
+                VerifyXpsColorFontRoundTrip(Check);
+            }
+            catch (Exception ex)
+            {
+                Check("Xps_ColorFont_RoundTrip", false, $"{ex.GetType().Name}: {ex.Message}");
+            }
+
             sw.Stop();
             result.ElapsedMs = sw.Elapsed.TotalMilliseconds;
             return result;
+        }
+
+        private static void VerifyXpsColorFontRoundTrip(Action<string, bool, string> check)
+        {
+            const int width = 760;
+            const int rowH = 72;
+            const int height = rowH * 4;
+
+            var grid = new Grid { Width = width, Height = height, Background = Brushes.White };
+            for (int i = 0; i < 4; i++)
+            {
+                grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(rowH) });
+            }
+
+            var row0On = BuildEmojiTextBlock("😀 🚀 🎉 🌈 👍🏽 1️⃣", isColor: true, opacity: 1.0);
+            var row1Off = BuildEmojiTextBlock("😀 🚀 🎉 🌈", isColor: false, opacity: 1.0);
+            var row2Vs = BuildEmojiTextBlock("❤️ vs ❤︎", isColor: true, opacity: 1.0);
+            var row3Opacity = BuildEmojiTextBlock("😀 🚀 ❤️", isColor: true, opacity: 0.45);
+            Grid.SetRow(row0On, 0);
+            Grid.SetRow(row1Off, 1);
+            Grid.SetRow(row2Vs, 2);
+            Grid.SetRow(row3Opacity, 3);
+            grid.Children.Add(row0On);
+            grid.Children.Add(row1Off);
+            grid.Children.Add(row2Vs);
+            grid.Children.Add(row3Opacity);
+
+            grid.Measure(new Size(width, height));
+            grid.Arrange(new Rect(0, 0, width, height));
+            grid.UpdateLayout();
+
+            using var xpsStream = new MemoryStream();
+            Uri pkgUri = new Uri($"pack://xps-colorfont-verify-{Guid.NewGuid():N}.xps");
+            using (Package pkg = Package.Open(xpsStream, FileMode.Create, FileAccess.ReadWrite))
+            {
+                PackageStore.AddPackage(pkgUri, pkg);
+                try
+                {
+                    using (var xpsDoc = new XpsDocument(pkg, CompressionOption.Normal, pkgUri.AbsoluteUri))
+                    {
+                        XpsDocumentWriter writer = XpsDocument.CreateXpsDocumentWriter(xpsDoc);
+                        writer.Write(grid);
+                    }
+                }
+                finally
+                {
+                    PackageStore.RemovePackage(pkgUri);
+                }
+            }
+
+            // Inspect embedded .odttf subsets and FixedPage XML markup.
+            int fontParts = 0;
+            int maxFontBytes = 0;
+            var forbiddenTablesFound = new List<string>();
+            int glyphsElements = 0;
+            int imageBrushElements = 0;
+            int grinningCount = 0;
+            int rocketCount = 0;
+            int opacityCanvases = 0;
+            int opacityGlyphs = 0;
+            var paletteFills = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            xpsStream.Position = 0;
+            using (Package pkg = Package.Open(xpsStream, FileMode.Open, FileAccess.Read))
+            {
+                foreach (PackagePart part in pkg.GetParts())
+                {
+                    string partPath = part.Uri.OriginalString;
+                    if (partPath.EndsWith(".odttf", StringComparison.OrdinalIgnoreCase))
+                    {
+                        fontParts++;
+                        using var ms = new MemoryStream();
+                        using (Stream s = part.GetStream())
+                        {
+                            s.CopyTo(ms);
+                        }
+                        byte[] raw = ms.ToArray();
+                        maxFontBytes = Math.Max(maxFontBytes, raw.Length);
+                        byte[] sfnt = DeobfuscateOdttf(partPath, raw);
+                        foreach (string tag in InspectSfntColorTables(sfnt))
+                        {
+                            forbiddenTablesFound.Add($"{Path.GetFileName(partPath)}:{tag}");
+                        }
+                    }
+                    else if (partPath.EndsWith(".fpage", StringComparison.OrdinalIgnoreCase))
+                    {
+                        using Stream s = part.GetStream();
+                        XDocument doc = XDocument.Load(s);
+                        foreach (XElement el in doc.Descendants())
+                        {
+                            string local = el.Name.LocalName;
+                            if (local == "Glyphs")
+                            {
+                                glyphsElements++;
+                                string? fill = (string?)el.Attribute("Fill");
+                                if (!string.IsNullOrEmpty(fill))
+                                {
+                                    paletteFills.Add(fill);
+                                }
+                                string? u = (string?)el.Attribute("UnicodeString");
+                                if (!string.IsNullOrEmpty(u))
+                                {
+                                    grinningCount += CountOccurrences(u, "😀");
+                                    rocketCount += CountOccurrences(u, "🚀");
+                                }
+                                if (el.Attribute("Opacity") is not null)
+                                {
+                                    opacityGlyphs++;
+                                }
+                            }
+                            else if (local == "ImageBrush")
+                            {
+                                imageBrushElements++;
+                            }
+                            else if (local == "Canvas")
+                            {
+                                string? op = (string?)el.Attribute("Opacity");
+                                if (op is not null &&
+                                    double.TryParse(op, NumberStyles.Float, CultureInfo.InvariantCulture, out double opVal) &&
+                                    Math.Abs(opVal - 0.45) < 0.02)
+                                {
+                                    opacityCanvases++;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Reload under default IsColorFontEnabled=false and verify pixel fidelity.
+                PackageStore.AddPackage(pkgUri, pkg);
+                try
+                {
+                    using var xpsDoc = new XpsDocument(pkg, CompressionOption.Normal, pkgUri.AbsoluteUri);
+                    FixedDocumentSequence seq = xpsDoc.GetFixedDocumentSequence();
+                    DocumentPage page = seq.DocumentPaginator.GetPage(0);
+                    var host = new ContentControl
+                    {
+                        Width = width,
+                        Height = height,
+                        Content = page.Visual,
+                    };
+                    var reloadedRtb = RenderToBitmap(host, width, height);
+                    var r0 = AnalyzeBitmapRegion(reloadedRtb, 0, 0, width, rowH);
+                    var r1 = AnalyzeBitmapRegion(reloadedRtb, 0, rowH, width, rowH);
+                    var r2 = AnalyzeBitmapRegion(reloadedRtb, 0, rowH * 2, width, rowH);
+                    var r3 = AnalyzeBitmapRegion(reloadedRtb, 0, rowH * 3, width, rowH);
+
+                    bool ok = fontParts > 0
+                        && forbiddenTablesFound.Count == 0
+                        && maxFontBytes < 1024 * 1024
+                        && glyphsElements >= 20
+                        && imageBrushElements == 0
+                        && paletteFills.Count >= 10
+                        && grinningCount == 3
+                        && rocketCount == 3
+                        && opacityCanvases == 1
+                        && opacityGlyphs == 0
+                        && r0.ChromaticPixels > 1000
+                        && r1.ChromaticPixels == 0
+                        && r2.ChromaticPixels > 100
+                        && r3.ChromaticPixels > 300;
+
+                    check("Xps_ColorFont_Serialization_And_RoundTrip", ok,
+                        $"fonts={fontParts}, maxFontB={maxFontBytes}, colorTables={forbiddenTablesFound.Count}, " +
+                        $"glyphs={glyphsElements}, imgBrush={imageBrushElements}, fills={paletteFills.Count}, " +
+                        $"grinning={grinningCount}, rocket={rocketCount}, opCanvas={opacityCanvases}, opGlyphs={opacityGlyphs}, " +
+                        $"rowsChroma=[{r0.ChromaticPixels},{r1.ChromaticPixels},{r2.ChromaticPixels},{r3.ChromaticPixels}]");
+                }
+                finally
+                {
+                    PackageStore.RemovePackage(pkgUri);
+                }
+            }
+
+            // FlowDocument paginator XPS round-trip with TextOptions.IsColorFontEnabled=True.
+            var flowDoc = new FlowDocument
+            {
+                PageWidth = 600,
+                PageHeight = 200,
+                PagePadding = new Thickness(16),
+                Background = Brushes.White,
+                FontFamily = new FontFamily("Segoe UI"),
+                FontSize = 32,
+            };
+            TextOptions.SetIsColorFontEnabled(flowDoc, true);
+            flowDoc.Blocks.Add(new Paragraph(new Run("FlowDocument XPS: 😀 🚀 🎉 ❤️")));
+
+            using var flowStream = new MemoryStream();
+            Uri flowUri = new Uri($"pack://xps-flowdoc-colorfont-{Guid.NewGuid():N}.xps");
+            using (Package pkg = Package.Open(flowStream, FileMode.Create, FileAccess.ReadWrite))
+            {
+                PackageStore.AddPackage(flowUri, pkg);
+                try
+                {
+                    using (var xpsDoc = new XpsDocument(pkg, CompressionOption.Normal, flowUri.AbsoluteUri))
+                    {
+                        XpsDocumentWriter writer = XpsDocument.CreateXpsDocumentWriter(xpsDoc);
+                        writer.Write(((IDocumentPaginatorSource)flowDoc).DocumentPaginator);
+                    }
+                }
+                finally
+                {
+                    PackageStore.RemovePackage(flowUri);
+                }
+            }
+
+            flowStream.Position = 0;
+            using (Package pkg = Package.Open(flowStream, FileMode.Open, FileAccess.Read))
+            {
+                PackageStore.AddPackage(flowUri, pkg);
+                try
+                {
+                    using var xpsDoc = new XpsDocument(pkg, CompressionOption.Normal, flowUri.AbsoluteUri);
+                    DocumentPage page = xpsDoc.GetFixedDocumentSequence().DocumentPaginator.GetPage(0);
+                    var host = new ContentControl { Width = 600, Height = 200, Content = page.Visual };
+                    var rtb = RenderToBitmap(host, 600, 200);
+                    var stats = AnalyzeBitmapRegion(rtb, 0, 0, 600, 200);
+                    check("Xps_FlowDocument_ColorFont_RoundTrip", stats.ChromaticPixels > 500,
+                        $"reloadedChromaticPx={stats.ChromaticPixels}, nonWhite={stats.NonWhitePixels}");
+                }
+                finally
+                {
+                    PackageStore.RemovePackage(flowUri);
+                }
+            }
+        }
+
+        private static byte[] DeobfuscateOdttf(string partPath, byte[] data)
+        {
+            byte[] copy = (byte[])data.Clone();
+            string fileName = Path.GetFileNameWithoutExtension(partPath);
+            if (Guid.TryParse(fileName, out Guid guid) && copy.Length >= 32)
+            {
+                string hex = guid.ToString("N");
+                byte[] key = new byte[16];
+                for (int i = 0; i < 16; i++)
+                {
+                    key[i] = Convert.ToByte(hex.Substring(i * 2, 2), 16);
+                }
+                for (int i = 0; i < 32; i++)
+                {
+                    copy[i] ^= key[15 - (i % 16)];
+                }
+            }
+            return copy;
+        }
+
+        private static List<string> InspectSfntColorTables(byte[] sfnt)
+        {
+            var found = new List<string>();
+            if (sfnt.Length < 12)
+            {
+                return found;
+            }
+            int numTables = (sfnt[4] << 8) | sfnt[5];
+            var forbidden = new HashSet<string>(StringComparer.Ordinal) { "COLR", "CPAL", "SVG ", "CBDT", "CBLC", "sbix" };
+            for (int i = 0; i < numTables && 12 + (i + 1) * 16 <= sfnt.Length; i++)
+            {
+                string tag = Encoding.ASCII.GetString(sfnt, 12 + i * 16, 4);
+                if (forbidden.Contains(tag))
+                {
+                    found.Add(tag);
+                }
+            }
+            return found;
+        }
+
+        private static int CountOccurrences(string text, string pattern)
+        {
+            int count = 0;
+            int idx = 0;
+            while ((idx = text.IndexOf(pattern, idx, StringComparison.Ordinal)) >= 0)
+            {
+                count++;
+                idx += pattern.Length;
+            }
+            return count;
         }
 
         private static TextBlock BuildEmojiTextBlock(string text, bool? isColor, double opacity)

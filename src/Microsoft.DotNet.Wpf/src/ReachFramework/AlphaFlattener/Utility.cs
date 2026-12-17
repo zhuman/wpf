@@ -1926,9 +1926,13 @@ namespace Microsoft.Internal.AlphaFlattener
             return bitmap;
         }
 
-        private static Visual CreateVisualFromDrawing(Drawing drawing)
+        private static Visual CreateVisualFromDrawing(Drawing drawing, bool isColorFontEnabled = false)
         {
             DrawingVisual visual = new DrawingVisual();
+            if (isColorFontEnabled)
+            {
+                visual.VisualIsColorFontEnabled = true;
+            }
 
             using (DrawingContext context = visual.RenderOpen())
             {
@@ -2017,7 +2021,8 @@ namespace Microsoft.Internal.AlphaFlattener
             Drawing drawing,
             Rect drawingBounds,
             Matrix drawingToWorldTransformHint,
-            out Matrix bitmapToDrawingTransform
+            out Matrix bitmapToDrawingTransform,
+            bool isColorFontEnabled = false
             )
         {
             double bitmapWidth, bitmapHeight;
@@ -2038,7 +2043,7 @@ namespace Microsoft.Internal.AlphaFlattener
             }
 
             return RasterizeVisual(
-                CreateVisualFromDrawing(drawing),
+                CreateVisualFromDrawing(drawing, isColorFontEnabled),
                 drawingBounds,
                 bitmapWidth, bitmapHeight,
                 bitmapDpiX, bitmapDpiY,

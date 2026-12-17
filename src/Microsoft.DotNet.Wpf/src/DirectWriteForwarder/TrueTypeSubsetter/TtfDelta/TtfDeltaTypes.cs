@@ -445,6 +445,12 @@ namespace MS.Internal.TtfDelta
         internal const uint GDEF_LONG_TAG = 0x47444546;
         internal const uint JSTF_LONG_TAG = 0x4a535446;
         internal const uint BASE_LONG_TAG = 0x42415345;
+        internal const uint COLR_LONG_TAG = 0x434f4c52;
+        internal const uint CPAL_LONG_TAG = 0x4350414c;
+        internal const uint SVG_LONG_TAG  = 0x53564720;
+        internal const uint CBDT_LONG_TAG = 0x43424454;
+        internal const uint CBLC_LONG_TAG = 0x43424c43;
+        internal const uint SBIX_LONG_TAG = 0x73626978;
         internal const uint TTC_LONG_TAG = 0x74746366;
 
         // SIZEOF_* constants matching ttff.h (TESTPORT is not defined)

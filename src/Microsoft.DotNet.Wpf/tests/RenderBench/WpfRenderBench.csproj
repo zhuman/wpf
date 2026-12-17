@@ -24,6 +24,7 @@
     <LocalDirectWriteForwarderDll>$(MSBuildThisFileDirectory)..\..\..\..\artifacts\bin\DirectWriteForwarder\x64\$(Configuration)\net11.0\DirectWriteForwarder.dll</LocalDirectWriteForwarderDll>
     <LocalPresentationCoreDll>$(MSBuildThisFileDirectory)..\..\..\..\artifacts\bin\PresentationCore\x64\$(Configuration)\net11.0\PresentationCore.dll</LocalPresentationCoreDll>
     <LocalPresentationFrameworkDll>$(MSBuildThisFileDirectory)..\..\..\..\artifacts\bin\PresentationFramework\x64\$(Configuration)\net11.0\PresentationFramework.dll</LocalPresentationFrameworkDll>
+    <LocalReachFrameworkDll>$(MSBuildThisFileDirectory)..\..\..\..\artifacts\bin\ReachFramework\x64\$(Configuration)\net11.0\ReachFramework.dll</LocalReachFrameworkDll>
   </PropertyGroup>
   <ItemGroup Condition="Exists('$(LocalWindowsBaseDll)')">
     <Reference Include="$(LocalWindowsBaseDll)">
@@ -45,12 +46,18 @@
       <Private>true</Private>
     </Reference>
   </ItemGroup>
+  <ItemGroup Condition="Exists('$(LocalReachFrameworkDll)')">
+    <Reference Include="$(LocalReachFrameworkDll)">
+      <Private>true</Private>
+    </Reference>
+  </ItemGroup>
   <Target Name="RemoveInboxWpfAssemblies" AfterTargets="ResolveTargetingPackAssets">
     <ItemGroup>
       <Reference Remove="@(Reference)" Condition="Exists('$(LocalWindowsBaseDll)') and '%(Filename)' == 'WindowsBase' and '%(FullPath)' != '$([System.IO.Path]::GetFullPath($(LocalWindowsBaseDll)))'" />
       <Reference Remove="@(Reference)" Condition="Exists('$(LocalDirectWriteForwarderDll)') and '%(Filename)' == 'DirectWriteForwarder' and '%(FullPath)' != '$([System.IO.Path]::GetFullPath($(LocalDirectWriteForwarderDll)))'" />
       <Reference Remove="@(Reference)" Condition="Exists('$(LocalPresentationCoreDll)') and '%(Filename)' == 'PresentationCore' and '%(FullPath)' != '$([System.IO.Path]::GetFullPath($(LocalPresentationCoreDll)))'" />
       <Reference Remove="@(Reference)" Condition="Exists('$(LocalPresentationFrameworkDll)') and '%(Filename)' == 'PresentationFramework' and '%(FullPath)' != '$([System.IO.Path]::GetFullPath($(LocalPresentationFrameworkDll)))'" />
+      <Reference Remove="@(Reference)" Condition="Exists('$(LocalReachFrameworkDll)') and '%(Filename)' == 'ReachFramework' and '%(FullPath)' != '$([System.IO.Path]::GetFullPath($(LocalReachFrameworkDll)))'" />
     </ItemGroup>
   </Target>
 </Project>

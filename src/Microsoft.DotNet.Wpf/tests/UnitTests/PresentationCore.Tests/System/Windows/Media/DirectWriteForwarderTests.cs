@@ -253,6 +253,203 @@ public sealed class DirectWriteForwarderTests
     }
 
     [Fact]
+    public void GlyphTypeface_ComputeSubset_StripsOpenTypeColorTables()
+    {
+        string fontPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Fonts), "seguiemj.ttf");
+        if (!File.Exists(fontPath))
+        {
+            return;
+        }
+
+        var gtf = new GlyphTypeface(new Uri("file:///" + fontPath.Replace('\\', '/')));
+
+        // Include base emoji codepoints plus decomposed COLR v0 sub-glyphs to match XPS serialization.
+        var glyphs = new SortedSet<ushort> { 0 };
+        var baseGlyphs = new List<ushort>();
+        var advances = new List<double>();
+        foreach (int cp in new[] { 0x1F600, 0x1F680, 0x1F389 })
+        {
+            if (gtf.CharacterToGlyphMap.TryGetValue(cp, out ushort gid))
+            {
+                glyphs.Add(gid);
+                baseGlyphs.Add(gid);
+                advances.Add(gtf.AdvanceWidths[gid] * 24.0);
+            }
+        }
+
+        Assert.NotEmpty(baseGlyphs);
+
+        var run = new GlyphRun(
+            gtf,
+            bidiLevel: 0,
+            isSideways: false,
+            renderingEmSize: 24.0,
+            pixelsPerDip: 1.0f,
+            glyphIndices: baseGlyphs,
+            baselineOrigin: new Point(0, 24),
+            advanceWidths: advances,
+            glyphOffsets: null,
+            characters: null,
+            deviceFontName: null,
+            clusterMap: null,
+            caretStops: null,
+            language: null);
+
+        if (run.TryTranslateColorGlyphRun(out ColorGlyphRunLayer[] layers) == ColorGlyphRunDecomposeStatus.VectorLayers)
+        {
+            foreach (ColorGlyphRunLayer layer in layers)
+            {
+                foreach (ushort subGid in layer.GlyphRun.GlyphIndices)
+                {
+                    glyphs.Add(subGid);
+                }
+            }
+        }
+
+        byte[] subset = gtf.ComputeSubset(glyphs);
+        Assert.NotNull(subset);
+        Assert.True(subset.Length is > 128 and < 512 * 1024, $"Unexpected subset size: {subset.Length}");
+
+        ushort numTables = ReadBE16(subset, 4);
+        Assert.True(numTables >= 6);
+
+        var strippedTags = new HashSet<string>(StringComparer.Ordinal) { "COLR", "CPAL", "SVG ", "CBDT", "CBLC", "sbix" };
+        string prevTag = string.Empty;
+        for (int i = 0; i < numTables; i++)
+        {
+            int dirOffset = 12 + i * 16;
+            string tag = Encoding.ASCII.GetString(subset, dirOffset, 4);
+            uint tableOffset = ReadBE32(subset, dirOffset + 8);
+            uint tableLength = ReadBE32(subset, dirOffset + 12);
+
+            Assert.DoesNotContain(tag, strippedTags);
+            Assert.True(string.CompareOrdinal(prevTag, tag) < 0, $"Table tags out of order: {prevTag} >= {tag}");
+            Assert.True(tableOffset + tableLength <= (uint)subset.Length, $"Table {tag} exceeds subset length.");
+            prevTag = tag;
+        }
+
+        uint fileChecksum = 0;
+        for (int i = 0; i < subset.Length; i += 4)
+        {
+            uint word = 0;
+            for (int k = 0; k < 4 && i + k < subset.Length; k++)
+            {
+                word |= (uint)subset[i + k] << (24 - 8 * k);
+            }
+            fileChecksum += word;
+        }
+        Assert.Equal(0xB1B0AFBAu, fileChecksum);
+
+        string tempDir = Path.Combine(Path.GetTempPath(), $"wpf-dwf-colr-subset-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        string tempFont = Path.Combine(tempDir, "subset.ttf");
+        try
+        {
+            File.WriteAllBytes(tempFont, subset);
+            var reloaded = new GlyphTypeface(new Uri(tempFont));
+            Assert.True(reloaded.GlyphCount > 0);
+            Assert.False(reloaded.GetGlyphOutline(baseGlyphs[0], 24.0, 24.0).IsEmpty());
+        }
+        finally
+        {
+            try
+            {
+                if (Directory.Exists(tempDir))
+                {
+                    Directory.Delete(tempDir, recursive: true);
+                }
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+        }
+    }
+
+    [Fact]
+    public void GlyphRun_TryTranslateColorGlyphRun_DecomposesColrLayersAndDeduplicatesCharacters()
+    {
+        string emojiPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Fonts), "seguiemj.ttf");
+        string regularPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Fonts), "segoeui.ttf");
+        if (!File.Exists(emojiPath) || !File.Exists(regularPath))
+        {
+            return;
+        }
+
+        var emojiFace = new GlyphTypeface(new Uri("file:///" + emojiPath.Replace('\\', '/')));
+        Assert.True(emojiFace.CharacterToGlyphMap.TryGetValue(0x1F600, out ushort grinningGid));
+        Assert.True(emojiFace.CharacterToGlyphMap.TryGetValue(0x1F680, out ushort rocketGid));
+
+        // Two surrogate-pair emoji clusters: clusterMap maps UTF-16 code units [0,1]->glyph 0, [2,3]->glyph 1.
+        char[] emojiChars = "😀🚀".ToCharArray();
+        var emojiRun = new GlyphRun(
+            emojiFace,
+            bidiLevel: 0,
+            isSideways: false,
+            renderingEmSize: 32.0,
+            pixelsPerDip: 1.0f,
+            glyphIndices: new[] { grinningGid, rocketGid },
+            baselineOrigin: new Point(0, 32),
+            advanceWidths: new[] { emojiFace.AdvanceWidths[grinningGid] * 32.0, emojiFace.AdvanceWidths[rocketGid] * 32.0 },
+            glyphOffsets: null,
+            characters: emojiChars,
+            deviceFontName: null,
+            clusterMap: new ushort[] { 0, 0, 1, 1 },
+            caretStops: null,
+            language: null);
+
+        ColorGlyphRunDecomposeStatus status = emojiRun.TryTranslateColorGlyphRun(out ColorGlyphRunLayer[] layers);
+        Assert.Equal(ColorGlyphRunDecomposeStatus.VectorLayers, status);
+        Assert.NotNull(layers);
+        Assert.True(layers.Length >= 6, $"Expected multiple stacked COLR layers across two emoji, got {layers.Length}.");
+
+        var distinctColors = new HashSet<Color>();
+        var collectedText = new List<string>();
+        foreach (ColorGlyphRunLayer layer in layers)
+        {
+            Assert.NotNull(layer.GlyphRun);
+            Assert.NotEmpty(layer.GlyphRun.GlyphIndices);
+            if (!layer.UseForegroundBrush)
+            {
+                distinctColors.Add(layer.Color);
+            }
+
+            if (layer.GlyphRun.Characters is { Count: > 0 } chars)
+            {
+                collectedText.Add(new string(chars.ToArray()));
+            }
+        }
+
+        Assert.True(distinctColors.Count >= 3, $"Expected >= 3 distinct palette colors, got {distinctColors.Count}.");
+        string joined = string.Concat(collectedText);
+        Assert.Equal("😀🚀", joined);
+
+        // Non-color font should report NotColor without emitting layers.
+        var regularFace = new GlyphTypeface(new Uri("file:///" + regularPath.Replace('\\', '/')));
+        ushort hGid = regularFace.CharacterToGlyphMap['H'];
+        var regularRun = new GlyphRun(
+            regularFace,
+            bidiLevel: 0,
+            isSideways: false,
+            renderingEmSize: 20.0,
+            pixelsPerDip: 1.0f,
+            glyphIndices: new[] { hGid },
+            baselineOrigin: new Point(0, 20),
+            advanceWidths: new[] { regularFace.AdvanceWidths[hGid] * 20.0 },
+            glyphOffsets: null,
+            characters: new[] { 'H' },
+            deviceFontName: null,
+            clusterMap: null,
+            caretStops: null,
+            language: null);
+
+        Assert.Equal(ColorGlyphRunDecomposeStatus.NotColor, regularRun.TryTranslateColorGlyphRun(out ColorGlyphRunLayer[] regularLayers));
+        Assert.Null(regularLayers);
+    }
+
+    [Fact]
     public void GlyphTypeface_InvalidSources_ThrowExpectedExceptions()
     {
         string tempDir = Path.Combine(Path.GetTempPath(), $"wpf-dwf-invalid-{Guid.NewGuid():N}");

@@ -415,6 +415,74 @@ namespace System.Windows.Xps.Serialization
             return 1;
         }
 
+        private static bool ContainsGlyphRunDrawing(System.Windows.Media.Drawing drawing)
+        {
+            if (drawing == null)
+            {
+                return false;
+            }
+
+            if (drawing is GlyphRunDrawing)
+            {
+                return true;
+            }
+
+            if (drawing is DrawingGroup dg)
+            {
+                DrawingCollection children = dg.Children;
+                for (int i = 0; i < children.Count; i++)
+                {
+                    if (ContainsGlyphRunDrawing(children[i]))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private bool ResolveIsColorFontEnabled(Visual visual)
+        {
+            bool? visualOverride = visual.VisualIsColorFontEnabled;
+            if (visualOverride.HasValue)
+            {
+                return visualOverride.Value;
+            }
+
+            if (!(visual is FrameworkElement))
+            {
+                object localValue = visual.ReadLocalValue(TextOptions.IsColorFontEnabledProperty);
+                if (localValue != DependencyProperty.UnsetValue)
+                {
+                    return (bool)localValue;
+                }
+            }
+
+            if (_visualDepth == 0)
+            {
+                // When serialization starts at a subtree root, check ancestor Visual overrides
+                // before falling back to DP inheritance on the root itself.
+                for (DependencyObject ancestor = VisualTreeHelper.GetParent(visual);
+                     ancestor != null;
+                     ancestor = VisualTreeHelper.GetParent(ancestor))
+                {
+                    if (ancestor is Visual ancestorVisual)
+                    {
+                        bool? ancestorOverride = ancestorVisual.VisualIsColorFontEnabled;
+                        if (ancestorOverride.HasValue)
+                        {
+                            return ancestorOverride.Value;
+                        }
+                    }
+                }
+
+                return TextOptions.GetIsColorFontEnabled(visual);
+            }
+
+            return _dcf.IsColorFontEnabled;
+        }
+
         #endregion
 
         #region Internal Methods
@@ -432,11 +500,15 @@ namespace System.Windows.Xps.Serialization
 
             System.Windows.Media.Drawing content = VisualTreeHelper.GetDrawing(visual);
 
+            bool isColorFontEnabled = ResolveIsColorFontEnabled(visual);
             bool single = false;
 
             if ((VisualTreeHelper.GetChildrenCount(visual) == 0) && (Complexity(content) <= 1))
             {
-                single = true;
+                // A single GlyphRunDrawing may decompose into multiple stacked color layers when
+                // color fonts are enabled; disable onePrimitive so opacity/clip/transform/hyperlink
+                // attributes apply to the whole group rather than per layer.
+                single = !(isColorFontEnabled && ContainsGlyphRunDrawing(content));
             }
 
             // Get Visual properties in the order they're applied to the content.
@@ -605,7 +677,7 @@ namespace System.Windows.Xps.Serialization
                 }
 
                 // <Canvas> could be generated here with related attributes
-                _dcf.Push(trans, clip, opacity, mask, bounds, single, nameAttr, visual, navigateUri, edgeMode);
+                _dcf.Push(trans, clip, opacity, mask, bounds, single, nameAttr, visual, navigateUri, edgeMode, isColorFontEnabled);
 
                 if (walkDrawing)
                 {
@@ -661,7 +733,34 @@ namespace System.Windows.Xps.Serialization
         /// <param name="drawingToWorldTransform"></param>
         internal void DrawingWalk(System.Windows.Media.Drawing d, Matrix drawingToWorldTransform)
         {
-            if (d == null || !Utility.IsRenderVisible(d.Bounds))
+            if (d == null)
+            {
+                return;
+            }
+
+            {
+                GlyphRunDrawing gd = d as GlyphRunDrawing;
+
+                if (gd != null)
+                {
+                    if (!Utility.IsRenderVisible(d.Bounds))
+                    {
+                        // Bitmap-only color fonts (CBDT/sbix) may have empty glyf ink bounds while still
+                        // having a valid alignment box; allow DrawGlyphRun to rasterize them when enabled.
+                        if (!_dcf.IsColorFontEnabled || gd.GlyphRun == null
+                            || !Utility.IsRenderVisible(gd.GlyphRun.ComputeAlignmentBox()))
+                        {
+                            return;
+                        }
+                    }
+
+                    _dcf.DrawGlyphRun(gd.ForegroundBrush, gd.GlyphRun);
+
+                    return;
+                }
+            }
+
+            if (!Utility.IsRenderVisible(d.Bounds))
             {
                 return;
             }
@@ -672,17 +771,6 @@ namespace System.Windows.Xps.Serialization
                 if (gd != null)
                 {
                     _dcf.DrawGeometry(gd.Brush, gd.Pen, gd.Geometry);
-
-                    return;
-                }
-            }
-            
-            {
-                GlyphRunDrawing gd = d as GlyphRunDrawing;
-
-                if (gd != null)
-                {
-                    _dcf.DrawGlyphRun(gd.ForegroundBrush, gd.GlyphRun);
 
                     return;
                 }
@@ -712,7 +800,8 @@ namespace System.Windows.Xps.Serialization
                     // Nesting of onePrimitive is not handled yet in VisualSerializer.Push
                     if (onePrimitive)
                     {
-                        onePrimitive = !(children[0] is DrawingGroup);
+                        onePrimitive = !(children[0] is DrawingGroup)
+                            && !(_dcf.IsColorFontEnabled && children[0] is GlyphRunDrawing);
                     }
 
                     _dcf.Push(

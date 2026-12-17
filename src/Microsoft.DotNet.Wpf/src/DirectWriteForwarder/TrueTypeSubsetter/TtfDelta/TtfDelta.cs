@@ -140,6 +140,23 @@ namespace MS.Internal.TtfDelta
                             continue;
                     }
                 }
+                else
+                {
+                    // Strip OpenType color glyph tables during subsetting: TtfDelta only retains
+                    // glyf outlines for explicitly requested glyphs, so copying COLR/CPAL/SVG/
+                    // CBDT/CBLC/sbix verbatim would bloat subsets and leave dangling sub-glyph
+                    // references to zeroed-out glyf entries.
+                    switch (directory.tag)
+                    {
+                        case COLR_LONG_TAG:
+                        case CPAL_LONG_TAG:
+                        case SVG_LONG_TAG:
+                        case CBDT_LONG_TAG:
+                        case CBLC_LONG_TAG:
+                        case SBIX_LONG_TAG:
+                            continue;
+                    }
+                }
 
                 aDirectory[usnNewTables].length = 0;
                 aDirectory[usnNewTables].offset = DIRECTORY_ERROR;

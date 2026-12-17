@@ -2487,6 +2487,504 @@ namespace System.Windows.Media
         internal const int MaxStackAlloc = 1024;
 
         #endregion Private Fields
+
+        #region Color Glyph Run Decomposition
+
+        /// <summary>
+        /// Decomposes a color glyph run into ordered monochrome outline layers using DirectWrite's
+        /// TranslateColorGlyphRun (for XPS/GDI serialization when TextOptions.IsColorFontEnabled is true).
+        /// </summary>
+        internal unsafe ColorGlyphRunDecomposeStatus TryTranslateColorGlyphRun(out ColorGlyphRunLayer[] layers)
+        {
+            CheckInitialized();
+            layers = null;
+
+            if (_glyphTypeface == null || _glyphTypeface.FontDWrite == null
+                || _glyphIndices == null || _glyphIndices.Count == 0
+                || _advanceWidths == null || _advanceWidths.Count != _glyphIndices.Count
+                || _renderingEmSize <= 0.0)
+            {
+                return ColorGlyphRunDecomposeStatus.NotColor;
+            }
+
+            int glyphCount = _glyphIndices.Count;
+            ushort[] glyphIndices = new ushort[glyphCount];
+            float[] advanceWidths = new float[glyphCount];
+            for (int i = 0; i < glyphCount; i++)
+            {
+                glyphIndices[i] = _glyphIndices[i];
+                advanceWidths[i] = (float)_advanceWidths[i];
+            }
+
+            float[] advanceOffsets = null;
+            float[] ascenderOffsets = null;
+            if (_glyphOffsets != null && _glyphOffsets.Count == glyphCount)
+            {
+                advanceOffsets = new float[glyphCount];
+                ascenderOffsets = new float[glyphCount];
+                for (int i = 0; i < glyphCount; i++)
+                {
+                    Point offset = _glyphOffsets[i];
+                    advanceOffsets[i] = (float)offset.X;
+                    ascenderOffsets[i] = (float)offset.Y;
+                }
+            }
+
+            char[] characters = null;
+            if (_characters != null && _characters.Count > 0)
+            {
+                characters = new char[_characters.Count];
+                for (int i = 0; i < characters.Length; i++)
+                {
+                    characters[i] = _characters[i];
+                }
+            }
+
+            ushort[] clusterMap = null;
+            if (characters != null && _clusterMap != null && _clusterMap.Count == characters.Length)
+            {
+                clusterMap = new ushort[_clusterMap.Count];
+                for (int i = 0; i < clusterMap.Length; i++)
+                {
+                    clusterMap[i] = _clusterMap[i];
+                }
+            }
+
+            var dwriteFactory = (MS.Internal.Text.TextInterface.Native.IDWriteFactory*)DWriteFactory.Instance.DWriteFactory;
+            ColorGlyphRunTranslationStatus status = SystemFontFallback.TranslateColorGlyphRun(
+                dwriteFactory,
+                _glyphTypeface.FontDWrite,
+                (float)_renderingEmSize,
+                IsSideways,
+                (uint)_bidiLevel,
+                glyphIndices,
+                advanceWidths,
+                advanceOffsets,
+                ascenderOffsets,
+                characters,
+                clusterMap,
+                out ColorGlyphLayerData[] rawLayers);
+
+            if (status == ColorGlyphRunTranslationStatus.NotColor)
+            {
+                return ColorGlyphRunDecomposeStatus.NotColor;
+            }
+
+            if (status == ColorGlyphRunTranslationStatus.RequiresRasterization || rawLayers == null)
+            {
+                return ColorGlyphRunDecomposeStatus.RequiresRasterization;
+            }
+
+            if (rawLayers.Length == 0)
+            {
+                layers = Array.Empty<ColorGlyphRunLayer>();
+                return ColorGlyphRunDecomposeStatus.VectorLayers;
+            }
+
+            bool hasAnyLayerDescription = false;
+            if (characters != null && characters.Length > 0)
+            {
+                for (int i = 0; i < rawLayers.Length; i++)
+                {
+                    if (rawLayers[i].Characters != null && rawLayers[i].Characters.Length > 0)
+                    {
+                        hasAnyLayerDescription = true;
+                        break;
+                    }
+                }
+            }
+
+            // DirectWrite typically leaves DWRITE_COLOR_GLYPH_RUN::glyphRunDescription NULL for
+            // decomposed COLR layers. When the original run has character metadata and DirectWrite
+            // omitted descriptions, attach deduplicated text per glyph cluster so XPS/PDF search
+            // and copy-paste yields each emoji once in reading order.
+            if (characters != null && characters.Length > 0 && !hasAnyLayerDescription)
+            {
+                List<(int CharStart, int CharLen, int GlyphStart, int GlyphLen)> clusters =
+                    BuildClusters(characters, clusterMap, glyphCount);
+
+                if (clusters.Count > 1 && !IsSideways)
+                {
+                    return TryTranslateColorGlyphRunByCluster(
+                        dwriteFactory,
+                        glyphIndices,
+                        advanceWidths,
+                        advanceOffsets,
+                        ascenderOffsets,
+                        characters,
+                        clusterMap,
+                        clusters,
+                        out layers);
+                }
+
+                // Single cluster (or sideways run): reuse whole-run DirectWrite layers and attach
+                // the full text metadata to the first visible layer only.
+                var singleClusterResult = new ColorGlyphRunLayer[rawLayers.Length];
+                for (int i = 0; i < rawLayers.Length; i++)
+                {
+                    ColorGlyphLayerData raw = rawLayers[i];
+                    char[] layerChars = null;
+                    ushort[] layerClusterMap = null;
+                    if (i == 0)
+                    {
+                        NormalizeLayerTextMapping(characters, clusterMap, raw.GlyphIndices.Length, out layerChars, out layerClusterMap);
+                    }
+
+                    singleClusterResult[i] = BuildColorGlyphRunLayer(raw, _baselineOrigin, layerChars, layerClusterMap);
+                }
+
+                layers = singleClusterResult;
+                return ColorGlyphRunDecomposeStatus.VectorLayers;
+            }
+
+            var result = new ColorGlyphRunLayer[rawLayers.Length];
+            var emittedTextRanges = new HashSet<(uint TextPosition, uint StringLength)>();
+
+            for (int i = 0; i < rawLayers.Length; i++)
+            {
+                ColorGlyphLayerData raw = rawLayers[i];
+                int layerGlyphCount = raw.GlyphIndices.Length;
+
+                // Attach Unicode text metadata only to the first visible layer for each character range
+                // so XPS/PDF text selection and copy-paste yields each emoji once instead of once per layer.
+                char[] layerChars = null;
+                ushort[] layerClusterMap = null;
+                if (raw.Characters != null && raw.Characters.Length > 0
+                    && emittedTextRanges.Add((raw.TextPosition, raw.StringLength)))
+                {
+                    NormalizeLayerTextMapping(raw.Characters, raw.ClusterMap, layerGlyphCount, out layerChars, out layerClusterMap);
+                }
+
+                result[i] = BuildColorGlyphRunLayer(raw, _baselineOrigin, layerChars, layerClusterMap);
+            }
+
+            layers = result;
+            return ColorGlyphRunDecomposeStatus.VectorLayers;
+        }
+
+        private unsafe ColorGlyphRunDecomposeStatus TryTranslateColorGlyphRunByCluster(
+            MS.Internal.Text.TextInterface.Native.IDWriteFactory* dwriteFactory,
+            ushort[] glyphIndices,
+            float[] advanceWidths,
+            float[] advanceOffsets,
+            float[] ascenderOffsets,
+            char[] characters,
+            ushort[] clusterMap,
+            List<(int CharStart, int CharLen, int GlyphStart, int GlyphLen)> clusters,
+            out ColorGlyphRunLayer[] layers)
+        {
+            layers = null;
+            var resultList = new List<ColorGlyphRunLayer>(clusters.Count * 4);
+            double cumAdvance = 0.0;
+            bool isLtr = IsLeftToRight;
+
+            for (int c = 0; c < clusters.Count; c++)
+            {
+                (int charStart, int charLen, int glyphStart, int glyphLen) = clusters[c];
+
+                Point clusterOrigin = new Point(
+                    isLtr ? _baselineOrigin.X + cumAdvance : _baselineOrigin.X - cumAdvance,
+                    _baselineOrigin.Y);
+
+                for (int g = glyphStart; g < glyphStart + glyphLen; g++)
+                {
+                    cumAdvance += _advanceWidths[g];
+                }
+
+                ushort[] subIndices = new ushort[glyphLen];
+                float[] subAdvances = new float[glyphLen];
+                double[] subAdvancesDouble = new double[glyphLen];
+                for (int g = 0; g < glyphLen; g++)
+                {
+                    subIndices[g] = glyphIndices[glyphStart + g];
+                    subAdvances[g] = advanceWidths[glyphStart + g];
+                    subAdvancesDouble[g] = _advanceWidths[glyphStart + g];
+                }
+
+                float[] subAdvOffsets = null;
+                float[] subAscOffsets = null;
+                Point[] subOffsetsPoint = null;
+                if (advanceOffsets != null && ascenderOffsets != null)
+                {
+                    subAdvOffsets = new float[glyphLen];
+                    subAscOffsets = new float[glyphLen];
+                    subOffsetsPoint = new Point[glyphLen];
+                    for (int g = 0; g < glyphLen; g++)
+                    {
+                        subAdvOffsets[g] = advanceOffsets[glyphStart + g];
+                        subAscOffsets[g] = ascenderOffsets[glyphStart + g];
+                        subOffsetsPoint[g] = _glyphOffsets[glyphStart + g];
+                    }
+                }
+
+                char[] subChars = new char[charLen];
+                Array.Copy(characters, charStart, subChars, 0, charLen);
+
+                ushort[] subClusterMap = null;
+                if (clusterMap != null)
+                {
+                    subClusterMap = new ushort[charLen];
+                    for (int ch = 0; ch < charLen; ch++)
+                    {
+                        subClusterMap[ch] = (ushort)(clusterMap[charStart + ch] - glyphStart);
+                    }
+                }
+
+                ColorGlyphRunTranslationStatus subStatus = SystemFontFallback.TranslateColorGlyphRun(
+                    dwriteFactory,
+                    _glyphTypeface.FontDWrite,
+                    (float)_renderingEmSize,
+                    IsSideways,
+                    (uint)_bidiLevel,
+                    subIndices,
+                    subAdvances,
+                    subAdvOffsets,
+                    subAscOffsets,
+                    subChars,
+                    subClusterMap,
+                    out ColorGlyphLayerData[] subRawLayers);
+
+                if (subStatus == ColorGlyphRunTranslationStatus.RequiresRasterization)
+                {
+                    return ColorGlyphRunDecomposeStatus.RequiresRasterization;
+                }
+
+                if (subStatus == ColorGlyphRunTranslationStatus.NotColor || subRawLayers == null)
+                {
+                    GlyphRun monoRun = new GlyphRun();
+                    monoRun.Initialize(
+                        _glyphTypeface,
+                        _bidiLevel,
+                        IsSideways,
+                        _renderingEmSize,
+                        _pixelsPerDip,
+                        subIndices,
+                        clusterOrigin,
+                        subAdvancesDouble,
+                        subOffsetsPoint,
+                        subChars,
+                        deviceFontName: null,
+                        subClusterMap,
+                        caretStops: null,
+                        _language,
+                        _textFormattingMode);
+
+                    resultList.Add(new ColorGlyphRunLayer(monoRun, useForegroundBrush: true, default));
+                    continue;
+                }
+
+                for (int i = 0; i < subRawLayers.Length; i++)
+                {
+                    ColorGlyphLayerData raw = subRawLayers[i];
+                    char[] layerChars = null;
+                    ushort[] layerClusterMap = null;
+                    if (i == 0)
+                    {
+                        NormalizeLayerTextMapping(subChars, subClusterMap, raw.GlyphIndices.Length, out layerChars, out layerClusterMap);
+                    }
+
+                    resultList.Add(BuildColorGlyphRunLayer(raw, clusterOrigin, layerChars, layerClusterMap));
+                }
+            }
+
+            layers = resultList.ToArray();
+            return ColorGlyphRunDecomposeStatus.VectorLayers;
+        }
+
+        private ColorGlyphRunLayer BuildColorGlyphRunLayer(
+            ColorGlyphLayerData raw,
+            Point baseOrigin,
+            char[] layerChars,
+            ushort[] layerClusterMap)
+        {
+            int layerGlyphCount = raw.GlyphIndices.Length;
+
+            double[] layerAdvances = new double[layerGlyphCount];
+            for (int j = 0; j < layerGlyphCount; j++)
+            {
+                layerAdvances[j] = raw.AdvanceWidths[j];
+            }
+
+            Point[] layerOffsets = null;
+            if (raw.AdvanceOffsets != null && raw.AscenderOffsets != null
+                && raw.AdvanceOffsets.Length == layerGlyphCount
+                && raw.AscenderOffsets.Length == layerGlyphCount)
+            {
+                layerOffsets = new Point[layerGlyphCount];
+                for (int j = 0; j < layerGlyphCount; j++)
+                {
+                    layerOffsets[j] = new Point(raw.AdvanceOffsets[j], raw.AscenderOffsets[j]);
+                }
+            }
+
+            Point layerOrigin = new Point(
+                baseOrigin.X + raw.BaselineOriginX,
+                baseOrigin.Y + raw.BaselineOriginY);
+
+            GlyphRun layerRun = new GlyphRun();
+            layerRun.Initialize(
+                _glyphTypeface,
+                _bidiLevel,
+                IsSideways,
+                _renderingEmSize,
+                _pixelsPerDip,
+                raw.GlyphIndices,
+                layerOrigin,
+                layerAdvances,
+                layerOffsets,
+                layerChars,
+                deviceFontName: null,
+                layerClusterMap,
+                caretStops: null,
+                _language,
+                _textFormattingMode);
+
+            Color layerColor = raw.UseForegroundBrush
+                ? default
+                : Color.FromArgb(raw.ColorA, raw.ColorR, raw.ColorG, raw.ColorB);
+
+            return new ColorGlyphRunLayer(layerRun, raw.UseForegroundBrush, layerColor);
+        }
+
+        private static List<(int CharStart, int CharLen, int GlyphStart, int GlyphLen)> BuildClusters(
+            char[] characters,
+            ushort[] clusterMap,
+            int glyphCount)
+        {
+            var clusters = new List<(int, int, int, int)>();
+            if (characters == null || characters.Length == 0 || glyphCount <= 0)
+            {
+                return clusters;
+            }
+
+            if (clusterMap == null)
+            {
+                if (characters.Length != glyphCount)
+                {
+                    clusters.Add((0, characters.Length, 0, glyphCount));
+                    return clusters;
+                }
+
+                for (int i = 0; i < glyphCount; i++)
+                {
+                    clusters.Add((i, 1, i, 1));
+                }
+
+                return clusters;
+            }
+
+            int charClusterStart = 0;
+            int glyphClusterStart = clusterMap[0];
+            for (int i = 1; i < clusterMap.Length; i++)
+            {
+                if (clusterMap[i] != glyphClusterStart)
+                {
+                    int nextGlyphStart = clusterMap[i];
+                    if (nextGlyphStart <= glyphClusterStart || nextGlyphStart > glyphCount)
+                    {
+                        clusters.Clear();
+                        clusters.Add((0, characters.Length, 0, glyphCount));
+                        return clusters;
+                    }
+
+                    clusters.Add((charClusterStart, i - charClusterStart, glyphClusterStart, nextGlyphStart - glyphClusterStart));
+                    charClusterStart = i;
+                    glyphClusterStart = nextGlyphStart;
+                }
+            }
+
+            if (glyphClusterStart < glyphCount)
+            {
+                clusters.Add((charClusterStart, clusterMap.Length - charClusterStart, glyphClusterStart, glyphCount - glyphClusterStart));
+            }
+
+            return clusters;
+        }
+
+        private static void NormalizeLayerTextMapping(
+            char[] sourceCharacters,
+            ushort[] sourceClusterMap,
+            int layerGlyphCount,
+            out char[] characters,
+            out ushort[] clusterMap)
+        {
+            characters = null;
+            clusterMap = null;
+
+            if (sourceCharacters == null || sourceCharacters.Length == 0 || layerGlyphCount <= 0)
+            {
+                return;
+            }
+
+            if (sourceClusterMap != null && sourceClusterMap.Length == sourceCharacters.Length)
+            {
+                ushort baseGlyphIndex = sourceClusterMap[0];
+                ushort[] normalized = new ushort[sourceClusterMap.Length];
+                bool valid = true;
+                ushort prev = 0;
+
+                for (int i = 0; i < sourceClusterMap.Length; i++)
+                {
+                    if (sourceClusterMap[i] < baseGlyphIndex)
+                    {
+                        valid = false;
+                        break;
+                    }
+
+                    int rebased = sourceClusterMap[i] - baseGlyphIndex;
+                    if (rebased < prev || rebased >= layerGlyphCount)
+                    {
+                        valid = false;
+                        break;
+                    }
+
+                    normalized[i] = (ushort)rebased;
+                    prev = (ushort)rebased;
+                }
+
+                if (valid)
+                {
+                    characters = sourceCharacters;
+                    clusterMap = normalized;
+                    return;
+                }
+            }
+
+            if (sourceCharacters.Length == layerGlyphCount)
+            {
+                characters = sourceCharacters;
+                clusterMap = null;
+            }
+            else
+            {
+                // Map all characters in this cluster to the layer's glyph(s) as one (C:M) cluster.
+                characters = sourceCharacters;
+                clusterMap = new ushort[sourceCharacters.Length];
+            }
+        }
+
+        #endregion Color Glyph Run Decomposition
+    }
+
+    internal enum ColorGlyphRunDecomposeStatus
+    {
+        NotColor = 0,
+        VectorLayers = 1,
+        RequiresRasterization = 2,
+    }
+
+    internal readonly struct ColorGlyphRunLayer
+    {
+        internal ColorGlyphRunLayer(GlyphRun glyphRun, bool useForegroundBrush, Color color)
+        {
+            GlyphRun = glyphRun;
+            UseForegroundBrush = useForegroundBrush;
+            Color = color;
+        }
+
+        internal GlyphRun GlyphRun { get; }
+        internal bool UseForegroundBrush { get; }
+        internal Color Color { get; }
     }
 }
 
