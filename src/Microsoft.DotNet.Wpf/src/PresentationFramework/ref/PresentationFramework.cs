@@ -11813,6 +11813,7 @@ namespace System.Windows.Media
         public static readonly System.Windows.DependencyProperty TextFormattingModeProperty;
         public static readonly System.Windows.DependencyProperty TextHintingModeProperty;
         public static readonly System.Windows.DependencyProperty TextRenderingModeProperty;
+        [System.Windows.AttachedPropertyBrowsableForTypeAttribute(typeof(System.Windows.DependencyObject))]
         public static bool GetIsColorFontEnabled(System.Windows.DependencyObject element) { throw null; }
         public static System.Windows.Media.TextFormattingMode GetTextFormattingMode(System.Windows.DependencyObject element) { throw null; }
         public static System.Windows.Media.TextHintingMode GetTextHintingMode(System.Windows.DependencyObject element) { throw null; }
