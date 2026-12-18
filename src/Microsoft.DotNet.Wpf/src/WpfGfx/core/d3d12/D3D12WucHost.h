@@ -11,15 +11,15 @@
 //
 // Stage 1 (default when 0 promoted layers):
 //   DesktopWindowTarget -> m_spWucRootVisual
-//     [0] m_spWucBackgroundVisual   (non-layered windows only: opaque SpriteVisual sized via RelativeSizeAdjustment={1,1})
-//     [1] m_spWucMainSprite         (DXGI Flip-Model swap chain)
+//     [0] m_spWucBackgroundVisual   (non-layered windows only: stretched opaque SpriteVisual via RelativeSizeAdjustment={1,1})
+//     [1] m_spWucMainSprite         (DXGI Flip-Model swap chain, presented non-scaled top-left via CompositionStretch_None)
 //
 // Stage 2 (selective promotion & sandwich compositing, zero airspace):
 //   DesktopWindowTarget -> m_spWucRootVisual
-//     [0] m_spWucBackgroundVisual   (non-layered windows only: opaque SpriteVisual always filling window)
-//     [1] m_spWucMainSprite         (WPF backdrop swap chain)
+//     [0] m_spWucBackgroundVisual   (non-layered windows only: stretched opaque SpriteVisual always filling window)
+//     [1] m_spWucMainSprite         (WPF backdrop swap chain, presented non-scaled top-left via CompositionStretch_None)
 //     [2] m_spWucPromotedContainer  (promoted SwapChainSurfaceHost / CompositionVisualHost / Video SpriteVisuals)
-//     [3] m_spWucOverlaySprite      (lazily allocated premultiplied-alpha swap chain for WPF overlays drawn AFTER promoted layers)
+//     [3] m_spWucOverlaySprite      (lazily allocated premultiplied-alpha swap chain, non-scaled top-left via CompositionStretch_None)
 //
 // GPU-flipped AllowsTransparency="True" (WS_EX_NOREDIRECTIONBITMAP):
 //   Presents directly via DXGI_ALPHA_MODE_PREMULTIPLIED composition swap chain(s) and maintains

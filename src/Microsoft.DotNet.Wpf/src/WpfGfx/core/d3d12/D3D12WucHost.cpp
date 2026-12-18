@@ -292,6 +292,8 @@ HRESULT CD3D12WucHost::CreateCompositionSwapChain(
     desc.SampleDesc.Quality = 0;
     desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     desc.BufferCount = kBufferCount;
+    // CreateSwapChainForComposition requires DXGI_SCALING_STRETCH; non-scaled presentation
+    // is controlled by CompositionStretch_None + top-left alignment on the WUC SurfaceBrush.
     desc.Scaling = DXGI_SCALING_STRETCH;
     desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     desc.AlphaMode = fPremultipliedAlpha ? DXGI_ALPHA_MODE_PREMULTIPLIED : DXGI_ALPHA_MODE_IGNORE;
@@ -705,7 +707,12 @@ HRESULT CD3D12WucHost::BindToWuc()
             return hr;
         }
 
-        m_spWucSurfaceBrush->put_Stretch(CompositionStretch_Fill);
+        // Present the main swap chain non-scaled and anchored top-left so interactive HWND
+        // resizes do not stretch the previous frame; newly exposed gutters show the stretched
+        // m_spWucBackgroundVisual until WPF renders and presents the resized swap chain.
+        m_spWucSurfaceBrush->put_Stretch(CompositionStretch_None);
+        m_spWucSurfaceBrush->put_HorizontalAlignmentRatio(0.0f);
+        m_spWucSurfaceBrush->put_VerticalAlignmentRatio(0.0f);
 
         ComPtr<ICompositionBrush> spBrushBase;
         hr = m_spWucSurfaceBrush.As(&spBrushBase);
@@ -742,15 +749,26 @@ HRESULT CD3D12WucHost::BindToWuc()
             return hr;
         }
 
+        Vector2 initialSz = { static_cast<float>(m_width), static_cast<float>(m_height) };
         ComPtr<IVisual2> spMainSprite2;
         if (SUCCEEDED(m_spWucMainSprite.As(&spMainSprite2)))
         {
             spMainSprite2->put_RelativeSizeAdjustment(relSize);
+            spMainSpriteBase->put_Size(zero);
+        }
+        else
+        {
+            spMainSpriteBase->put_Size(initialSz);
         }
         ComPtr<IVisual2> spPromoted2;
         if (SUCCEEDED(m_spWucPromotedContainer.As(&spPromoted2)))
         {
             spPromoted2->put_RelativeSizeAdjustment(relSize);
+            spPromotedBase->put_Size(zero);
+        }
+        else
+        {
+            spPromotedBase->put_Size(initialSz);
         }
 
         hr = spChildren->InsertAtTop(spMainSpriteBase.Get());
@@ -765,8 +783,6 @@ HRESULT CD3D12WucHost::BindToWuc()
             return hr;
         }
 
-        spMainSpriteBase->put_Size(zero);
-        spPromotedBase->put_Size(zero);
         return S_OK;
     });
 }
@@ -812,7 +828,11 @@ HRESULT CD3D12WucHost::BindOverlayToWuc()
             return hr;
         }
 
-        m_spWucOverlaySurfaceBrush->put_Stretch(CompositionStretch_Fill);
+        // Keep Stage 2 overlay swap chain non-scaled and top-left aligned so overlays remain
+        // pixel-locked to the backdrop swap chain during live HWND resize.
+        m_spWucOverlaySurfaceBrush->put_Stretch(CompositionStretch_None);
+        m_spWucOverlaySurfaceBrush->put_HorizontalAlignmentRatio(0.0f);
+        m_spWucOverlaySurfaceBrush->put_VerticalAlignmentRatio(0.0f);
 
         ComPtr<ICompositionBrush> spBrushBase;
         hr = m_spWucOverlaySurfaceBrush.As(&spBrushBase);
@@ -840,8 +860,13 @@ HRESULT CD3D12WucHost::BindOverlayToWuc()
         if (SUCCEEDED(m_spWucOverlaySprite.As(&spOverlay2)))
         {
             spOverlay2->put_RelativeSizeAdjustment(relSize);
+            spOverlayBase->put_Size(zero);
         }
-        spOverlayBase->put_Size(zero);
+        else
+        {
+            Vector2 initialSz = { static_cast<float>(m_width), static_cast<float>(m_height) };
+            spOverlayBase->put_Size(initialSz);
+        }
         spOverlayBase->put_IsVisible(FALSE);
 
         ComPtr<IVisualCollection> spChildren;
