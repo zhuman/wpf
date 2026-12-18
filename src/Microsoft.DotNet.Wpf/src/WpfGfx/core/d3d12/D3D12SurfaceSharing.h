@@ -71,7 +71,7 @@ public:
     // Fence management (UI thread safe)
     HRESULT SetProducerFenceHandle(HANDLE hFenceNtHandle);
     HRESULT DuplicateReleaseFenceHandle(HANDLE *phOutNtHandle);
-    UINT64 GetCompletedReleaseFenceValue() const;
+    UINT64 GetCompletedReleaseFenceValue();
 
     // Slot registration (UI thread safe)
     HRESULT RegisterSurfaceHandle(

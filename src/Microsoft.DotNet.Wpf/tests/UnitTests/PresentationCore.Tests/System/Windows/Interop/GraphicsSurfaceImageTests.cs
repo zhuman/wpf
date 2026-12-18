@@ -6,6 +6,7 @@ using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using Microsoft.Win32.SafeHandles;
 
 namespace PresentationCore.Tests.System.Windows.Interop;
@@ -740,6 +741,478 @@ public sealed unsafe class GraphicsSurfaceImageTests
         }
     }
 
+    [StaFact]
+    public void LiveAsyncChannel_AttachedBeforeFirstPresent_MultipleImagesAppearWithoutSecondPresent()
+    {
+        const int W = 80;
+        const int H = 80;
+
+        using var imgA = new GraphicsSurfaceImage(GraphicsSurfacePresentMode.FlipChainZeroCopy);
+        using var imgB = new GraphicsSurfaceImage(GraphicsSurfacePresentMode.FlipChainZeroCopy);
+        using var producer = D3D12Producer.CreateForAdapter(imgA.AdapterLuid);
+
+        using SafeHandle prodFenceA = producer.CreateProducerFenceSharedHandle();
+        using SafeHandle prodFenceB = producer.CreateProducerFenceSharedHandle();
+        imgA.SetProducerFenceHandle(prodFenceA);
+        imgB.SetProducerFenceHandle(prodFenceB);
+
+        var root = new ContainerVisual();
+        var dvA = new DrawingVisual();
+        using (DrawingContext dc = dvA.RenderOpen())
+        {
+            dc.DrawImage(imgA, new Rect(0, 0, W, H));
+        }
+        var dvB = new DrawingVisual();
+        using (DrawingContext dc = dvB.RenderOpen())
+        {
+            dc.DrawImage(imgB, new Rect(W, 0, W, H));
+        }
+        root.Children.Add(dvA);
+        root.Children.Add(dvB);
+
+        // Attach BOTH images to a live async DUCE channel BEFORE registering or presenting any surface.
+        using LiveHwndHost host = LiveHwndHost.Create(W * 2, H, root);
+
+        // Pump initial frame so both GraphicsSurfaceImages are bound on the async channel with HasContent == false.
+        PumpDispatcherFor(100);
+        Assert.Null(imgA.CopyBackBuffer());
+        Assert.Null(imgB.CopyBackBuffer());
+
+        IntPtr texA = producer.CreateSharedTexture2D(W, H, (uint)GraphicsSurfaceFormat.B8G8R8A8_UNorm, sampleCount: 1);
+        IntPtr texB = producer.CreateSharedTexture2D(W, H, (uint)GraphicsSurfaceFormat.B8G8R8A8_UNorm, sampleCount: 1);
+        try
+        {
+            using SafeHandle hA = producer.CreateSharedHandle(texA);
+            using SafeHandle hB = producer.CreateSharedHandle(texB);
+            var desc = new GraphicsSurfaceDescriptor
+            {
+                PixelWidth = W,
+                PixelHeight = H,
+                Format = GraphicsSurfaceFormat.B8G8R8A8_UNorm,
+                AlphaMode = GraphicsSurfaceAlphaMode.Premultiplied,
+            };
+
+            using GraphicsSurfaceSlot slotA = imgA.RegisterSurfaceHandle(hA, in desc);
+            using GraphicsSurfaceSlot slotB = imgB.RegisterSurfaceHandle(hB, in desc);
+
+            // Present ONCE per image (no second Present, no user input, no detach/reattach).
+            ulong fA = producer.ClearAndSignal(texA, 1.0f, 0.0f, 0.0f, 1.0f); // Red
+            imgA.Present(slotA, fA);
+
+            ulong fB = producer.ClearAndSignal(texB, 0.0f, 1.0f, 0.0f, 1.0f); // Green
+            imgB.Present(slotB, fB);
+
+            bool arrived = WaitUntil(
+                () => imgA.CopyBackBuffer() != null && imgB.CopyBackBuffer() != null,
+                timeoutMs: 1500);
+            Assert.True(arrived, "First Present() on attached GraphicsSurfaceImages was never flushed to the async composition channel.");
+
+            BitmapSource snapA = imgA.CopyBackBuffer()!;
+            BitmapSource snapB = imgB.CopyBackBuffer()!;
+            AssertPixelApprox(snapA, W / 2, H / 2, expectedB: 0, expectedG: 0, expectedR: 255, expectedA: 255);
+            AssertPixelApprox(snapB, W / 2, H / 2, expectedB: 0, expectedG: 255, expectedR: 0, expectedA: 255);
+
+            // Also verify actual composed HWND output pixels when PrintWindow succeeds.
+            if (TryCaptureHwndPixels(host.Handle, W * 2, H, out byte[] windowPixels))
+            {
+                bool windowMatched = WaitUntil(() =>
+                {
+                    if (!TryCaptureHwndPixels(host.Handle, W * 2, H, out byte[] px))
+                    {
+                        return false;
+                    }
+                    windowPixels = px;
+                    return IsBgraApprox(px, W * 2, W / 2, H / 2, expectedB: 0, expectedG: 0, expectedR: 255, tolerance: 4) &&
+                           IsBgraApprox(px, W * 2, W + W / 2, H / 2, expectedB: 0, expectedG: 255, expectedR: 0, tolerance: 4);
+                }, timeoutMs: 1500);
+
+                Assert.True(windowMatched, "Live HWND swapchain output did not display the first presented frames.");
+            }
+        }
+        finally
+        {
+            NativeInterop.ReleaseCom(texA);
+            NativeInterop.ReleaseCom(texB);
+        }
+    }
+
+    [StaFact]
+    public void LiveAsyncChannel_SingleFrameResize_UpdatesWithoutSecondPresent()
+    {
+        using var img = new GraphicsSurfaceImage(GraphicsSurfacePresentMode.FlipChainZeroCopy);
+        using var producer = D3D12Producer.CreateForAdapter(img.AdapterLuid);
+
+        using SafeHandle prodFence = producer.CreateProducerFenceSharedHandle();
+        img.SetProducerFenceHandle(prodFence);
+        using SafeHandle relFence = img.DuplicateReleaseFenceHandle();
+        producer.OpenReleaseFence(relFence);
+
+        var dv = new DrawingVisual();
+        using (DrawingContext dc = dv.RenderOpen())
+        {
+            dc.DrawImage(img, new Rect(0, 0, 128, 128));
+        }
+
+        using LiveHwndHost host = LiveHwndHost.Create(128, 128, dv);
+        PumpDispatcherFor(100);
+
+        IntPtr tex64 = producer.CreateSharedTexture2D(64, 64, (uint)GraphicsSurfaceFormat.B8G8R8A8_UNorm, sampleCount: 1);
+        IntPtr tex96 = producer.CreateSharedTexture2D(96, 96, (uint)GraphicsSurfaceFormat.B8G8R8A8_UNorm, sampleCount: 1);
+        IntPtr tex128 = producer.CreateSharedTexture2D(128, 64, (uint)GraphicsSurfaceFormat.B8G8R8A8_UNorm, sampleCount: 1);
+        try
+        {
+            using SafeHandle h64 = producer.CreateSharedHandle(tex64);
+            var desc64 = new GraphicsSurfaceDescriptor
+            {
+                PixelWidth = 64,
+                PixelHeight = 64,
+                Format = GraphicsSurfaceFormat.B8G8R8A8_UNorm,
+                AlphaMode = GraphicsSurfaceAlphaMode.Premultiplied,
+            };
+            using GraphicsSurfaceSlot slot64 = img.RegisterSurfaceHandle(h64, in desc64);
+
+            // Frame 1: 64x64 Red
+            ulong f1 = producer.ClearAndSignal(tex64, 1.0f, 0.0f, 0.0f, 1.0f);
+            img.Present(slot64, f1);
+            Assert.True(WaitUntil(() => img.CopyBackBuffer() is { PixelWidth: 64, PixelHeight: 64 }, 1500),
+                "Initial 64x64 frame did not reach composition thread.");
+            AssertPixelApprox(img.CopyBackBuffer()!, 32, 32, expectedB: 0, expectedG: 0, expectedR: 255, expectedA: 255);
+
+            // Resize pattern A: Unregister old slot first, then register & Present new 96x96 slot ONCE.
+            img.UnregisterSurface(slot64);
+            Assert.True(WaitUntil(() => img.CopyBackBuffer() == null, 1500),
+                "UnregisterSurface did not clear old slot on composition thread.");
+
+            using SafeHandle h96 = producer.CreateSharedHandle(tex96);
+            var desc96 = new GraphicsSurfaceDescriptor
+            {
+                PixelWidth = 96,
+                PixelHeight = 96,
+                Format = GraphicsSurfaceFormat.B8G8R8A8_UNorm,
+                AlphaMode = GraphicsSurfaceAlphaMode.Premultiplied,
+            };
+            using GraphicsSurfaceSlot slot96 = img.RegisterSurfaceHandle(h96, in desc96);
+
+            ulong f2 = producer.ClearAndSignal(tex96, 0.0f, 0.0f, 1.0f, 1.0f); // Blue
+            img.Present(slot96, f2);
+            Assert.True(WaitUntil(() => img.CopyBackBuffer() is { PixelWidth: 96, PixelHeight: 96 }, 1500),
+                "Single-frame resize (unregister-then-present) 96x96 Blue frame never flushed to async channel.");
+            AssertPixelApprox(img.CopyBackBuffer()!, 48, 48, expectedB: 255, expectedG: 0, expectedR: 0, expectedA: 255);
+
+            // Resize pattern B: In-place resize — register & Present 128x64 Green ONCE while 96x96 is still active.
+            using SafeHandle h128 = producer.CreateSharedHandle(tex128);
+            var desc128 = new GraphicsSurfaceDescriptor
+            {
+                PixelWidth = 128,
+                PixelHeight = 64,
+                Format = GraphicsSurfaceFormat.B8G8R8A8_UNorm,
+                AlphaMode = GraphicsSurfaceAlphaMode.Premultiplied,
+            };
+            using GraphicsSurfaceSlot slot128 = img.RegisterSurfaceHandle(h128, in desc128);
+
+            ulong f3 = producer.ClearAndSignal(tex128, 0.0f, 1.0f, 0.0f, 1.0f); // Green
+            ulong rel96 = img.Present(slot128, f3);
+            Assert.True(rel96 > 0);
+            Assert.True(WaitUntil(() => img.CopyBackBuffer() is { PixelWidth: 128, PixelHeight: 64 }, 1500),
+                "Single-frame in-place resize 128x64 Green frame never flushed to async channel.");
+            AssertPixelApprox(img.CopyBackBuffer()!, 64, 32, expectedB: 0, expectedG: 255, expectedR: 0, expectedA: 255);
+
+            producer.WaitReleaseFence(rel96);
+            Assert.True(img.GetCompletedReleaseFenceValue() >= rel96);
+        }
+        finally
+        {
+            NativeInterop.ReleaseCom(tex64);
+            NativeInterop.ReleaseCom(tex96);
+            NativeInterop.ReleaseCom(tex128);
+        }
+    }
+
+    [StaFact]
+    public void LiveAsyncChannel_D3D11_CopyDirtyRects_FirstFrameAppearsAndSignalsReleaseFence()
+    {
+        const int W = 64;
+        const int H = 64;
+
+        using var img = new GraphicsSurfaceImage(GraphicsSurfacePresentMode.CopyDirtyRects);
+        using var producer = D3D11Producer.CreateForAdapter(img.AdapterLuid);
+
+        using SafeHandle prodFence = producer.CreateProducerFenceSharedHandle();
+        img.SetProducerFenceHandle(prodFence);
+        using SafeHandle relFence = img.DuplicateReleaseFenceHandle();
+        producer.OpenReleaseFence(relFence);
+
+        var dv = new DrawingVisual();
+        using (DrawingContext dc = dv.RenderOpen())
+        {
+            dc.DrawImage(img, new Rect(0, 0, W, H));
+        }
+
+        using LiveHwndHost host = LiveHwndHost.Create(W, H, dv);
+        PumpDispatcherFor(100);
+        Assert.Null(img.CopyBackBuffer());
+
+        IntPtr tex = producer.CreateSharedTexture2D(W, H, (uint)GraphicsSurfaceFormat.B8G8R8A8_UNorm);
+        try
+        {
+            using SafeHandle hTex = producer.CreateSharedHandle(tex);
+            var desc = new GraphicsSurfaceDescriptor
+            {
+                PixelWidth = W,
+                PixelHeight = H,
+                Format = GraphicsSurfaceFormat.B8G8R8A8_UNorm,
+                AlphaMode = GraphicsSurfaceAlphaMode.Premultiplied,
+            };
+
+            using GraphicsSurfaceSlot slot = img.RegisterSurfaceHandle(hTex, in desc);
+            ulong f1 = producer.ClearAndSignal(tex, 1.0f, 1.0f, 0.0f, 1.0f); // Yellow
+            ulong rel = img.Present(slot, f1);
+            Assert.True(rel > 0);
+
+            Assert.True(WaitUntil(() => img.CopyBackBuffer() != null, 1500),
+                "D3D11 CopyDirtyRects first Present() on attached GraphicsSurfaceImage never reached composition thread.");
+            AssertPixelApprox(img.CopyBackBuffer()!, W / 2, H / 2, expectedB: 0, expectedG: 255, expectedR: 255, expectedA: 255);
+
+            producer.WaitReleaseFence(rel);
+            Assert.True(img.GetCompletedReleaseFenceValue() >= rel);
+        }
+        finally
+        {
+            NativeInterop.ReleaseCom(tex);
+        }
+    }
+
+    [StaFact]
+    public void UnregisterSurface_And_Dispose_ReapD3D12ResourceReferencesPromptly()
+    {
+        const int W = 64;
+        const int H = 64;
+
+        using var img = new GraphicsSurfaceImage(GraphicsSurfacePresentMode.FlipChainZeroCopy);
+        IntPtr wpfDevice = NativeInterop.GetWpfD3D12Device();
+        using var producer = D3D12Producer.WrapExistingDevice(wpfDevice);
+        NativeInterop.ReleaseCom(wpfDevice);
+
+        using SafeHandle prodFence = producer.CreateProducerFenceSharedHandle();
+        img.SetProducerFenceHandle(prodFence);
+        using SafeHandle relFence = img.DuplicateReleaseFenceHandle();
+        producer.OpenReleaseFence(relFence);
+
+        IntPtr tex0 = producer.CreateTexture2D(W, H, (uint)GraphicsSurfaceFormat.B8G8R8A8_UNorm, sampleCount: 1, shared: false);
+        try
+        {
+            Assert.Equal(1u, NativeInterop.GetComRefCount(tex0));
+
+            var desc = new GraphicsSurfaceDescriptor
+            {
+                PixelWidth = W,
+                PixelHeight = H,
+                Format = GraphicsSurfaceFormat.B8G8R8A8_UNorm,
+                AlphaMode = GraphicsSurfaceAlphaMode.Premultiplied,
+            };
+
+            GraphicsSurfaceSlot slot0 = img.RegisterDirect3D12Resource(tex0, in desc);
+            Assert.True(NativeInterop.GetComRefCount(tex0) > 1u);
+
+            ulong f1 = producer.ClearAndSignal(tex0, 0.0f, 1.0f, 1.0f, 1.0f);
+            img.Present(slot0, f1);
+            Assert.NotNull(img.CopyBackBuffer());
+
+            // Unregister the active slot, wait for ReleaseFence, and poll GetCompletedReleaseFenceValue()
+            // WITHOUT calling any further Present/Register/Unregister. WPF must reap its retired COM refs.
+            img.UnregisterSurface(slot0);
+            ulong relVal = slot0.LastReleaseFenceValue;
+            Assert.True(relVal is > 0 and < ulong.MaxValue);
+            producer.WaitReleaseFence(relVal);
+
+            // Polling GetCompletedReleaseFenceValue should trigger reaping of retired slots.
+            Assert.True(img.GetCompletedReleaseFenceValue() >= relVal);
+            Assert.Equal(1u, NativeInterop.GetComRefCount(tex0));
+
+            // Also verify Dispose() while attached to a live async channel cleanly releases resource refs.
+            GraphicsSurfaceSlot slot1 = img.RegisterDirect3D12Resource(tex0, in desc);
+            var dv = new DrawingVisual();
+            using (DrawingContext dc = dv.RenderOpen())
+            {
+                dc.DrawImage(img, new Rect(0, 0, W, H));
+            }
+            using LiveHwndHost host = LiveHwndHost.Create(W, H, dv);
+            PumpDispatcherFor(80);
+
+            ulong f2 = producer.ClearAndSignal(tex0, 1.0f, 0.0f, 1.0f, 1.0f);
+            img.Present(slot1, f2);
+            WaitUntil(() => img.CopyBackBuffer() != null, 1500);
+
+            img.Dispose();
+            Assert.Equal(1u, NativeInterop.GetComRefCount(tex0));
+            PumpDispatcherFor(80);
+        }
+        finally
+        {
+            NativeInterop.ReleaseCom(tex0);
+        }
+    }
+
+    private sealed class LiveHwndHost : IDisposable
+    {
+        private readonly HwndTarget _target;
+        private IntPtr _hwnd;
+
+        private LiveHwndHost(IntPtr hwnd, Visual rootVisual)
+        {
+            _hwnd = hwnd;
+            _target = new HwndTarget(hwnd)
+            {
+                BackgroundColor = Colors.Black,
+                RootVisual = rootVisual,
+            };
+        }
+
+        public IntPtr Handle => _hwnd;
+
+        public static LiveHwndHost Create(int width, int height, Visual rootVisual)
+        {
+            const uint WS_POPUP = 0x80000000;
+            const uint WS_VISIBLE = 0x10000000;
+            const uint WS_EX_TOOLWINDOW = 0x00000080;
+            const uint WS_EX_NOACTIVATE = 0x08000000;
+
+            IntPtr hwnd = NativeInterop.CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                "STATIC",
+                "GraphicsSurfaceImageTest",
+                WS_POPUP | WS_VISIBLE,
+                20,
+                20,
+                width,
+                height,
+                IntPtr.Zero,
+                IntPtr.Zero,
+                IntPtr.Zero,
+                IntPtr.Zero);
+            Assert.NotEqual(IntPtr.Zero, hwnd);
+            return new LiveHwndHost(hwnd, rootVisual);
+        }
+
+        public void Dispose()
+        {
+            _target.Dispose();
+            if (_hwnd != IntPtr.Zero)
+            {
+                NativeInterop.DestroyWindow(_hwnd);
+                _hwnd = IntPtr.Zero;
+            }
+        }
+    }
+
+    private static void PumpDispatcherOnce()
+    {
+        var frame = new DispatcherFrame();
+        Dispatcher.CurrentDispatcher.BeginInvoke(
+            DispatcherPriority.ApplicationIdle,
+            new DispatcherOperationCallback(_ =>
+            {
+                frame.Continue = false;
+                return null;
+            }),
+            null);
+        Dispatcher.PushFrame(frame);
+    }
+
+    private static void PumpDispatcherFor(int milliseconds)
+    {
+        var sw = global::System.Diagnostics.Stopwatch.StartNew();
+        do
+        {
+            PumpDispatcherOnce();
+            if (sw.ElapsedMilliseconds < milliseconds)
+            {
+                global::System.Threading.Thread.Sleep(10);
+            }
+        }
+        while (sw.ElapsedMilliseconds < milliseconds);
+    }
+
+    private static bool WaitUntil(Func<bool> predicate, int timeoutMs)
+    {
+        var sw = global::System.Diagnostics.Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < timeoutMs)
+        {
+            PumpDispatcherOnce();
+            if (predicate())
+            {
+                return true;
+            }
+            global::System.Threading.Thread.Sleep(10);
+        }
+        PumpDispatcherOnce();
+        return predicate();
+    }
+
+    private static bool TryCaptureHwndPixels(IntPtr hwnd, int width, int height, out byte[] bgraPixels)
+    {
+        bgraPixels = Array.Empty<byte>();
+        IntPtr hdcScreen = NativeInterop.GetDC(IntPtr.Zero);
+        if (hdcScreen == IntPtr.Zero)
+        {
+            return false;
+        }
+        IntPtr hdcMem = NativeInterop.CreateCompatibleDC(hdcScreen);
+        IntPtr hBmp = IntPtr.Zero;
+        IntPtr hOld = IntPtr.Zero;
+        try
+        {
+            var bmi = new NativeInterop.BITMAPINFOHEADER
+            {
+                biSize = (uint)sizeof(NativeInterop.BITMAPINFOHEADER),
+                biWidth = width,
+                biHeight = -height, // top-down
+                biPlanes = 1,
+                biBitCount = 32,
+                biCompression = 0, // BI_RGB
+            };
+
+            hBmp = NativeInterop.CreateDIBSection(hdcMem, ref bmi, 0, out IntPtr bits, IntPtr.Zero, 0);
+            if (hBmp == IntPtr.Zero || bits == IntPtr.Zero)
+            {
+                return false;
+            }
+
+            hOld = NativeInterop.SelectObject(hdcMem, hBmp);
+            if (!NativeInterop.PrintWindow(hwnd, hdcMem, 2 /* PW_RENDERFULLCONTENT */))
+            {
+                return false;
+            }
+
+            bgraPixels = new byte[width * height * 4];
+            Marshal.Copy(bits, bgraPixels, 0, bgraPixels.Length);
+            return true;
+        }
+        finally
+        {
+            if (hOld != IntPtr.Zero) NativeInterop.SelectObject(hdcMem, hOld);
+            if (hBmp != IntPtr.Zero) NativeInterop.DeleteObject(hBmp);
+            if (hdcMem != IntPtr.Zero) NativeInterop.DeleteDC(hdcMem);
+            NativeInterop.ReleaseDC(IntPtr.Zero, hdcScreen);
+        }
+    }
+
+    private static bool IsBgraApprox(
+        byte[] pixels,
+        int stridePixels,
+        int x,
+        int y,
+        byte expectedB,
+        byte expectedG,
+        byte expectedR,
+        int tolerance)
+    {
+        int offset = (y * stridePixels + x) * 4;
+        return Math.Abs(pixels[offset + 0] - expectedB) <= tolerance &&
+               Math.Abs(pixels[offset + 1] - expectedG) <= tolerance &&
+               Math.Abs(pixels[offset + 2] - expectedR) <= tolerance;
+    }
+
     private static void AssertPixelApprox(
         BitmapSource bmp,
         int x,
@@ -906,6 +1379,82 @@ public sealed unsafe class GraphicsSurfaceImageTests
             IntPtr result = IntPtr.Zero;
             CheckHr(qi(unk, &iid, &result), "IUnknown::QueryInterface");
             return result;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct BITMAPINFOHEADER
+        {
+            public uint biSize;
+            public int biWidth;
+            public int biHeight;
+            public ushort biPlanes;
+            public ushort biBitCount;
+            public uint biCompression;
+            public uint biSizeImage;
+            public int biXPelsPerMeter;
+            public int biYPelsPerMeter;
+            public uint biClrUsed;
+            public uint biClrImportant;
+        }
+
+        [DllImport("user32.dll", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern IntPtr CreateWindowExW(
+            uint dwExStyle,
+            string lpClassName,
+            string lpWindowName,
+            uint dwStyle,
+            int x,
+            int y,
+            int nWidth,
+            int nHeight,
+            IntPtr hWndParent,
+            IntPtr hMenu,
+            IntPtr hInstance,
+            IntPtr lpParam);
+
+        [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool DestroyWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll", ExactSpelling = true)]
+        public static extern IntPtr GetDC(IntPtr hWnd);
+
+        [DllImport("user32.dll", ExactSpelling = true)]
+        public static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+
+        [DllImport("user32.dll", ExactSpelling = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
+
+        [DllImport("gdi32.dll", ExactSpelling = true)]
+        public static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+
+        [DllImport("gdi32.dll", ExactSpelling = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool DeleteDC(IntPtr hdc);
+
+        [DllImport("gdi32.dll", ExactSpelling = true)]
+        public static extern IntPtr SelectObject(IntPtr hdc, IntPtr hgdiobj);
+
+        [DllImport("gdi32.dll", ExactSpelling = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool DeleteObject(IntPtr hObject);
+
+        [DllImport("gdi32.dll", ExactSpelling = true)]
+        public static extern IntPtr CreateDIBSection(
+            IntPtr hdc,
+            ref BITMAPINFOHEADER pbmi,
+            uint usage,
+            out IntPtr ppvBits,
+            IntPtr hSection,
+            uint offset);
+
+        public static uint GetComRefCount(IntPtr unk)
+        {
+            if (unk == IntPtr.Zero) return 0;
+            var vtbl = *(void***)unk;
+            ((delegate* unmanaged[Stdcall]<IntPtr, uint>)vtbl[1])(unk);
+            return ((delegate* unmanaged[Stdcall]<IntPtr, uint>)vtbl[2])(unk);
         }
 
         public static void AddRefCom(IntPtr unk)

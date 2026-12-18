@@ -2279,6 +2279,24 @@ namespace System.Windows.Media
         }
 
         /// <summary>
+        /// Commits any pending channel commands and waits synchronously for the composition
+        /// thread to process them and finish the resulting composition pass.
+        /// </summary>
+        internal void SyncFlushChannel()
+        {
+            if (Channel != null)
+            {
+                if (InterlockIsEnabled && _interlockState == InterlockState.WaitingForResponse)
+                {
+                    CompleteRender();
+                }
+
+                CommittingBatch?.Invoke(Channel, EventArgs.Empty);
+                Channel.SyncFlush();
+            }
+        }
+
+        /// <summary>
         /// This function is registered with the MediaContext's TimeManager. It is called whenever
         /// a clock managed by the TimeManager goes active, but only if there hasn't been already an
         /// active clock. For now we start the animation thread in there.
