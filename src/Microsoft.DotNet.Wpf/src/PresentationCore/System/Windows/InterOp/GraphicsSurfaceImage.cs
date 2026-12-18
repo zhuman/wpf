@@ -827,20 +827,53 @@ namespace System.Windows.Interop
             _pendingActions.Clear();
             _activeZeroCopySlot = null;
 
-            if (_pSharedSurfaceSet != null && !_pSharedSurfaceSet.IsInvalid)
+            try
             {
-                UnsafeNativeMethods.GraphicsSurfaceImageNative.Detach(_pSharedSurfaceSet);
-                _pSharedSurfaceSet.Dispose();
-                _pSharedSurfaceSet = null;
-            }
+                // If this image is bound to the async composition channel, unbind the native
+                // CMilGraphicsSurfaceImageDuce pointer and wait for the composition thread to
+                // finish any in-flight frame before Detach() calls ReleaseWrappedResources()
+                // and drops D3D11/D3D12 COM references.
+                if (_duceResource.GetChannelCount() > 0 && Dispatcher != null && !Dispatcher.HasShutdownStarted)
+                {
+                    _boundAsyncChannel = false;
+                    MediaContext mediaContext = MediaContext.From(Dispatcher);
+                    DUCE.Channel channel = mediaContext.Channel;
+                    if (channel != null && _duceResource.IsOnChannel(channel))
+                    {
+                        unsafe
+                        {
+                            DUCE.MILCMD_GRAPHICSSURFACEIMAGE unbindCmd;
+                            unbindCmd.Type = MILCMD.MilCmdGraphicsSurfaceImage;
+                            unbindCmd.Handle = _duceResource.GetHandle(channel);
+                            unbindCmd.pSharedSurfaceSet = 0;
 
-            if (_listener != null)
+                            channel.SendCommand(
+                                (byte*)&unbindCmd,
+                                sizeof(DUCE.MILCMD_GRAPHICSSURFACEIMAGE),
+                                sendInSeparateBatch: false);
+                        }
+
+                        mediaContext.SyncFlushChannel();
+                    }
+                }
+            }
+            finally
             {
-                AppDomainShutdownMonitor.Remove(_listener);
-                _listener = null;
-            }
+                if (_pSharedSurfaceSet != null && !_pSharedSurfaceSet.IsInvalid)
+                {
+                    UnsafeNativeMethods.GraphicsSurfaceImageNative.Detach(_pSharedSurfaceSet);
+                    _pSharedSurfaceSet.Dispose();
+                    _pSharedSurfaceSet = null;
+                }
 
-            GC.SuppressFinalize(this);
+                if (_listener != null)
+                {
+                    AppDomainShutdownMonitor.Remove(_listener);
+                    _listener = null;
+                }
+
+                GC.SuppressFinalize(this);
+            }
         }
 
         internal IntPtr GetNativeDevicePointer()
@@ -1034,7 +1067,6 @@ namespace System.Windows.Interop
             if (layoutChanged)
             {
                 WritePostscript();
-                return;
             }
 
             RegisterForAsyncUpdateResource();
@@ -1132,10 +1164,10 @@ namespace System.Windows.Interop
         {
             Debug.Assert(!skipOnChannelCheck || _duceResource.IsOnChannel(channel));
 
+            base.UpdateResource(channel, skipOnChannelCheck);
+
             if (skipOnChannelCheck || _duceResource.IsOnChannel(channel))
             {
-                base.UpdateResource(channel, skipOnChannelCheck);
-
                 DUCE.ResourceHandle handle = _duceResource.GetHandle(channel);
                 bool isSynchronous = channel.IsSynchronous;
 

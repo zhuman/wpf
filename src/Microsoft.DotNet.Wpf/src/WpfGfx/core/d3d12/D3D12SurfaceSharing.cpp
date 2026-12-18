@@ -71,6 +71,19 @@ namespace
             ? WpfRenderBackend::D3D12Warp
             : WpfRenderBackend::D3D12;
     }
+
+    // Draining a released D3D11On12 wrapped resource requires two Flushes: the first flushes
+    // D3D11's deferred-destruction list into D3D11On12's DestroyResource DDI (which queues the
+    // underlying ID3D12Resource in D3D12TranslationLayer), and the second runs the deferred-deletion
+    // pass that releases completed ID3D12Resource references immediately.
+    inline void FlushD3D11DeferredDestruction(ID3D11DeviceContext *pCtx)
+    {
+        if (pCtx)
+        {
+            pCtx->Flush();
+            pCtx->Flush();
+        }
+    }
 }
 
 CD3D12SharedSurfaceSet::CD3D12SharedSurfaceSet()
@@ -365,6 +378,8 @@ void CD3D12SharedSurfaceSet::Detach()
         m_spStagingTex.Reset();
         m_spProducerFence.Reset();
 
+        FlushD3D11DeferredDestruction(spD3D11Ctx.Get());
+
         LeaveCriticalSection(&mgr.GetDeviceLock());
     }
     else
@@ -378,6 +393,11 @@ void CD3D12SharedSurfaceSet::Detach()
         m_spProducerFence.Reset();
     }
 
+    m_internalFrontDesc = {};
+    m_stagingWidth = 0;
+    m_stagingHeight = 0;
+    m_stagingFormat = DXGI_FORMAT_UNKNOWN;
+    ReleaseInterface(m_pCpuShadow);
     m_fHasActiveSlot = false;
     m_fActiveUsesInternalFront = false;
     LeaveCriticalSection(&m_cs);
@@ -534,13 +554,17 @@ HRESULT CD3D12SharedSurfaceSet::DuplicateReleaseFenceHandle(HANDLE *phOutNtHandl
     return hr;
 }
 
-UINT64 CD3D12SharedSurfaceSet::GetCompletedReleaseFenceValue() const
+UINT64 CD3D12SharedSurfaceSet::GetCompletedReleaseFenceValue()
 {
     EnterCriticalSection(&m_cs);
     UINT64 completed = 0;
     if (m_spReleaseFence)
     {
         completed = m_spReleaseFence->GetCompletedValue();
+        if (!m_retiredSlots.empty())
+        {
+            ReapRetiredSlotsLocked();
+        }
     }
     LeaveCriticalSection(&m_cs);
     return completed;
@@ -844,17 +868,40 @@ void CD3D12SharedSurfaceSet::ReapRetiredSlotsLocked()
     }
 
     UINT64 completed = m_spReleaseFence->GetCompletedValue();
+    std::vector<RetiredSlot> toDestroy;
     auto it = m_retiredSlots.begin();
     while (it != m_retiredSlots.end())
     {
         if (completed >= it->retireFenceValue)
         {
+            toDestroy.push_back(std::move(*it));
             it = m_retiredSlots.erase(it);
         }
         else
         {
             ++it;
         }
+    }
+
+    if (toDestroy.empty())
+    {
+        return;
+    }
+
+    CD3D12DeviceManager &mgr = CD3D12DeviceManager::GetInstance();
+    if (mgr.IsInitialized() && m_ulDeviceGeneration == mgr.GetDisplayUniqueness())
+    {
+        EnterCriticalSection(&mgr.GetDeviceLock());
+        ComPtr<ID3D11DeviceContext> spD3D11Ctx = mgr.GetD3D11Context();
+        for (RetiredSlot &slot : toDestroy)
+        {
+            slot.spD2DBitmap.Reset();
+            slot.spWrappedTex.Reset();
+            slot.spD3D12Resource.Reset();
+        }
+        toDestroy.clear();
+        FlushD3D11DeferredDestruction(spD3D11Ctx.Get());
+        LeaveCriticalSection(&mgr.GetDeviceLock());
     }
 }
 
@@ -1357,17 +1404,62 @@ HRESULT CD3D12SharedSurfaceSet::ProcessUnregister(
 
         // Defer destruction of wrapped/D3D12 objects until GPU completes the release fence.
         UINT64 retireVal = std::max(releaseFenceValue, m_uLastSignaledReleaseFence);
+        RetiredSlot removed;
+        removed.retireFenceValue = retireVal;
+        removed.spD3D12Resource = std::move(it->second.spD3D12Resource);
+        removed.spWrappedTex = std::move(it->second.spWrappedTex);
+        removed.spD2DBitmap = std::move(it->second.spD2DBitmap);
+        m_slots.erase(it);
+
+        bool releaseInternalBuffers = m_slots.empty() &&
+            (m_spInternalFrontD2DBitmap || m_spInternalFrontTex || m_spStagingTex);
+
         if (m_spReleaseFence && m_spReleaseFence->GetCompletedValue() < retireVal)
         {
-            RetiredSlot retired;
-            retired.retireFenceValue = retireVal;
-            retired.spD3D12Resource = std::move(it->second.spD3D12Resource);
-            retired.spWrappedTex = std::move(it->second.spWrappedTex);
-            retired.spD2DBitmap = std::move(it->second.spD2DBitmap);
-            m_retiredSlots.push_back(std::move(retired));
+            m_retiredSlots.push_back(std::move(removed));
+            if (releaseInternalBuffers)
+            {
+                if (m_spInternalFrontD2DBitmap || m_spInternalFrontTex)
+                {
+                    RetiredSlot internalFront;
+                    internalFront.retireFenceValue = retireVal;
+                    internalFront.spD2DBitmap = std::move(m_spInternalFrontD2DBitmap);
+                    internalFront.spWrappedTex = std::move(m_spInternalFrontTex);
+                    m_retiredSlots.push_back(std::move(internalFront));
+                    m_internalFrontDesc = {};
+                }
+                if (m_spStagingTex)
+                {
+                    RetiredSlot staging;
+                    staging.retireFenceValue = retireVal;
+                    staging.spWrappedTex = std::move(m_spStagingTex);
+                    m_retiredSlots.push_back(std::move(staging));
+                    m_stagingWidth = 0;
+                    m_stagingHeight = 0;
+                    m_stagingFormat = DXGI_FORMAT_UNKNOWN;
+                }
+            }
         }
-
-        m_slots.erase(it);
+        else if (mgr.IsInitialized() && m_ulDeviceGeneration == mgr.GetDisplayUniqueness())
+        {
+            EnterCriticalSection(&mgr.GetDeviceLock());
+            ComPtr<ID3D11DeviceContext> spD3D11Ctx = mgr.GetD3D11Context();
+            removed.spD2DBitmap.Reset();
+            removed.spWrappedTex.Reset();
+            removed.spD3D12Resource.Reset();
+            if (releaseInternalBuffers)
+            {
+                m_spInternalFrontD2DBitmap.Reset();
+                m_spInternalFrontTex.Reset();
+                m_spStagingTex.Reset();
+                m_internalFrontDesc = {};
+                m_stagingWidth = 0;
+                m_stagingHeight = 0;
+                m_stagingFormat = DXGI_FORMAT_UNKNOWN;
+            }
+            FlushD3D11DeferredDestruction(spD3D11Ctx.Get());
+            LeaveCriticalSection(&mgr.GetDeviceLock());
+        }
     }
     else if (releaseFenceValue > 0 && mgr.IsInitialized())
     {
