@@ -4,6 +4,13 @@
 
 #pragma once
 
+struct D3D12GeometryComplexity
+{
+    UINT32 segmentCount;
+    UINT32 curveCount;
+    FLOAT localExtent; // max(boundsWidth, boundsHeight) in geometry local units
+};
+
 // Process-wide, thread-safe, device-independent cache for Direct2D path geometries
 // and stroke styles. Because ID2D1PathGeometry and ID2D1StrokeStyle1 are factory-owned
 // (device-independent), the exact same cached objects are shared seamlessly between:
@@ -33,6 +40,7 @@ public:
         std::shared_ptr<const FlattenedPolylines> spFillPolylines;
         D2D1_RECT_F localBounds;
         D2D1_RECT_F fillBounds;
+        D3D12GeometryComplexity complexity;
         bool hasHollows;
         bool hasGaps;
         bool hasBounds;
@@ -87,7 +95,8 @@ public:
         const D2D1_MATRIX_3X2_F *pWorldToDevice,
         const D2D1_MATRIX_3X2_F *pDeviceToWorld,
         CSnappingFrame *pSnapping,
-        Microsoft::WRL::ComPtr<ID2D1PathGeometry> &spOutGeometry
+        Microsoft::WRL::ComPtr<ID2D1PathGeometry> &spOutGeometry,
+        D3D12GeometryComplexity *pOutComplexity = nullptr
         );
 
     // Cached device-independent ID2D1StrokeStyle1 from CPlainPen (rendering path).

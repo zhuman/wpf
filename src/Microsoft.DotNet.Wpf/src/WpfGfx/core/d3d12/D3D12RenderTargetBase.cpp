@@ -33,7 +33,7 @@ namespace
         return h;
     }
 
-    inline bool ComputeRealizationTolerance(const D2D1_MATRIX_3X2_F &m, FLOAT &outTol)
+    inline bool ComputeRealizationTolerance(const D2D1_MATRIX_3X2_F &m, FLOAT &outTol, FLOAT &outMaxScale)
     {
         FLOAT sx = sqrtf(m._11 * m._11 + m._12 * m._12);
         FLOAT sy = sqrtf(m._21 * m._21 + m._22 * m._22);
@@ -42,12 +42,51 @@ namespace
         {
             return false;
         }
+        outMaxScale = maxScale;
         FLOAT desired = D2D1_DEFAULT_FLATTENING_TOLERANCE / maxScale;
         int exp = 0;
         frexpf(desired, &exp);
         outTol = ldexpf(0.5f, exp);
         if (outTol < 1e-4f) outTol = 1e-4f;
         return true;
+    }
+
+    // Decide whether a geometry is complex enough on HW D3D11On12 to overcome the
+    // unbatched DrawGeometryRealization draw-call floor (~20-25 us/draw vs ~1.5-4 us
+    // batched FillGeometry/DrawGeometry for small UI primitives).
+    inline bool ShouldRealizeGeometry(
+        const D3D12GeometryComplexity &c,
+        FLOAT maxScale,
+        bool fIsStroke,
+        bool fIsDashed)
+    {
+        if (c.segmentCount < 8u)
+        {
+            return false;
+        }
+
+        FLOAT devExtent = c.localExtent * maxScale;
+        if (!std::isfinite(devExtent))
+        {
+            return false;
+        }
+
+        if (!fIsStroke)
+        {
+            if (c.curveCount >= 8u)
+            {
+                return (devExtent >= 150.0f) || (c.segmentCount >= 192u);
+            }
+            return (devExtent >= 150.0f && c.segmentCount >= 64u) || (c.segmentCount >= 128u);
+        }
+
+        if (c.curveCount >= 8u)
+        {
+            return (devExtent >= 150.0f) || (c.curveCount >= 24u);
+        }
+
+        UINT32 smallThreshold = fIsDashed ? 128u : 192u;
+        return (devExtent >= 150.0f && c.segmentCount >= 48u) || (c.segmentCount >= smallThreshold);
     }
 
     inline float Clamp01(float v)
@@ -1316,14 +1355,16 @@ HRESULT CD3D12RenderTargetBase::CreateD2DPathGeometry(
     ComPtr<ID2D1PathGeometry> &spGeometry,
     const D2D1_MATRIX_3X2_F *pWorldToDevice,
     const D2D1_MATRIX_3X2_F *pDeviceToWorld,
-    CSnappingFrame *pSnapping)
+    CSnappingFrame *pSnapping,
+    D3D12GeometryComplexity *pOutComplexity)
 {
     return CD3D12GeometryCache::GetInstance().GetOrCreateFromShapeData(
         pShape,
         pWorldToDevice,
         pDeviceToWorld,
         pSnapping,
-        spGeometry);
+        spGeometry,
+        pOutComplexity);
 }
 
 HRESULT CD3D12RenderTargetBase::CreateD2DStrokeStyle(
@@ -1382,19 +1423,35 @@ HRESULT CD3D12RenderTargetBase::GetOrCreateFilledRealization(
     if (it != m_fillRealizationCache.end())
     {
         it->second.lastUsed = ++m_realizationClock;
+        if (it->second.hitCount < UINT32_MAX)
+        {
+            ++it->second.hitCount;
+        }
+        if (it->second.spRealization)
+        {
+            spOutRealization = it->second.spRealization;
+            return S_OK;
+        }
+        if (it->second.creationFailed)
+        {
+            return S_FALSE;
+        }
+
+        HRESULT hr = m_spD2DContext1->CreateFilledGeometryRealization(
+            pGeom,
+            flatteningTolerance,
+            &it->second.spRealization);
+        if (FAILED(hr))
+        {
+            it->second.creationFailed = true;
+            return hr;
+        }
         spOutRealization = it->second.spRealization;
         return S_OK;
     }
 
-    HRESULT hr = m_spD2DContext1->CreateFilledGeometryRealization(
-        pGeom,
-        flatteningTolerance,
-        &spOutRealization);
-    if (FAILED(hr))
-    {
-        return hr;
-    }
-
+    // First draw of this geometry/tolerance: record a reuse marker without paying
+    // realization creation cost so transient/morphing paths stay on the direct path.
     if (m_fillRealizationCache.size() >= kMaxFillRealizations)
     {
         size_t evictCount = std::max<size_t>(1u, m_fillRealizationCache.size() / 4u);
@@ -1416,8 +1473,8 @@ HRESULT CD3D12RenderTargetBase::GetOrCreateFilledRealization(
         }
     }
 
-    m_fillRealizationCache.emplace(key, FillRealizationEntry{ pGeom, spOutRealization, ++m_realizationClock });
-    return S_OK;
+    m_fillRealizationCache.emplace(key, FillRealizationEntry{ pGeom, nullptr, ++m_realizationClock, 1u, false });
+    return S_FALSE;
 }
 
 HRESULT CD3D12RenderTargetBase::GetOrCreateStrokedRealization(
@@ -1439,19 +1496,33 @@ HRESULT CD3D12RenderTargetBase::GetOrCreateStrokedRealization(
     if (it != m_strokeRealizationCache.end())
     {
         it->second.lastUsed = ++m_realizationClock;
+        if (it->second.hitCount < UINT32_MAX)
+        {
+            ++it->second.hitCount;
+        }
+        if (it->second.spRealization)
+        {
+            spOutRealization = it->second.spRealization;
+            return S_OK;
+        }
+        if (it->second.creationFailed)
+        {
+            return S_FALSE;
+        }
+
+        HRESULT hr = m_spD2DContext1->CreateStrokedGeometryRealization(
+            pGeom,
+            flatteningTolerance,
+            strokeWidth,
+            pStyle,
+            &it->second.spRealization);
+        if (FAILED(hr))
+        {
+            it->second.creationFailed = true;
+            return hr;
+        }
         spOutRealization = it->second.spRealization;
         return S_OK;
-    }
-
-    HRESULT hr = m_spD2DContext1->CreateStrokedGeometryRealization(
-        pGeom,
-        flatteningTolerance,
-        strokeWidth,
-        pStyle,
-        &spOutRealization);
-    if (FAILED(hr))
-    {
-        return hr;
     }
 
     if (m_strokeRealizationCache.size() >= kMaxStrokeRealizations)
@@ -1475,8 +1546,8 @@ HRESULT CD3D12RenderTargetBase::GetOrCreateStrokedRealization(
         }
     }
 
-    m_strokeRealizationCache.emplace(key, StrokeRealizationEntry{ pGeom, pStyle, spOutRealization, ++m_realizationClock });
-    return S_OK;
+    m_strokeRealizationCache.emplace(key, StrokeRealizationEntry{ pGeom, pStyle, nullptr, ++m_realizationClock, 1u, false });
+    return S_FALSE;
 }
 
 HRESULT CD3D12RenderTargetBase::GetOrCreateGradientCacheEntry(
@@ -2392,19 +2463,23 @@ STDMETHODIMP CD3D12RenderTargetBase::DrawPath(
     else
     {
         ComPtr<ID2D1PathGeometry> spGeom;
-        hr = CreateD2DPathGeometry(pPath, spGeom, pW2DForSnap, pD2WForSnap, pSnapping);
+        D3D12GeometryComplexity complexity = {};
+        hr = CreateD2DPathGeometry(pPath, spGeom, pW2DForSnap, pD2WForSnap, pSnapping, &complexity);
         if (SUCCEEDED(hr) && spGeom)
         {
             FLOAT realizationTol = 0.0f;
-            bool fUseRealization = !m_fCommandListMode &&
-                                   (m_spD2DContext1 != nullptr) &&
-                                   ComputeRealizationTolerance(worldToDevice, realizationTol);
+            FLOAT maxScale = 1.0f;
+            bool fCanUseRealization = !m_fCommandListMode &&
+                                      !CD3D12DeviceManager::GetInstance().IsWarp() &&
+                                      (m_spD2DContext1 != nullptr) &&
+                                      ComputeRealizationTolerance(worldToDevice, realizationTol, maxScale);
             bool fAliased = (m_lastAAMode == D2D1_ANTIALIAS_MODE_ALIASED);
 
             if (spFillD2D)
             {
                 ComPtr<ID2D1GeometryRealization> spFillRealization;
-                if (fUseRealization &&
+                if (fCanUseRealization &&
+                    ShouldRealizeGeometry(complexity, maxScale, /*fIsStroke*/ false, /*fIsDashed*/ false) &&
                     SUCCEEDED(GetOrCreateFilledRealization(spGeom.Get(), realizationTol, fAliased, spFillRealization)) &&
                     spFillRealization)
                 {
@@ -2418,7 +2493,9 @@ STDMETHODIMP CD3D12RenderTargetBase::DrawPath(
             if (spStrokeD2D)
             {
                 ComPtr<ID2D1GeometryRealization> spStrokeRealization;
-                if (fUseRealization &&
+                bool fIsDashed = (pPen->GetDashCount() > 0);
+                if (fCanUseRealization &&
+                    ShouldRealizeGeometry(complexity, maxScale, /*fIsStroke*/ true, fIsDashed) &&
                     SUCCEEDED(GetOrCreateStrokedRealization(spGeom.Get(), spStrokeStyle.Get(), pPen->GetWidth(), realizationTol, fAliased, spStrokeRealization)) &&
                     spStrokeRealization)
                 {

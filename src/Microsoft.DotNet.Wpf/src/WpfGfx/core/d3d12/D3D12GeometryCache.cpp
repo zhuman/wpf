@@ -528,11 +528,15 @@ namespace
         bool &fOutHasGaps,
         UINT &uOutFillableFigureCount,
         BoundsAccum *pOutAllBounds = nullptr,
-        BoundsAccum *pOutFillBounds = nullptr)
+        BoundsAccum *pOutFillBounds = nullptr,
+        UINT32 *pOutSegmentCount = nullptr,
+        UINT32 *pOutCurveCount = nullptr)
     {
         fOutHasHollows = false;
         fOutHasGaps = false;
         uOutFillableFigureCount = 0;
+        if (pOutSegmentCount) *pOutSegmentCount = 0;
+        if (pOutCurveCount) *pOutCurveCount = 0;
 
         HRESULT hr = pFactory->CreatePathGeometry(&spOutGeom);
         if (FAILED(hr))
@@ -614,6 +618,7 @@ namespace
                         D2D1_POINT_2F p0 = SnapPointToWorld(pts[0], pWorldToDevice, pDeviceToWorld, pSnapping);
                         if (pOutAllBounds) pOutAllBounds->Include(p0);
                         if (pOutFillBounds && fFillable) pOutFillBounds->Include(p0);
+                        if (pOutSegmentCount) ++(*pOutSegmentCount);
                         spSink->AddLine(p0);
                     }
                     else if (bType == MilCoreSeg::TypeBezier)
@@ -633,6 +638,8 @@ namespace
                             pOutFillBounds->Include(p1);
                             pOutFillBounds->Include(p2);
                         }
+                        if (pOutSegmentCount) ++(*pOutSegmentCount);
+                        if (pOutCurveCount) ++(*pOutCurveCount);
                         spSink->AddBezier(D2D1::BezierSegment(p0, p1, p2));
                     }
                 }
@@ -856,7 +863,9 @@ HRESULT CD3D12GeometryCache::GetOrCreateFromMilPathGeometry(
         built.hasGaps,
         fillableCount,
         &allBounds,
-        &fillBounds);
+        &fillBounds,
+        &built.complexity.segmentCount,
+        &built.complexity.curveCount);
     if (FAILED(hr))
     {
         return hr;
@@ -864,6 +873,9 @@ HRESULT CD3D12GeometryCache::GetOrCreateFromMilPathGeometry(
 
     built.localBounds = allBounds.ToRect();
     built.hasBounds   = allBounds.valid;
+    built.complexity.localExtent = allBounds.valid
+        ? std::max<FLOAT>(0.0f, std::max<FLOAT>(built.localBounds.right - built.localBounds.left, built.localBounds.bottom - built.localBounds.top))
+        : 0.0f;
     built.fillBounds  = fillBounds.ToRect();
     built.hasFillBounds = (fillableCount > 0) && fillBounds.valid;
 
@@ -1201,7 +1213,8 @@ HRESULT CD3D12GeometryCache::GetOrCreateFromShapeData(
     const D2D1_MATRIX_3X2_F *pWorldToDevice,
     const D2D1_MATRIX_3X2_F *pDeviceToWorld,
     CSnappingFrame *pSnapping,
-    ComPtr<ID2D1PathGeometry> &spOutGeometry)
+    ComPtr<ID2D1PathGeometry> &spOutGeometry,
+    D3D12GeometryComplexity *pOutComplexity)
 {
     if (!pShape)
     {
@@ -1222,6 +1235,10 @@ HRESULT CD3D12GeometryCache::GetOrCreateFromShapeData(
         if (SUCCEEDED(hr))
         {
             spOutGeometry = entry.spGeometry;
+            if (pOutComplexity)
+            {
+                *pOutComplexity = entry.complexity;
+            }
         }
         return hr;
     }
@@ -1244,6 +1261,10 @@ HRESULT CD3D12GeometryCache::GetOrCreateFromShapeData(
             memcmp(pNode->keyBytes.data(), tlsKey.data(), tlsKey.size()) == 0)
         {
             spOutGeometry = pNode->entry.spGeometry;
+            if (pOutComplexity)
+            {
+                *pOutComplexity = pNode->entry.complexity;
+            }
             pNode->lastUsed.store(m_clock.fetch_add(1, std::memory_order_relaxed), std::memory_order_relaxed);
             ReleaseSRWLockShared(&m_geomLock);
             return S_OK;
@@ -1259,6 +1280,7 @@ HRESULT CD3D12GeometryCache::GetOrCreateFromShapeData(
 
     GeometryEntry built = {};
     UINT fillableCount = 0;
+    BoundsAccum allBounds;
     HRESULT hr = BuildD2DPathGeometryFromShape(
         spFactory.Get(),
         pShape,
@@ -1269,11 +1291,21 @@ HRESULT CD3D12GeometryCache::GetOrCreateFromShapeData(
         built.spGeometry,
         built.hasHollows,
         built.hasGaps,
-        fillableCount);
+        fillableCount,
+        &allBounds,
+        nullptr,
+        &built.complexity.segmentCount,
+        &built.complexity.curveCount);
     if (FAILED(hr))
     {
         return hr;
     }
+
+    built.localBounds = allBounds.ToRect();
+    built.hasBounds   = allBounds.valid;
+    built.complexity.localExtent = allBounds.valid
+        ? std::max<FLOAT>(0.0f, std::max<FLOAT>(built.localBounds.right - built.localBounds.left, built.localBounds.bottom - built.localBounds.top))
+        : 0.0f;
 
     auto pNewNode = std::make_unique<CachedGeometryNode>();
     pNewNode->hash = hash;
@@ -1295,6 +1327,10 @@ HRESULT CD3D12GeometryCache::GetOrCreateFromShapeData(
             memcmp(pNode->keyBytes.data(), pNewNode->keyBytes.data(), pNewNode->keyBytes.size()) == 0)
         {
             spOutGeometry = pNode->entry.spGeometry;
+            if (pOutComplexity)
+            {
+                *pOutComplexity = pNode->entry.complexity;
+            }
             alreadyPresent = true;
             break;
         }
@@ -1306,6 +1342,10 @@ HRESULT CD3D12GeometryCache::GetOrCreateFromShapeData(
             EvictOldestGeometryLocked();
         }
         spOutGeometry = built.spGeometry;
+        if (pOutComplexity)
+        {
+            *pOutComplexity = built.complexity;
+        }
         m_geomCache.emplace(hash, std::move(pNewNode));
     }
     ReleaseSRWLockExclusive(&m_geomLock);
