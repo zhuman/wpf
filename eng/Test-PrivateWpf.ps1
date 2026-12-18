@@ -20,6 +20,7 @@ try {
     <TargetFramework>net11.0-windows</TargetFramework>
     <UseWPF>true</UseWPF>
     <UseWindowsForms>true</UseWindowsForms>
+    <UseIJWHost>true</UseIJWHost>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>true</SelfContained>
     <PublishSingleFile>false</PublishSingleFile>
@@ -72,9 +73,29 @@ public partial class SmokeWindow : Window
     & dotnet restore (Join-Path $workPath 'Smoke.csproj') --configfile (Join-Path $workPath 'NuGet.config') `
         "-p:CustomWpfVersion=$PackageVersion"
     if ($LASTEXITCODE -ne 0) { throw 'Private WPF consumer restore failed.' }
+    $hostSource = & dotnet msbuild (Join-Path $workPath 'Smoke.csproj') -nologo -v:quiet `
+        -t:_GetIjwHostPaths -getProperty:IjwHostSourcePath "-p:CustomWpfVersion=$PackageVersion"
+    if ($LASTEXITCODE -ne 0) { throw 'Could not resolve the SDK C++/CLI host.' }
+    $hostSource = "$hostSource".Trim()
+    if (!(Test-Path -LiteralPath $hostSource)) { throw "SDK C++/CLI host not found: $hostSource" }
+    $hostHash = (Get-FileHash -LiteralPath $hostSource -Algorithm SHA256).Hash
+    $zip = [IO.Compression.ZipFile]::OpenRead($runtimePackage)
+    try {
+        $hostEntry = $zip.GetEntry('runtimes/win-x64/native/ijwhost.dll')
+        $stream = $hostEntry.Open()
+        try { $packHostHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream)) }
+        finally { $stream.Dispose() }
+    }
+    finally { $zip.Dispose() }
+    if ($hostHash -ne $packHostHash) {
+        throw "Baseline ijwhost.dll differs from the SDK-selected host ($hostSource). Use an SDK/host pack aligned with the baseline before publishing C++/CLI consumers."
+    }
     & dotnet publish (Join-Path $workPath 'Smoke.csproj') -c Release -o $publish --no-restore `
         "-p:CustomWpfVersion=$PackageVersion"
     if ($LASTEXITCODE -ne 0) { throw 'Private WPF consumer restore/build/publish failed.' }
+    if ((Get-FileHash -LiteralPath (Join-Path $publish 'ijwhost.dll') -Algorithm SHA256).Hash -ne $hostHash) {
+        throw 'Published ijwhost.dll differs from the aligned baseline and SDK hosts.'
+    }
     $zip = [IO.Compression.ZipFile]::OpenRead($runtimePackage)
     try {
         $entry = $zip.GetEntry('data/PrivateWpf.json')
@@ -92,7 +113,7 @@ public partial class SmokeWindow : Window
     }
     & (Join-Path $publish 'Smoke.exe')
     if ($LASTEXITCODE -ne 0) { throw 'Private WPF runtime/XAML smoke test failed.' }
-    Write-Host 'Private WPF consumer compiled, published the expected binaries, and loaded compiled XAML.'
+    Write-Host 'Private WPF consumer published the expected binaries with an aligned SDK C++/CLI host and loaded compiled XAML.'
 }
 finally {
     Remove-Item -LiteralPath $workPath -Recurse -Force

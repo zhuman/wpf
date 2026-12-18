@@ -57,6 +57,14 @@ other dependencies and licenses. `PresentationNative_cor3.dll` is supplied by th
 build's pinned internal WPF transport dependency, not compiled from this public
 repository; the staged copy is included in the overlay.
 
+`ijwhost.dll` is a CoreCLR C++/CLI hosting component, not a WPF binary.
+The repackager always retains the baseline runtime pack's copy and manifest entry,
+ignoring any staged copy. The consumer smoke test also includes the SDK-selected
+C++/CLI host and requires its bytes to match the baseline before publishing.
+Use a consumer SDK/host pack aligned with the baseline; changing only the private
+WPF version does not change the host selected by C++/CLI projects. Do not disable
+duplicate-output errors to hide incompatible hosts.
+
 Each package contains `data\PrivateWpf.json` recording the source commit, dirty
 tree status, baseline hash and hashes of replaced files. The original
 `Microsoft.WindowsDesktop.App.versions.txt` remains baseline provenance, not the
@@ -96,6 +104,8 @@ three runtime packs and one shared targeting pack, restores and
 publishes an independent WPF/WinForms consumer, checks published payload hashes, and runs
 compiled XAML against the private x64 runtime. Packages are uploaded only after the
 consumer succeeds. No feed credentials are required and nothing is pushed to a feed.
+The workflow also runs the repackager regressions, including preservation of the
+baseline host when a different staged host is present or the staged host is absent.
 
 Push this branch and make the workflow available on the fork's default branch to
 use the Actions **Run workflow** UI. Select `user/zhuman/develop` and supply

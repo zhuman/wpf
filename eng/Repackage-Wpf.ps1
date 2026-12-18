@@ -146,6 +146,11 @@ function Update-Pack([string]$Id, [string]$ManifestName, [System.Collections.IDi
 
     # Never leave stock satellite resources paired with a replaced implementation.
     if ($ManifestName -eq 'RuntimeList.xml') {
+        $hostPath = Join-Path $root "runtimes\$RuntimeIdentifier\native\ijwhost.dll"
+        if (!(Test-Path -LiteralPath $hostPath)) {
+            throw "Baseline runtime pack is missing ijwhost.dll: $baseline"
+        }
+        Assert-NativeArchitecture $hostPath
         foreach ($entry in $manifest.FileList.File) {
             if ($entry.Type -eq 'Resources') {
                 $owner = "runtimes/$RuntimeIdentifier/lib/$tfm/$($entry.AssemblyName -replace '\.resources$', '').dll"
@@ -275,6 +280,8 @@ if (Test-Path -LiteralPath $ridManaged) {
     Add-Overlay $runtimeOverlay $ridManaged "runtimes/$RuntimeIdentifier/lib/$tfm"
 }
 Add-Overlay $runtimeOverlay (Join-Path $WpfArtifactsPath "runtimes\$RuntimeIdentifier\native") "runtimes/$RuntimeIdentifier/native"
+# ijwhost belongs to CoreCLR hosting, not WPF; keep the baseline copy and manifest entry.
+[void]$runtimeOverlay.Remove("runtimes/$RuntimeIdentifier/native/ijwhost.dll")
 [xml]$shipping = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'WpfArcadeSdk\tools\ShippingProjects.props') -Raw
 $expectedReferences = $shipping.SelectSingleNode('/Project/PropertyGroup/ExternalHandCraftedReferenceProjects').InnerText -split ';' |
     ForEach-Object { $_.Trim() -replace '-ref$', '' } | Where-Object { $_ }
@@ -286,7 +293,7 @@ foreach ($name in $expectedReferences) {
         throw "Incomplete WPF build: missing reference or implementation for $name."
     }
 }
-$nativeAssets = @('wpfgfx_cor3.dll', 'PenImc_cor3.dll', 'PresentationNative_cor3.dll', 'vcruntime140_cor3.dll', 'ijwhost.dll')
+$nativeAssets = @('wpfgfx_cor3.dll', 'PenImc_cor3.dll', 'PresentationNative_cor3.dll', 'vcruntime140_cor3.dll')
 # ARM64 uses the system D3D compiler rather than the privatized redistributable.
 if ($RuntimeIdentifier -ne 'win-arm64') { $nativeAssets += 'D3DCompiler_47_cor3.dll' }
 foreach ($name in $nativeAssets) {

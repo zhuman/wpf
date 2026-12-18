@@ -102,6 +102,8 @@ try {
     Move-Item "$nativeFile.bak" $nativeFile
     Assert (!(Test-Path $arguments.OutputPath)) 'Failed packaging must not emit success-shaped output.'
 
+    $hostFile = Join-Path $native 'ijwhost.dll'
+    Copy-Item $nativeFile $hostFile -Force
     & $packager @arguments
     Expect-Failure { & $packager @arguments } '*Package already exists*'
     $sharedReference = "Microsoft.WindowsDesktop.App.Ref.$version.nupkg"
@@ -115,7 +117,15 @@ try {
     Expect-Failure { & $packager @arguments } '*Reference assembly differs across architectures*'
     Remove-Item $apiReference
     Move-Item "$apiReference.bak" $apiReference
+    Remove-Item $hostFile
     & $packager @arguments
+    $originalResult = Join-Path $workPath 'original-result'
+    [IO.Compression.ZipFile]::ExtractToDirectory(
+        (Join-Path $workPath "feed\Microsoft.WindowsDesktop.App.Runtime.win-x64.$version.nupkg"), $originalResult)
+    $hostRelativePath = 'runtimes\win-x64\native\ijwhost.dll'
+    $stockHostHash = (Get-FileHash (Join-Path $runtime $hostRelativePath)).Hash
+    Assert ((Get-FileHash (Join-Path $originalResult $hostRelativePath)).Hash -eq $stockHostHash) `
+        'Staged ijwhost.dll replaced the baseline host.'
     $unpacked = Join-Path $workPath 'result'
     [IO.Compression.ZipFile]::ExtractToDirectory(
         (Join-Path $arguments.OutputPath "Microsoft.WindowsDesktop.App.Runtime.win-x64.$version.nupkg"), $unpacked)
@@ -123,11 +133,19 @@ try {
     $stockForms = Join-Path $runtime 'runtimes\win-x64\lib\net11.0\System.Windows.Forms.dll'
     $privateForms = Join-Path $unpacked 'runtimes\win-x64\lib\net11.0\System.Windows.Forms.dll'
     Assert ((Get-FileHash $stockForms).Hash -eq (Get-FileHash $privateForms).Hash) 'WinForms baseline content changed.'
+    Assert ((Get-FileHash (Join-Path $unpacked $hostRelativePath)).Hash -eq $stockHostHash) `
+        'Baseline ijwhost.dll was not retained when absent from the transport.'
     [xml]$manifest = Get-Content (Join-Path $unpacked 'data\RuntimeList.xml') -Raw
+    [xml]$stockManifest = Get-Content (Join-Path $runtime 'data\RuntimeList.xml') -Raw
+    $hostEntry = $manifest.FileList.File | Where-Object { $_.Path -ieq $hostRelativePath.Replace('\', '/') }
+    $stockHostEntry = $stockManifest.FileList.File | Where-Object { $_.Path -ieq $hostRelativePath.Replace('\', '/') }
+    Assert ($hostEntry.OuterXml -eq $stockHostEntry.OuterXml) 'Baseline host manifest entry changed.'
     $entry = @($manifest.FileList.File | Where-Object { $_.GetAttribute('AssemblyName') -eq 'PrivateWpf.ApiProbe' })
     Assert ($entry.Count -eq 1 -and $entry[0].Profile -eq 'WPF') 'New assembly is missing its WPF manifest entry.'
     $provenance = Get-Content (Join-Path $unpacked 'data\PrivateWpf.json') -Raw | ConvertFrom-Json
     Assert ($provenance.packageVersion -eq $version) 'Private version missing from provenance.'
+    Assert (@($provenance.replacements | Where-Object { $_.path -ilike '*/ijwhost.dll' }).Count -eq 0) `
+        'Baseline host was recorded as a WPF replacement.'
     foreach ($replacement in $provenance.replacements) {
         Assert ((Get-FileHash (Join-Path $unpacked $replacement.path.Replace('/', '\'))).Hash -eq $replacement.sha256) `
             "Provenance hash mismatch for $($replacement.path)."

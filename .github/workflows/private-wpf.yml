@@ -56,13 +56,26 @@ jobs:
               -Destination ".\artifacts\private-transports\win-$platform"
           }
 
-      - name: Build, publish, and run a consumer
+      - name: Build, publish, and run a consumer with the SDK C++/CLI host
         run: |
           & .\.dotnet\dotnet.exe --info
           $env:PATH = "$PWD\.dotnet;$env:PATH"
           .\eng\Test-PrivateWpf.ps1 `
             -PackageDirectory .\artifacts\packages\PrivateWpf `
             -PackageVersion $env:PACKAGE_VERSION
+
+      - name: Test repackaging and baseline host preservation
+        run: |
+          $env:PATH = "$PWD\.dotnet;$env:PATH"
+          $baselineDirectory = Join-Path $PWD 'artifacts\private-baselines'
+          New-Item -ItemType Directory -Path $baselineDirectory -Force | Out-Null
+          foreach ($id in @('Microsoft.WindowsDesktop.App.Ref', 'Microsoft.WindowsDesktop.App.Runtime.win-x64')) {
+            $lowerId = $id.ToLowerInvariant()
+            $version = $env:BASELINE_VERSION.ToLowerInvariant()
+            Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/$lowerId/$version/$lowerId.$version.nupkg" `
+              -OutFile (Join-Path $baselineDirectory "$id.$env:BASELINE_VERSION.nupkg")
+          }
+          .\eng\Test-Repackage-Wpf.ps1 -BaselinePackageDirectory $baselineDirectory -BaselineVersion $env:BASELINE_VERSION
 
       - name: Upload framework packages
         uses: actions/upload-artifact@v4
