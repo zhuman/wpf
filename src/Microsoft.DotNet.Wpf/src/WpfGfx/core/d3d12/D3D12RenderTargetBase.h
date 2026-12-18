@@ -133,6 +133,8 @@ public:
 
     STDMETHOD(GetNumQueuedPresents)(__out_ecount(1) UINT *puNumQueuedPresents) override;
 
+    STDMETHOD(Flush)() override { return FlushD2D(); }
+
     // CIntermediateRTCreator
     STDMETHOD(CreateRenderTargetBitmap)(
         UINT width,

@@ -98,6 +98,17 @@ HRESULT CSlaveGenericRenderTarget::Render(
                     ));
 
             pDrawingContext->EndFrame();
+
+            // Flush any deferred GPU/2D draw batch accumulated on the target (e.g., D2D
+            // BeginDraw on CD3D12BitmapRenderTarget) so repeated RenderTargetBitmap.Render()
+            // calls without an intervening CopyPixels/GetBitmap cannot grow unboundedly.
+            IRenderTargetInternal *pIRT = NULL;
+            if (SUCCEEDED(m_pRenderTarget->QueryInterface(IID_IRenderTargetInternal, (void **)&pIRT)) && pIRT != NULL)
+            {
+                hr = pIRT->Flush();
+                ReleaseInterface(pIRT);
+                IFC(hr);
+            }
         }
     }
     else
