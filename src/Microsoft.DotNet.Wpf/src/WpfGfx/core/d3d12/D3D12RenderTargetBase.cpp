@@ -2434,6 +2434,9 @@ STDMETHODIMP CD3D12RenderTargetBase::DrawPath(
     };
 
     // Fast path for single axis-aligned rectangles (zero ID2D1PathGeometry allocation)
+    MilRectF rrBounds = {};
+    float rrRadiusX = 0.0f;
+    float rrRadiusY = 0.0f;
     if (pPath->GetFigureCount() == 1 && pPath->GetFigure(0).IsAxisAlignedRectangle())
     {
         const IFigureData &fig = pPath->GetFigure(0);
@@ -2450,6 +2453,41 @@ STDMETHODIMP CD3D12RenderTargetBase::DrawPath(
         if (spStrokeD2D && fig.IsClosed() && !fig.HasGaps())
         {
             drawStroke([&]() { m_spD2DContext->DrawRectangle(d2dRect, spStrokeD2D.Get(), pPen->GetWidth(), spStrokeStyle.Get()); });
+        }
+        else if (spStrokeD2D)
+        {
+            ComPtr<ID2D1PathGeometry> spGeom;
+            if (SUCCEEDED(CreateD2DPathGeometry(pPath, spGeom, pW2DForSnap, pD2WForSnap, pSnapping)))
+            {
+                drawStroke([&]() { m_spD2DContext->DrawGeometry(spGeom.Get(), spStrokeD2D.Get(), pPen->GetWidth(), spStrokeStyle.Get()); });
+            }
+        }
+    }
+    // Fast path for single axis-aligned rounded rectangles (bypasses Key B serialization and ID2D1PathGeometry)
+    else if (!pSnapping &&
+             pPath->GetFigureCount() == 1 &&
+             pPath->GetFigure(0).TryGetAxisAlignedRoundedRectangle(rrBounds, rrRadiusX, rrRadiusY) &&
+             std::isfinite(rrBounds.left) && std::isfinite(rrBounds.top) &&
+             std::isfinite(rrBounds.right) && std::isfinite(rrBounds.bottom) &&
+             std::isfinite(rrRadiusX) && std::isfinite(rrRadiusY))
+    {
+        const IFigureData &fig = pPath->GetFigure(0);
+        FLOAT width = rrBounds.right - rrBounds.left;
+        FLOAT height = rrBounds.bottom - rrBounds.top;
+        FLOAT rx = std::min(fabsf(rrRadiusX), width * 0.5f);
+        FLOAT ry = std::min(fabsf(rrRadiusY), height * 0.5f);
+        D2D1_ROUNDED_RECT d2dRoundRect = D2D1::RoundedRect(
+            D2D1::RectF(rrBounds.left, rrBounds.top, rrBounds.right, rrBounds.bottom),
+            rx,
+            ry);
+
+        if (spFillD2D && fig.IsFillable())
+        {
+            drawFill([&]() { m_spD2DContext->FillRoundedRectangle(d2dRoundRect, spFillD2D.Get()); });
+        }
+        if (spStrokeD2D && fig.IsClosed() && !fig.HasGaps() && pPen->GetDashCount() == 0)
+        {
+            drawStroke([&]() { m_spD2DContext->DrawRoundedRectangle(d2dRoundRect, spStrokeD2D.Get(), pPen->GetWidth(), spStrokeStyle.Get()); });
         }
         else if (spStrokeD2D)
         {

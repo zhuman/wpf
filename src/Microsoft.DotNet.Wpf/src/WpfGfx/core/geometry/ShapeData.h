@@ -78,6 +78,18 @@ public:
 
     virtual VOID GetAsWellOrderedRectangle(__out_ecount(1) MilRectF &rect) const = 0;
 
+    virtual bool TryGetAxisAlignedRoundedRectangle(
+        __out_ecount(1) MilRectF &rect,
+        __out_ecount(1) float &radiusX,
+        __out_ecount(1) float &radiusY
+        ) const
+    {
+        UNREFERENCED_PARAMETER(rect);
+        UNREFERENCED_PARAMETER(radiusX);
+        UNREFERENCED_PARAMETER(radiusY);
+        return false;
+    }
+
     virtual VOID GetParallelogramVertices(
         __out_ecount_full(4) MilPoint2F      *pVertices,
             // 4 Parallelogram's vertices
