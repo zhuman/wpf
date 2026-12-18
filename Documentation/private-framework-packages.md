@@ -52,10 +52,15 @@ artifacts\packages\PrivateWpf\
 
 The repackager downloads the exact official packs from NuGet.org, overlays the
 complete WPF transport layout, updates framework/SDK manifests and package
-metadata, and removes invalidated NuGet signatures. It preserves stock WinForms,
-other dependencies and licenses. `PresentationNative_cor3.dll` is supplied by the
-build's pinned internal WPF transport dependency, not compiled from this public
-repository; the staged copy is included in the overlay.
+metadata, and removes invalidated NuGet signatures. It also overlays the WinForms
+reference assemblies, runtime assemblies and satellites from the exact
+`Microsoft.Private.WinForms` transport in `PresentationCore`'s restore assets.
+WPF and WinForms share internal APIs in `System.Private.Windows.Core`, so taking
+WinForms from an older baseline can fail at type load even when assembly versions
+match. Other baseline dependencies and licenses are retained.
+`PresentationNative_cor3.dll` is supplied by the build's pinned internal WPF
+transport dependency, not compiled from this public repository; the staged copy
+is included in the overlay.
 
 `ijwhost.dll` is a CoreCLR C++/CLI hosting component, not a WPF binary.
 The repackager always retains the baseline runtime pack's copy and manifest entry,
@@ -66,9 +71,9 @@ WPF version does not change the host selected by C++/CLI projects. Do not disabl
 duplicate-output errors to hide incompatible hosts.
 
 Each package contains `data\PrivateWpf.json` recording the source commit, dirty
-tree status, baseline hash and hashes of replaced files. The original
-`Microsoft.WindowsDesktop.App.versions.txt` remains baseline provenance, not the
-version of the private WPF changes. These packages are not Microsoft-signed.
+tree status, baseline hash, WinForms transport version and hashes of replaced
+files. The original `Microsoft.WindowsDesktop.App.versions.txt` remains baseline
+provenance. These packages are not Microsoft-signed.
 
 The script rejects incomplete builds, missing stock satellite replacements,
 changed assembly identities, mismatched native architectures, and existing runtime
@@ -83,6 +88,9 @@ Optional inputs:
 * `-WpfArtifactsPath`: the complete transport directory containing `ref\net11.0`,
   `lib\net11.0`, and `runtimes\<rid>\native`. Defaults to
   `artifacts\packaging\Release\Microsoft.DotNet.Wpf.GitHub`.
+* `-PresentationCoreAssetsPath`: defaults to `artifacts\obj\PresentationCore\project.assets.json`.
+  If using a separate build layout, point to its restore assets and keep the
+  referenced WinForms package available on disk.
 * `-RuntimeIdentifier`: `win-x64` (default), `win-x86`, or `win-arm64`.
   Use a separate staging directory for each architecture; move the transport
   directory aside after packaging, before building the next architecture.
@@ -101,8 +109,9 @@ Reference assembly differences cause packaging to fail rather than overwrite it.
 `.github\workflows\private-wpf.yml` is a manually dispatched workflow using
 `windows-2025-vs2026`. It builds Release x64, x86 and ARM64 sequentially, produces
 three runtime packs and one shared targeting pack, restores and
-publishes an independent WPF/WinForms consumer, checks published payload hashes, and runs
-compiled XAML against the private x64 runtime. Packages are uploaded only after the
+publishes an independent WPF/WinForms consumer, checks published payload hashes,
+reflects over `PresentationCore` and `System.Windows.Forms` to verify type loading,
+and runs compiled XAML against the private x64 runtime. Packages are uploaded only after the
 consumer succeeds. No feed credentials are required and nothing is pushed to a feed.
 The workflow also runs the repackager regressions, including preservation of the
 baseline host when a different staged host is present or the staged host is absent.

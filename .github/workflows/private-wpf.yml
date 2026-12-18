@@ -56,7 +56,7 @@ jobs:
               -Destination ".\artifacts\private-transports\win-$platform"
           }
 
-      - name: Build, publish, and run a consumer with the SDK C++/CLI host
+      - name: Verify Desktop type loading, compiled XAML, and SDK C++/CLI host
         run: |
           & .\.dotnet\dotnet.exe --info
           $env:PATH = "$PWD\.dotnet;$env:PATH"
@@ -64,7 +64,7 @@ jobs:
             -PackageDirectory .\artifacts\packages\PrivateWpf `
             -PackageVersion $env:PACKAGE_VERSION
 
-      - name: Test repackaging and baseline host preservation
+      - name: Test repackaging with WinForms transport and baseline host preservation
         run: |
           $env:PATH = "$PWD\.dotnet;$env:PATH"
           $baselineDirectory = Join-Path $PWD 'artifacts\private-baselines'

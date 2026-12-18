@@ -47,6 +47,7 @@ try {
     @'
 using System;
 using System.IO;
+using System.Reflection;
 using System.Windows;
 using System.Windows.Controls;
 public partial class SmokeWindow : Window
@@ -58,6 +59,9 @@ public partial class SmokeWindow : Window
         window.InitializeComponent();
         if (((TextBlock)window.Content).Text != "Compiled XAML")
             throw new Exception("Compiled XAML did not load.");
+        // Resolve all types in both assemblies, including implementations of shared OLE interfaces.
+        Assembly.Load("PresentationCore").GetTypes();
+        Assembly.Load("System.Windows.Forms").GetTypes();
         var path = typeof(Window).Assembly.Location;
         if (!Path.GetFullPath(path).StartsWith(AppContext.BaseDirectory, StringComparison.OrdinalIgnoreCase))
             throw new Exception("WPF was loaded from outside the application.");
@@ -112,8 +116,8 @@ public partial class SmokeWindow : Window
         }
     }
     & (Join-Path $publish 'Smoke.exe')
-    if ($LASTEXITCODE -ne 0) { throw 'Private WPF runtime/XAML smoke test failed.' }
-    Write-Host 'Private WPF consumer published the expected binaries with an aligned SDK C++/CLI host and loaded compiled XAML.'
+    if ($LASTEXITCODE -ne 0) { throw 'Private Desktop runtime reflection/XAML smoke test failed.' }
+    Write-Host 'Private Desktop consumer verified published binaries, the SDK host, WPF and WinForms type loading, and compiled XAML.'
 }
 finally {
     Remove-Item -LiteralPath $workPath -Recurse -Force

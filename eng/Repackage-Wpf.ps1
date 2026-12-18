@@ -12,6 +12,7 @@ param(
     [Parameter(Mandatory)][string]$PackageVersion,
     [ValidateSet('win-x64', 'win-x86', 'win-arm64')][string]$RuntimeIdentifier = 'win-x64',
     [string]$WpfArtifactsPath,
+    [string]$PresentationCoreAssetsPath,
     [string]$OutputPath,
     [string]$BaselinePackageDirectory,
     [uri]$PackageSource = 'https://api.nuget.org/v3/index.json',
@@ -37,6 +38,9 @@ if (!$WpfArtifactsPath) {
     $WpfArtifactsPath = Join-Path $repoRoot 'artifacts\packaging\Release\Microsoft.DotNet.Wpf.GitHub'
 }
 $WpfArtifactsPath = (Resolve-Path -LiteralPath $WpfArtifactsPath).Path
+if (!$PresentationCoreAssetsPath) {
+    $PresentationCoreAssetsPath = Join-Path $repoRoot 'artifacts\obj\PresentationCore\project.assets.json'
+}
 if (!$OutputPath) {
     $OutputPath = Join-Path $repoRoot 'artifacts\packages\PrivateWpf'
 }
@@ -86,6 +90,45 @@ function Add-Overlay([System.Collections.IDictionary]$Map, [string]$SourceRoot, 
     }
 }
 
+function Add-WinFormsOverlay {
+    if (!(Test-Path -LiteralPath $PresentationCoreAssetsPath -PathType Leaf)) {
+        throw "Missing PresentationCore restore assets: $PresentationCoreAssetsPath. Build WPF before repackaging."
+    }
+    $assets = Get-Content -LiteralPath $PresentationCoreAssetsPath -Raw | ConvertFrom-Json -AsHashtable
+    $libraries = @($assets.libraries.Keys | Where-Object { $_ -match '^Microsoft\.Private\.WinForms/' })
+    if ($libraries.Count -ne 1) {
+        throw "Expected one restored Microsoft.Private.WinForms dependency in $PresentationCoreAssetsPath."
+    }
+    $library = $assets.libraries[$libraries[0]]
+    $packageRoot = $assets.packageFolders.Keys | ForEach-Object { Join-Path $_ $library.path.Replace('/', '\') } |
+        Where-Object { Test-Path -LiteralPath $_ -PathType Container } | Select-Object -First 1
+    if (!$packageRoot) {
+        throw "Restored WinForms transport is missing: $($libraries[0]). Restore the WPF build inputs before repackaging."
+    }
+
+    foreach ($kind in 'ref', 'lib') {
+        $prefix = "$kind/$tfm/"
+        $files = @($library.files | Where-Object { $_ -like "$prefix*.dll" })
+        if ("${prefix}System.Private.Windows.Core.dll" -notin $files) {
+            throw "Restored WinForms transport is missing ${prefix}System.Private.Windows.Core.dll."
+        }
+        $overlay = if ($kind -eq 'ref') { $referenceOverlay } else { $runtimeOverlay }
+        foreach ($file in $files) {
+            $source = Get-PackPath $packageRoot $file
+            if (!(Test-Path -LiteralPath $source -PathType Leaf)) {
+                throw "Restored WinForms transport file is missing: $source."
+            }
+            $destination = if ($kind -eq 'ref') { $file } else { "runtimes/$RuntimeIdentifier/$file" }
+            if ($overlay.Contains($destination)) {
+                throw "WinForms transport overlaps WPF payload: $destination."
+            }
+            $overlay[$destination] = $source
+            [void]$winFormsPaths.Add($destination)
+        }
+    }
+    return ($libraries[0] -split '/', 2)[1]
+}
+
 function Assert-NativeArchitecture([string]$Path) {
     $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($Path))
     try {
@@ -107,7 +150,8 @@ function Assert-SharedReferencePack {
         $reader = [IO.StreamReader]::new($zip.GetEntry('data/PrivateWpf.json').Open())
         try { $provenance = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
         if ($provenance.packageId -ne $refId -or $provenance.packageVersion -ne $PackageVersion -or
-            $provenance.commit -ne $revision -or $provenance.replacements.Count -ne $referenceOverlay.Count) {
+            $provenance.commit -ne $revision -or $provenance.winFormsTransportVersion -ne $winFormsTransportVersion -or
+            $provenance.replacements.Count -ne $referenceOverlay.Count) {
             throw 'Existing targeting pack does not match this WPF source build.'
         }
         foreach ($replacement in $provenance.replacements) {
@@ -177,6 +221,9 @@ function Update-Pack([string]$Id, [string]$ManifestName, [System.Collections.IDi
             }
         }
         if (!$entry) {
+            if ($winFormsPaths.Contains($relative)) {
+                throw "WinForms transport asset is missing from the baseline manifest: $relative."
+            }
             $entry = $manifest.CreateElement('File')
             $entry.SetAttribute('Path', $relative)
             $entry.SetAttribute('Profile', 'WPF')
@@ -259,6 +306,7 @@ function Update-Pack([string]$Id, [string]$ManifestName, [System.Collections.IDi
         packageVersion = $PackageVersion
         baselineVersion = $BaselineVersion
         baselineSha256 = (Get-FileHash -LiteralPath $baseline -Algorithm SHA256).Hash
+        winFormsTransportVersion = $winFormsTransportVersion
         repository = $RepositoryUrl.AbsoluteUri
         commit = $revision
         dirtySourceTree = [bool]$changes
@@ -304,6 +352,8 @@ foreach ($name in $nativeAssets) {
 if (!$runtimeOverlay.Contains("runtimes/$RuntimeIdentifier/lib/$tfm/DirectWriteForwarder.dll")) {
     throw 'Incomplete WPF build: missing DirectWriteForwarder.dll.'
 }
+$winFormsPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+$winFormsTransportVersion = Add-WinFormsOverlay
 $workPath = Join-Path ([IO.Path]::GetTempPath()) "private-wpf-$([Guid]::NewGuid().ToString('N'))"
 [void][IO.Directory]::CreateDirectory($workPath)
 try {

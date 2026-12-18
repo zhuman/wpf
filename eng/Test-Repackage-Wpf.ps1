@@ -50,15 +50,40 @@ try {
         Copy-Item -LiteralPath $reference -Destination $refs
     }
     $ownedNames = @($names) + @('DirectWriteForwarder')
-    foreach ($file in Get-ChildItem (Join-Path $runtime 'runtimes\win-x64\lib\net11.0') -Recurse -Filter '*.dll') {
+    $runtimeLib = Join-Path $runtime 'runtimes\win-x64\lib\net11.0'
+    $winFormsNames = @('System.Private.Windows.Core', 'System.Windows.Forms')
+    $winFormsVersion = "$BaselineVersion-fixture"
+    $packageCache = Join-Path $workPath 'packages'
+    $winFormsPath = "microsoft.private.winforms/$winFormsVersion"
+    $winForms = Join-Path $packageCache $winFormsPath.Replace('/', '\')
+    [void][IO.Directory]::CreateDirectory((Join-Path $winForms 'ref\net11.0'))
+    $winFormsFiles = @(
+        foreach ($name in $winFormsNames) {
+            $relative = "ref/net11.0/$name.dll"
+            Copy-Item -LiteralPath (Join-Path $ref $relative) -Destination (Join-Path $winForms $relative)
+            $relative
+        }
+    )
+    foreach ($file in Get-ChildItem $runtimeLib -Recurse -Filter '*.dll') {
         $owner = $file.BaseName -replace '\.resources$', ''
+        $relative = [IO.Path]::GetRelativePath($runtimeLib, $file.FullName)
         if ($owner -in $ownedNames) {
-            $relative = [IO.Path]::GetRelativePath((Join-Path $runtime 'runtimes\win-x64\lib\net11.0'), $file.FullName)
             $destination = Join-Path $libs $relative
             [void][IO.Directory]::CreateDirectory((Split-Path $destination))
             Copy-Item -LiteralPath $file.FullName -Destination $destination
+        } elseif ($owner -in $winFormsNames) {
+            $transportRelative = "lib/net11.0/$($relative.Replace('\', '/'))"
+            $destination = Join-Path $winForms $transportRelative
+            [void][IO.Directory]::CreateDirectory((Split-Path $destination))
+            Copy-Item -LiteralPath $file.FullName -Destination $destination
+            $winFormsFiles += $transportRelative
         }
     }
+    $assetsPath = Join-Path $workPath 'project.assets.json'
+    @{
+        libraries = @{ "Microsoft.Private.WinForms/$winFormsVersion" = @{ path = $winFormsPath; files = $winFormsFiles } }
+        packageFolders = @{ $packageCache = @{} }
+    } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $assetsPath
     Copy-Item (Join-Path $runtime 'runtimes\win-x64\native\*.dll') $native
     $probe = Join-Path $workPath 'probe'
     [void][IO.Directory]::CreateDirectory($probe)
@@ -76,6 +101,7 @@ try {
         PackageVersion = $version
         BaselinePackageDirectory = $BaselinePackageDirectory
         WpfArtifactsPath = $layout
+        PresentationCoreAssetsPath = $assetsPath
         OutputPath = Join-Path $workPath 'feed'
     }
     $missingRef = Join-Path $refs 'PresentationCore.dll'
@@ -100,6 +126,11 @@ try {
     Expect-Failure { & $packager @arguments } '*Wrong native architecture*'
     Remove-Item $nativeFile
     Move-Item "$nativeFile.bak" $nativeFile
+
+    $winFormsCore = Join-Path $winForms 'lib\net11.0\System.Private.Windows.Core.dll'
+    Move-Item -LiteralPath $winFormsCore -Destination "$winFormsCore.bak"
+    Expect-Failure { & $packager @arguments } '*Restored WinForms transport file is missing:*System.Private.Windows.Core.dll*'
+    Move-Item -LiteralPath "$winFormsCore.bak" -Destination $winFormsCore
     Assert (!(Test-Path $arguments.OutputPath)) 'Failed packaging must not emit success-shaped output.'
 
     $hostFile = Join-Path $native 'ijwhost.dll'
@@ -130,9 +161,9 @@ try {
     [IO.Compression.ZipFile]::ExtractToDirectory(
         (Join-Path $arguments.OutputPath "Microsoft.WindowsDesktop.App.Runtime.win-x64.$version.nupkg"), $unpacked)
     Assert (!(Test-Path (Join-Path $unpacked '.signature.p7s'))) 'Invalidated NuGet signature was retained.'
-    $stockForms = Join-Path $runtime 'runtimes\win-x64\lib\net11.0\System.Windows.Forms.dll'
-    $privateForms = Join-Path $unpacked 'runtimes\win-x64\lib\net11.0\System.Windows.Forms.dll'
-    Assert ((Get-FileHash $stockForms).Hash -eq (Get-FileHash $privateForms).Hash) 'WinForms baseline content changed.'
+    $systemEventsPath = 'runtimes\win-x64\lib\net11.0\Microsoft.Win32.SystemEvents.dll'
+    Assert ((Get-FileHash (Join-Path $runtime $systemEventsPath)).Hash -eq (Get-FileHash (Join-Path $unpacked $systemEventsPath)).Hash) `
+        'A baseline assembly outside the WinForms transport changed.'
     Assert ((Get-FileHash (Join-Path $unpacked $hostRelativePath)).Hash -eq $stockHostHash) `
         'Baseline ijwhost.dll was not retained when absent from the transport.'
     [xml]$manifest = Get-Content (Join-Path $unpacked 'data\RuntimeList.xml') -Raw
@@ -144,6 +175,12 @@ try {
     Assert ($entry.Count -eq 1 -and $entry[0].Profile -eq 'WPF') 'New assembly is missing its WPF manifest entry.'
     $provenance = Get-Content (Join-Path $unpacked 'data\PrivateWpf.json') -Raw | ConvertFrom-Json
     Assert ($provenance.packageVersion -eq $version) 'Private version missing from provenance.'
+    Assert ($provenance.winFormsTransportVersion -eq $winFormsVersion) 'WinForms transport version missing from provenance.'
+    foreach ($file in $winFormsFiles | Where-Object { $_ -like 'lib/*' }) {
+        $replacement = $provenance.replacements | Where-Object { $_.path -eq "runtimes/win-x64/$file" }
+        Assert ($replacement.sha256 -eq (Get-FileHash -LiteralPath (Join-Path $winForms $file)).Hash) `
+            "Runtime pack did not use the restored WinForms transport for $file."
+    }
     Assert (@($provenance.replacements | Where-Object { $_.path -ilike '*/ijwhost.dll' }).Count -eq 0) `
         'Baseline host was recorded as a WPF replacement.'
     foreach ($replacement in $provenance.replacements) {
