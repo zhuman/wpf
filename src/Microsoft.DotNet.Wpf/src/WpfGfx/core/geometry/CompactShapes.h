@@ -245,6 +245,30 @@ public:
         GetBounds(rect);
     }
 
+    virtual bool TryGetAxisAlignedRoundedRectangle(
+        __out_ecount(1) MilRectF &rect,
+        __out_ecount(1) float &radiusX,
+        __out_ecount(1) float &radiusY
+        ) const override
+    {
+        ASSERT_COMPACT_VALID;
+
+        if (InternalIsAxisAlignedRectangle())
+        {
+            return false;
+        }
+
+        GetBounds(rect);
+        if (!(rect.right > rect.left) || !(rect.bottom > rect.top) || !(m_radius > 0.0f))
+        {
+            return false;
+        }
+
+        radiusX = m_radius;
+        radiusY = m_radius;
+        return true;
+    }
+
     virtual VOID GetParallelogramVertices(
         __out_ecount(4)  MilPoint2F            *pVertices,    // 4 Parallelogram's vertices
         __in_ecount_opt(1)  const CMILMatrix  *pMatrix=NULL  // Transformation (optional)

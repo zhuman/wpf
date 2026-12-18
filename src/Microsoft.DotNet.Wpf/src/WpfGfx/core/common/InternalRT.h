@@ -184,6 +184,9 @@ public:
         ) PURE;
 
     virtual __out_ecount_opt(1) CMetaRenderTarget *DynCastToMeta() { return NULL; }
+
+    // Flush any deferred GPU/2D rendering commands accumulated on this render target.
+    STDMETHOD(Flush)() { return S_OK; }
       
 };
 

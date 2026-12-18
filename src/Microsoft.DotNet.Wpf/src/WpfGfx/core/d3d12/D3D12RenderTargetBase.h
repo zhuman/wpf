@@ -4,6 +4,8 @@
 
 #pragma once
 
+struct D3D12GeometryComplexity;
+
 // Private interface exposed by CD3D12ReadbackBitmap (the IWGXBitmap of CD3D12BitmapRenderTarget)
 // so that drawing or brushing a D3D12 intermediate RenderTargetBitmap onto another D3D12 target
 // samples the GPU D3D11on12 texture or recorded ID2D1CommandList directly with zero CPU readback.
@@ -133,6 +135,8 @@ public:
 
     STDMETHOD(GetNumQueuedPresents)(__out_ecount(1) UINT *puNumQueuedPresents) override;
 
+    STDMETHOD(Flush)() override { return FlushD2D(); }
+
     // CIntermediateRTCreator
     STDMETHOD(CreateRenderTargetBitmap)(
         UINT width,
@@ -183,7 +187,8 @@ protected:
         Microsoft::WRL::ComPtr<ID2D1PathGeometry> &spGeometry,
         const D2D1_MATRIX_3X2_F *pWorldToDevice = nullptr,
         const D2D1_MATRIX_3X2_F *pDeviceToWorld = nullptr,
-        CSnappingFrame *pSnapping = nullptr
+        CSnappingFrame *pSnapping = nullptr,
+        D3D12GeometryComplexity *pOutComplexity = nullptr
         );
 
     HRESULT CreateD2DStrokeStyle(
@@ -412,6 +417,8 @@ protected:
         Microsoft::WRL::ComPtr<ID2D1PathGeometry> spGeomRef;
         Microsoft::WRL::ComPtr<ID2D1GeometryRealization> spRealization;
         uint64_t lastUsed;
+        uint32_t hitCount;
+        bool creationFailed;
     };
 
     struct StrokeRealizationKey
@@ -451,6 +458,8 @@ protected:
         Microsoft::WRL::ComPtr<ID2D1StrokeStyle> spStyleRef;
         Microsoft::WRL::ComPtr<ID2D1GeometryRealization> spRealization;
         uint64_t lastUsed;
+        uint32_t hitCount;
+        bool creationFailed;
     };
 
     struct ShaderEffectOutputEntry
