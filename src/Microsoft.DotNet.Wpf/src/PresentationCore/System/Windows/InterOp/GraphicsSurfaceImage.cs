@@ -2,6 +2,7 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Windows.Media;
 using System.Windows.Media.Composition;
@@ -174,6 +175,105 @@ namespace System.Windows.Interop
             }
         }
 
+        private sealed class DispatcherShutdownTracker
+        {
+            private readonly Dispatcher _dispatcher;
+            private readonly object _gate = new object();
+            private readonly List<WeakReference<GraphicsSurfaceImage>> _images = new List<WeakReference<GraphicsSurfaceImage>>();
+            private bool _shutdownStarted;
+            private int _addsSinceCompaction;
+
+            internal DispatcherShutdownTracker(Dispatcher dispatcher)
+            {
+                _dispatcher = dispatcher;
+                dispatcher.ShutdownStarted += OnShutdownStarted;
+            }
+
+            internal void Register(GraphicsSurfaceImage image)
+            {
+                if (_dispatcher.HasShutdownStarted)
+                {
+                    image.OpenHatchesForShutdown();
+                    return;
+                }
+
+                bool alreadyShuttingDown = false;
+                lock (_gate)
+                {
+                    if (_shutdownStarted)
+                    {
+                        alreadyShuttingDown = true;
+                    }
+                    else
+                    {
+                        if (++_addsSinceCompaction >= 16)
+                        {
+                            _addsSinceCompaction = 0;
+                            for (int i = _images.Count - 1; i >= 0; i--)
+                            {
+                                if (!_images[i].TryGetTarget(out _))
+                                {
+                                    _images.RemoveAt(i);
+                                }
+                            }
+                        }
+
+                        _images.Add(new WeakReference<GraphicsSurfaceImage>(image));
+                    }
+                }
+
+                if (alreadyShuttingDown)
+                {
+                    image.OpenHatchesForShutdown();
+                }
+            }
+
+            private void OnShutdownStarted(object sender, EventArgs e)
+            {
+                if (sender is Dispatcher dispatcher)
+                {
+                    dispatcher.ShutdownStarted -= OnShutdownStarted;
+                }
+
+                List<GraphicsSurfaceImage> liveImages = null;
+                lock (_gate)
+                {
+                    _shutdownStarted = true;
+                    if (_images.Count > 0)
+                    {
+                        liveImages = new List<GraphicsSurfaceImage>(_images.Count);
+                        for (int i = 0; i < _images.Count; i++)
+                        {
+                            if (_images[i].TryGetTarget(out GraphicsSurfaceImage img))
+                            {
+                                liveImages.Add(img);
+                            }
+                        }
+                        _images.Clear();
+                    }
+                }
+
+                if (liveImages != null)
+                {
+                    // Open native hatches on every image first so an exception in a user
+                    // IsFrontBufferAvailableChanged handler cannot prevent remaining images
+                    // from unblocking WPF's shared D3D12 command queue.
+                    for (int i = 0; i < liveImages.Count; i++)
+                    {
+                        liveImages[i].OpenNativeHatchesForShutdown();
+                    }
+
+                    for (int i = 0; i < liveImages.Count; i++)
+                    {
+                        liveImages[i].NotifyFrontBufferUnavailableForShutdown();
+                    }
+                }
+            }
+        }
+
+        private static readonly ConditionalWeakTable<Dispatcher, DispatcherShutdownTracker> s_dispatcherTrackers =
+            new ConditionalWeakTable<Dispatcher, DispatcherShutdownTracker>();
+
         private struct PendingDuceAction
         {
             public bool IsUnregister;
@@ -231,13 +331,23 @@ namespace System.Windows.Interop
 
             _listener = new WeakReference<IAppDomainShutdownListener>(this);
             AppDomainShutdownMonitor.Add(_listener);
+
+            Dispatcher dispatcher = Dispatcher;
+            if (dispatcher != null)
+            {
+                s_dispatcherTrackers
+                    .GetValue(dispatcher, static d => new DispatcherShutdownTracker(d))
+                    .Register(this);
+            }
         }
 
         ~GraphicsSurfaceImage()
         {
-            if (_pSharedSurfaceSet != null && !_pSharedSurfaceSet.IsInvalid)
+            SafeMILHandle handle = _pSharedSurfaceSet;
+            if (handle != null && !handle.IsInvalid && !handle.IsClosed)
             {
-                UnsafeNativeMethods.GraphicsSurfaceImageNative.Detach(_pSharedSurfaceSet);
+                UnsafeNativeMethods.GraphicsSurfaceImageNative.OpenHatches(handle);
+                UnsafeNativeMethods.GraphicsSurfaceImageNative.Detach(handle);
             }
 
             if (_listener != null)
@@ -390,7 +500,8 @@ namespace System.Windows.Interop
                 fenceNtHandle.DangerousAddRef(ref addedRef);
                 HRESULT.Check(UnsafeNativeMethods.GraphicsSurfaceImageNative.SetProducerFenceHandle(
                     _pSharedSurfaceSet,
-                    fenceNtHandle.DangerousGetHandle()));
+                    fenceNtHandle.DangerousGetHandle(),
+                    _presentSequence));
             }
             finally
             {
@@ -581,6 +692,11 @@ namespace System.Windows.Interop
             if (slot.IsDisposed || !_slotsById.ContainsKey(slot.SlotId))
             {
                 throw new ArgumentException("The specified slot is disposed or does not belong to this GraphicsSurfaceImage.", nameof(slot));
+            }
+
+            if (_hatchesOpen || (Dispatcher != null && Dispatcher.HasShutdownStarted))
+            {
+                return 0;
             }
 
             GraphicsSurfaceDescriptor desc = slot.Descriptor;
@@ -827,13 +943,15 @@ namespace System.Windows.Interop
             _pendingActions.Clear();
             _activeZeroCopySlot = null;
 
+            bool dispatcherShuttingDown = Dispatcher == null || Dispatcher.HasShutdownStarted || _hatchesOpen;
+
             try
             {
                 // If this image is bound to the async composition channel, unbind the native
                 // CMilGraphicsSurfaceImageDuce pointer and wait for the composition thread to
                 // finish any in-flight frame before Detach() calls ReleaseWrappedResources()
                 // and drops D3D11/D3D12 COM references.
-                if (_duceResource.GetChannelCount() > 0 && Dispatcher != null && !Dispatcher.HasShutdownStarted)
+                if (_duceResource.GetChannelCount() > 0 && !dispatcherShuttingDown)
                 {
                     _boundAsyncChannel = false;
                     MediaContext mediaContext = MediaContext.From(Dispatcher);
@@ -859,11 +977,16 @@ namespace System.Windows.Interop
             }
             finally
             {
-                if (_pSharedSurfaceSet != null && !_pSharedSurfaceSet.IsInvalid)
+                SafeMILHandle handle = _pSharedSurfaceSet;
+                _pSharedSurfaceSet = null;
+                if (handle != null && !handle.IsInvalid && !handle.IsClosed)
                 {
-                    UnsafeNativeMethods.GraphicsSurfaceImageNative.Detach(_pSharedSurfaceSet);
-                    _pSharedSurfaceSet.Dispose();
-                    _pSharedSurfaceSet = null;
+                    if (dispatcherShuttingDown)
+                    {
+                        UnsafeNativeMethods.GraphicsSurfaceImageNative.OpenHatches(handle);
+                    }
+                    UnsafeNativeMethods.GraphicsSurfaceImageNative.Detach(handle);
+                    handle.Dispose();
                 }
 
                 if (_listener != null)
@@ -1331,11 +1454,40 @@ namespace System.Windows.Interop
             return _duceResource.GetChannel(index);
         }
 
+        internal void OpenNativeHatchesForShutdown()
+        {
+            _hatchesOpen = true;
+
+            SafeMILHandle handle = _pSharedSurfaceSet;
+            if (handle != null && !handle.IsInvalid && !handle.IsClosed)
+            {
+                UnsafeNativeMethods.GraphicsSurfaceImageNative.OpenHatches(handle);
+            }
+        }
+
+        internal void NotifyFrontBufferUnavailableForShutdown()
+        {
+            if (!_isDisposed && CheckAccess())
+            {
+                SetValue(IsFrontBufferAvailablePropertyKey, BooleanBoxes.FalseBox);
+            }
+        }
+
+        internal void OpenHatchesForShutdown()
+        {
+            OpenNativeHatchesForShutdown();
+            NotifyFrontBufferUnavailableForShutdown();
+        }
+
         void IAppDomainShutdownListener.NotifyShutdown()
         {
-            if (_pSharedSurfaceSet != null && !_pSharedSurfaceSet.IsInvalid)
+            _hatchesOpen = true;
+
+            SafeMILHandle handle = _pSharedSurfaceSet;
+            if (handle != null && !handle.IsInvalid && !handle.IsClosed)
             {
-                UnsafeNativeMethods.GraphicsSurfaceImageNative.Detach(_pSharedSurfaceSet);
+                UnsafeNativeMethods.GraphicsSurfaceImageNative.OpenHatches(handle);
+                UnsafeNativeMethods.GraphicsSurfaceImageNative.Detach(handle);
             }
 
             GC.SuppressFinalize(this);
@@ -1377,5 +1529,6 @@ namespace System.Windows.Interop
         private bool _hasPresentedOnce;
         private bool _boundAsyncChannel;
         private bool _isDisposed;
+        private bool _hatchesOpen;
     }
 }

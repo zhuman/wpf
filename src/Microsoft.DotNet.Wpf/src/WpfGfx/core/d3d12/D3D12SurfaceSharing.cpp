@@ -72,6 +72,12 @@ namespace
             : WpfRenderBackend::D3D12;
     }
 
+    // Monotonic release fence value signaled on CPU when hatches open so any
+    // producer awaiting release of active/superseded slots unblocks immediately.
+    constexpr UINT64 c_hatchOpenReleaseFenceValue = (1ULL << 62);
+    constexpr DWORD c_detachInitialWaitMs = 500;
+    constexpr DWORD c_detachRecoveryWaitMs = 1000;
+
     // Draining a released D3D11On12 wrapped resource requires two Flushes: the first flushes
     // D3D11's deferred-destruction list into D3D11On12's DestroyResource DDI (which queues the
     // underlying ID3D12Resource in D3D12TranslationLayer), and the second runs the deferred-deletion
@@ -86,18 +92,88 @@ namespace
     }
 }
 
+SRWLOCK CD3D12SharedSurfaceSet::s_registryLock = SRWLOCK_INIT;
+std::vector<CD3D12SharedSurfaceSet *> CD3D12SharedSurfaceSet::s_instances;
+
+/* static */ void CD3D12SharedSurfaceSet::RegisterInstance(CD3D12SharedSurfaceSet *pInstance)
+{
+    AcquireSRWLockExclusive(&s_registryLock);
+    s_instances.push_back(pInstance);
+    ReleaseSRWLockExclusive(&s_registryLock);
+}
+
+/* static */ void CD3D12SharedSurfaceSet::UnregisterInstance(CD3D12SharedSurfaceSet *pInstance)
+{
+    AcquireSRWLockExclusive(&s_registryLock);
+    auto it = std::find(s_instances.begin(), s_instances.end(), pInstance);
+    if (it != s_instances.end())
+    {
+        s_instances.erase(it);
+    }
+    ReleaseSRWLockExclusive(&s_registryLock);
+}
+
+/* static */ void CD3D12SharedSurfaceSet::SignalFenceTargets(
+    const std::vector<FenceSignalTarget> &targets)
+{
+    bool hasReleaseFence = false;
+
+    for (const FenceSignalTarget &target : targets)
+    {
+        if (target.spFence && target.targetValue > 0)
+        {
+            if (target.isReleaseFence)
+            {
+                hasReleaseFence = true;
+            }
+            UINT64 completed = target.spFence->GetCompletedValue();
+            if (completed != UINT64_MAX && completed < target.targetValue)
+            {
+                target.spFence->Signal(target.targetValue);
+            }
+        }
+    }
+
+    // Re-signal release fences on WPF's shared command queue after CPU-signaling producer waits:
+    // an already-queued CommandQueue::Signal(releaseFence, relN) executes once the queue unblocks
+    // and would otherwise regress m_spReleaseFence back below c_hatchOpenReleaseFenceValue.
+    if (hasReleaseFence)
+    {
+        CD3D12DeviceManager &mgr = CD3D12DeviceManager::GetInstance();
+        if (mgr.IsInitialized())
+        {
+            EnterCriticalSection(&mgr.GetDeviceLock());
+            ComPtr<ID3D12CommandQueue> spQueue = mgr.GetCommandQueue();
+            if (spQueue)
+            {
+                for (const FenceSignalTarget &target : targets)
+                {
+                    if (target.isReleaseFence && target.spFence && target.targetValue > 0)
+                    {
+                        spQueue->Signal(target.spFence.Get(), target.targetValue);
+                    }
+                }
+            }
+            LeaveCriticalSection(&mgr.GetDeviceLock());
+        }
+    }
+}
+
 CD3D12SharedSurfaceSet::CD3D12SharedSurfaceSet()
-    : m_dpiX(96.0)
+    : m_hatchLock(SRWLOCK_INIT)
+    , m_dpiX(96.0)
     , m_dpiY(96.0)
     , m_uVersion(0)
     , m_pfnAvailable(nullptr)
     , m_pfnAdapterChanged(nullptr)
     , m_fEnableSoftwareFallback(false)
     , m_fDetached(false)
+    , m_fHatchesOpen(false)
     , m_fFrontBufferAvailable(false)
     , m_ulDeviceGeneration(0)
     , m_adapterLuid(0)
     , m_fIsSoftwareAdapter(false)
+    , m_uMaxProducerWaitValue(0)
     , m_uLastSignaledReleaseFence(0)
     , m_uLastProcessedPresentSeq(0)
     , m_fHasActiveSlot(false)
@@ -113,11 +189,13 @@ CD3D12SharedSurfaceSet::CD3D12SharedSurfaceSet()
     , m_fCpuShadowDirty(true)
 {
     InitializeCriticalSection(&m_cs);
+    RegisterInstance(this);
 }
 
 CD3D12SharedSurfaceSet::~CD3D12SharedSurfaceSet()
 {
     Detach();
+    UnregisterInstance(this);
 
     // Evict cached HW bitmap realizations (such as D3D9 system-memory ref surfaces)
     // before freeing m_pCpuShadow's backing bits.
@@ -131,6 +209,7 @@ CD3D12SharedSurfaceSet::~CD3D12SharedSurfaceSet()
     m_slots.clear();
     m_retiredSlots.clear();
     m_spProducerFence.Reset();
+    m_retiredProducerFences.clear();
     m_spReleaseFence.Reset();
     LeaveCriticalSection(&m_cs);
 
@@ -277,8 +356,18 @@ HRESULT CD3D12SharedSurfaceSet::EnsureDeviceStateLocked()
     // First initialization or device recovery after reset/adapter change
     m_slots.clear();
     m_retiredSlots.clear();
-    m_spProducerFence.Reset();
-    m_spReleaseFence.Reset();
+    {
+        ComPtr<ID3D12Fence> spOldProducerFence;
+        ComPtr<ID3D12Fence> spOldReleaseFence;
+        std::vector<RetiredProducerFence> oldRetiredFences;
+
+        AcquireSRWLockExclusive(&m_hatchLock);
+        spOldProducerFence = std::move(m_spProducerFence);
+        spOldReleaseFence = std::move(m_spReleaseFence);
+        oldRetiredFences = std::move(m_retiredProducerFences);
+        m_uMaxProducerWaitValue = 0;
+        ReleaseSRWLockExclusive(&m_hatchLock);
+    }
     m_spInternalFrontD2DBitmap.Reset();
     m_spInternalFrontTex.Reset();
     m_spStagingTex.Reset();
@@ -295,11 +384,23 @@ HRESULT CD3D12SharedSurfaceSet::EnsureDeviceStateLocked()
         return E_FAIL;
     }
 
-    hr = spDevice->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&m_spReleaseFence));
+    ComPtr<ID3D12Fence> spNewReleaseFence;
+    hr = spDevice->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&spNewReleaseFence));
     if (FAILED(hr))
     {
         m_fFrontBufferAvailable = false;
         return hr;
+    }
+
+    bool fHatchesOpen = false;
+    AcquireSRWLockExclusive(&m_hatchLock);
+    m_spReleaseFence = spNewReleaseFence;
+    fHatchesOpen = m_fHatchesOpen;
+    ReleaseSRWLockExclusive(&m_hatchLock);
+
+    if (fHatchesOpen)
+    {
+        spNewReleaseFence->Signal(c_hatchOpenReleaseFenceValue);
     }
 
     m_ulDeviceGeneration = currentGen;
@@ -309,6 +410,179 @@ HRESULT CD3D12SharedSurfaceSet::EnsureDeviceStateLocked()
     m_fFrontBufferAvailable = true;
 
     return S_OK;
+}
+
+bool CD3D12SharedSurfaceSet::AreHatchesOpen() const
+{
+    AcquireSRWLockShared(&m_hatchLock);
+    bool open = m_fHatchesOpen;
+    ReleaseSRWLockShared(&m_hatchLock);
+    return open;
+}
+
+void CD3D12SharedSurfaceSet::CollectPendingProducerSignalsHatchLocked(
+    std::vector<FenceSignalTarget> &outTargets)
+{
+    if (m_spProducerFence && m_uMaxProducerWaitValue > 0)
+    {
+        outTargets.push_back({ m_spProducerFence, m_uMaxProducerWaitValue, false });
+    }
+
+    for (const RetiredProducerFence &retired : m_retiredProducerFences)
+    {
+        if (retired.spFence && retired.maxQueuedWaitValue > 0)
+        {
+            outTargets.push_back({ retired.spFence, retired.maxQueuedWaitValue, false });
+        }
+    }
+}
+
+void CD3D12SharedSurfaceSet::CollectOpenHatchSignalsHatchLocked(
+    std::vector<FenceSignalTarget> &outTargets)
+{
+    m_fHatchesOpen = true;
+    CollectPendingProducerSignalsHatchLocked(outTargets);
+
+    if (m_spReleaseFence)
+    {
+        outTargets.push_back({ m_spReleaseFence, c_hatchOpenReleaseFenceValue, true });
+    }
+}
+
+void CD3D12SharedSurfaceSet::ReapRetiredProducerFencesHatchLocked(
+    UINT64 lastProcessedPresentSeq,
+    std::vector<ComPtr<ID3D12Fence>> &outExpiredFences)
+{
+    if (m_retiredProducerFences.empty())
+    {
+        return;
+    }
+
+    auto it = m_retiredProducerFences.begin();
+    while (it != m_retiredProducerFences.end())
+    {
+        bool allPresentsProcessed = (lastProcessedPresentSeq >= it->lastPresentSequence);
+        bool allWaitsComplete =
+            (it->maxQueuedWaitValue == 0) ||
+            !it->spFence ||
+            (it->spFence->GetCompletedValue() >= it->maxQueuedWaitValue);
+
+        if (allPresentsProcessed && allWaitsComplete)
+        {
+            if (it->spFence)
+            {
+                outExpiredFences.push_back(std::move(it->spFence));
+            }
+            it = m_retiredProducerFences.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+}
+
+bool CD3D12SharedSurfaceSet::PrepareProducerWait(
+    UINT64 presentSequence,
+    UINT64 producerFenceValue,
+    ComPtr<ID3D12Fence> &spOutFence)
+{
+    spOutFence.Reset();
+    if (producerFenceValue == 0)
+    {
+        return false;
+    }
+
+    AcquireSRWLockExclusive(&m_hatchLock);
+
+    if (m_fHatchesOpen)
+    {
+        ReleaseSRWLockExclusive(&m_hatchLock);
+        return false;
+    }
+
+    bool fSelected = false;
+    for (RetiredProducerFence &retired : m_retiredProducerFences)
+    {
+        if (!fSelected && presentSequence > 0 && presentSequence <= retired.lastPresentSequence)
+        {
+            spOutFence = retired.spFence;
+            if (producerFenceValue > retired.maxQueuedWaitValue)
+            {
+                retired.maxQueuedWaitValue = producerFenceValue;
+            }
+            fSelected = true;
+            break;
+        }
+    }
+
+    if (!fSelected && m_spProducerFence)
+    {
+        spOutFence = m_spProducerFence;
+        if (producerFenceValue > m_uMaxProducerWaitValue)
+        {
+            m_uMaxProducerWaitValue = producerFenceValue;
+        }
+    }
+
+    ReleaseSRWLockExclusive(&m_hatchLock);
+    return spOutFence != nullptr;
+}
+
+void CD3D12SharedSurfaceSet::UnblockPendingProducerWaits()
+{
+    std::vector<FenceSignalTarget> targets;
+    AcquireSRWLockShared(&m_hatchLock);
+    CollectPendingProducerSignalsHatchLocked(targets);
+    ReleaseSRWLockShared(&m_hatchLock);
+
+    SignalFenceTargets(targets);
+}
+
+void CD3D12SharedSurfaceSet::OpenHatches()
+{
+    std::vector<FenceSignalTarget> targets;
+    AcquireSRWLockExclusive(&m_hatchLock);
+    CollectOpenHatchSignalsHatchLocked(targets);
+    ReleaseSRWLockExclusive(&m_hatchLock);
+
+    SignalFenceTargets(targets);
+}
+
+/* static */ void CD3D12SharedSurfaceSet::UnblockAllPendingProducerWaits()
+{
+    std::vector<FenceSignalTarget> targets;
+    AcquireSRWLockShared(&s_registryLock);
+    for (CD3D12SharedSurfaceSet *pSet : s_instances)
+    {
+        if (pSet)
+        {
+            AcquireSRWLockShared(&pSet->m_hatchLock);
+            pSet->CollectPendingProducerSignalsHatchLocked(targets);
+            ReleaseSRWLockShared(&pSet->m_hatchLock);
+        }
+    }
+    ReleaseSRWLockShared(&s_registryLock);
+
+    SignalFenceTargets(targets);
+}
+
+/* static */ void CD3D12SharedSurfaceSet::OpenAllHatches()
+{
+    std::vector<FenceSignalTarget> targets;
+    AcquireSRWLockShared(&s_registryLock);
+    for (CD3D12SharedSurfaceSet *pSet : s_instances)
+    {
+        if (pSet)
+        {
+            AcquireSRWLockExclusive(&pSet->m_hatchLock);
+            pSet->CollectOpenHatchSignalsHatchLocked(targets);
+            ReleaseSRWLockExclusive(&pSet->m_hatchLock);
+        }
+    }
+    ReleaseSRWLockShared(&s_registryLock);
+
+    SignalFenceTargets(targets);
 }
 
 void CD3D12SharedSurfaceSet::Detach()
@@ -346,8 +620,10 @@ void CD3D12SharedSurfaceSet::Detach()
             m_fActiveSlotAcquired = false;
         }
 
+        const bool fHatchesOpen = AreHatchesOpen();
+
         // Signal release fence so any producer awaiting release of the last active slot wakes up cleanly.
-        if (spQueue && m_spReleaseFence)
+        if (!fHatchesOpen && spQueue && m_spReleaseFence)
         {
             UINT64 finalSignal = m_uLastSignaledReleaseFence + 1;
             if (SUCCEEDED(spQueue->Signal(m_spReleaseFence.Get(), finalSignal)))
@@ -357,17 +633,45 @@ void CD3D12SharedSurfaceSet::Detach()
         }
 
         // Wait for GPU to finish referencing any wrapped textures before dropping ComPtrs.
-        if (m_spReleaseFence && m_uLastSignaledReleaseFence > 0 &&
-            m_spReleaseFence->GetCompletedValue() < m_uLastSignaledReleaseFence)
+        if (fHatchesOpen || AreHatchesOpen())
         {
-            HANDLE hEvt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-            if (hEvt)
+            // Hatches already unblocked producer waits and CPU-signaled m_spReleaseFence, so drain
+            // WPF's command queue directly to avoid releasing resources still referenced on the GPU.
+            mgr.FlushAndWaitForGpu();
+        }
+        else if (m_spReleaseFence && m_uLastSignaledReleaseFence > 0)
+        {
+            UINT64 completed = m_spReleaseFence->GetCompletedValue();
+            if (completed >= c_hatchOpenReleaseFenceValue || AreHatchesOpen())
             {
-                if (SUCCEEDED(m_spReleaseFence->SetEventOnCompletion(m_uLastSignaledReleaseFence, hEvt)))
+                mgr.FlushAndWaitForGpu();
+            }
+            else if (completed < m_uLastSignaledReleaseFence)
+            {
+                HANDLE hEvt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+                if (hEvt)
                 {
-                    WaitForSingleObject(hEvt, 5000);
+                    if (SUCCEEDED(m_spReleaseFence->SetEventOnCompletion(m_uLastSignaledReleaseFence, hEvt)))
+                    {
+                        if (WaitForSingleObject(hEvt, c_detachInitialWaitMs) == WAIT_TIMEOUT)
+                        {
+                            UnblockPendingProducerWaits();
+                            if (WaitForSingleObject(hEvt, c_detachRecoveryWaitMs) == WAIT_TIMEOUT)
+                            {
+                                UnblockAllPendingProducerWaits();
+                                WaitForSingleObject(hEvt, c_detachRecoveryWaitMs);
+                            }
+                        }
+                    }
+                    CloseHandle(hEvt);
                 }
-                CloseHandle(hEvt);
+
+                // If hatches opened mid-wait and CPU-signaled m_spReleaseFence early, drain WPF's
+                // command queue directly before releasing wrapped resources.
+                if (AreHatchesOpen())
+                {
+                    mgr.FlushAndWaitForGpu();
+                }
             }
         }
 
@@ -376,7 +680,15 @@ void CD3D12SharedSurfaceSet::Detach()
         m_spInternalFrontD2DBitmap.Reset();
         m_spInternalFrontTex.Reset();
         m_spStagingTex.Reset();
-        m_spProducerFence.Reset();
+        {
+            ComPtr<ID3D12Fence> spOldProducerFence;
+            std::vector<RetiredProducerFence> oldRetiredFences;
+            AcquireSRWLockExclusive(&m_hatchLock);
+            spOldProducerFence = std::move(m_spProducerFence);
+            oldRetiredFences = std::move(m_retiredProducerFences);
+            m_uMaxProducerWaitValue = 0;
+            ReleaseSRWLockExclusive(&m_hatchLock);
+        }
 
         FlushD3D11DeferredDestruction(spD3D11Ctx.Get());
 
@@ -390,7 +702,15 @@ void CD3D12SharedSurfaceSet::Detach()
         m_spInternalFrontD2DBitmap.Reset();
         m_spInternalFrontTex.Reset();
         m_spStagingTex.Reset();
-        m_spProducerFence.Reset();
+        {
+            ComPtr<ID3D12Fence> spOldProducerFence;
+            std::vector<RetiredProducerFence> oldRetiredFences;
+            AcquireSRWLockExclusive(&m_hatchLock);
+            spOldProducerFence = std::move(m_spProducerFence);
+            oldRetiredFences = std::move(m_retiredProducerFences);
+            m_uMaxProducerWaitValue = 0;
+            ReleaseSRWLockExclusive(&m_hatchLock);
+        }
     }
 
     m_internalFrontDesc = {};
@@ -464,7 +784,9 @@ HRESULT CD3D12SharedSurfaceSet::GetNativeDevice(ID3D12Device **ppDevice)
     return hr;
 }
 
-HRESULT CD3D12SharedSurfaceSet::SetProducerFenceHandle(HANDLE hFenceNtHandle)
+HRESULT CD3D12SharedSurfaceSet::SetProducerFenceHandle(
+    HANDLE hFenceNtHandle,
+    UINT64 lastPresentSequenceOnPreviousFence)
 {
     EnterCriticalSection(&m_cs);
 
@@ -481,30 +803,61 @@ HRESULT CD3D12SharedSurfaceSet::SetProducerFenceHandle(HANDLE hFenceNtHandle)
         return hr;
     }
 
-    if (hFenceNtHandle == nullptr || hFenceNtHandle == INVALID_HANDLE_VALUE)
+    ComPtr<ID3D12Fence> spNewFence;
+    if (hFenceNtHandle != nullptr && hFenceNtHandle != INVALID_HANDLE_VALUE)
     {
-        m_spProducerFence.Reset();
-        LeaveCriticalSection(&m_cs);
-        return S_OK;
+        CD3D12DeviceManager &mgr = CD3D12DeviceManager::GetInstance();
+        ComPtr<ID3D12Device> spDevice = mgr.GetD3D12Device();
+        if (!spDevice)
+        {
+            LeaveCriticalSection(&m_cs);
+            return E_FAIL;
+        }
+
+        hr = spDevice->OpenSharedHandle(hFenceNtHandle, IID_PPV_ARGS(&spNewFence));
+        if (FAILED(hr))
+        {
+            LeaveCriticalSection(&m_cs);
+            return hr;
+        }
     }
 
-    CD3D12DeviceManager &mgr = CD3D12DeviceManager::GetInstance();
-    ComPtr<ID3D12Device> spDevice = mgr.GetD3D12Device();
-    if (!spDevice)
+    // Retire the previous fence if earlier Presents on the async DUCE channel or in-flight
+    // GPU queue waits still reference it so ProcessPresent waits on the fence those values
+    // belong to and stall recovery/hatch open can still signal it.
+    std::vector<ComPtr<ID3D12Fence>> expiredFences;
     {
-        LeaveCriticalSection(&m_cs);
-        return E_FAIL;
-    }
+        AcquireSRWLockExclusive(&m_hatchLock);
+        if (m_spProducerFence)
+        {
+            bool hasUnprocessedPresents =
+                (lastPresentSequenceOnPreviousFence > m_uLastProcessedPresentSeq);
+            bool hasIncompleteWaits =
+                (m_uMaxProducerWaitValue > 0) &&
+                (m_spProducerFence->GetCompletedValue() < m_uMaxProducerWaitValue);
 
-    ComPtr<ID3D12Fence> spFence;
-    hr = spDevice->OpenSharedHandle(hFenceNtHandle, IID_PPV_ARGS(&spFence));
-    if (SUCCEEDED(hr))
-    {
-        m_spProducerFence = spFence;
+            if (hasUnprocessedPresents || hasIncompleteWaits)
+            {
+                RetiredProducerFence retired;
+                retired.spFence = std::move(m_spProducerFence);
+                retired.lastPresentSequence = lastPresentSequenceOnPreviousFence;
+                retired.maxQueuedWaitValue = m_uMaxProducerWaitValue;
+                m_retiredProducerFences.push_back(std::move(retired));
+            }
+            else
+            {
+                expiredFences.push_back(std::move(m_spProducerFence));
+            }
+        }
+
+        m_spProducerFence = std::move(spNewFence);
+        m_uMaxProducerWaitValue = 0;
+        ReapRetiredProducerFencesHatchLocked(m_uLastProcessedPresentSeq, expiredFences);
+        ReleaseSRWLockExclusive(&m_hatchLock);
     }
 
     LeaveCriticalSection(&m_cs);
-    return hr;
+    return S_OK;
 }
 
 HRESULT CD3D12SharedSurfaceSet::DuplicateReleaseFenceHandle(HANDLE *phOutNtHandle)
@@ -842,7 +1195,7 @@ HRESULT CD3D12SharedSurfaceSet::SignalReleaseFenceLocked(
     ID3D12CommandQueue *pQueue,
     UINT64 releaseFenceValue)
 {
-    if (releaseFenceValue == 0 || !pQueue || !m_spReleaseFence)
+    if (releaseFenceValue == 0 || !pQueue || !m_spReleaseFence || AreHatchesOpen())
     {
         return S_OK;
     }
@@ -862,7 +1215,9 @@ HRESULT CD3D12SharedSurfaceSet::SignalReleaseFenceLocked(
 
 void CD3D12SharedSurfaceSet::ReapRetiredSlotsLocked()
 {
-    if (m_retiredSlots.empty() || !m_spReleaseFence)
+    // When hatches are open, m_spReleaseFence was CPU-signaled to c_hatchOpenReleaseFenceValue
+    // and no longer reflects GPU completion; Detach() drains WPF's queue before freeing slots.
+    if (m_retiredSlots.empty() || !m_spReleaseFence || AreHatchesOpen())
     {
         return;
     }
@@ -927,7 +1282,7 @@ HRESULT CD3D12SharedSurfaceSet::ProcessPresent(
 
     EnterCriticalSection(&m_cs);
 
-    if (m_fDetached)
+    if (m_fDetached || AreHatchesOpen())
     {
         LeaveCriticalSection(&m_cs);
         return S_OK;
@@ -974,11 +1329,19 @@ HRESULT CD3D12SharedSurfaceSet::ProcessPresent(
     {
         // Slot was unregistered before this present arrived; still signal releaseFenceValue
         // so producer never deadlocks.
+        EnterCriticalSection(&mgr.GetDeviceLock());
         ComPtr<ID3D12CommandQueue> spQueue = mgr.GetCommandQueue();
         SignalReleaseFenceLocked(spQueue.Get(), releaseFenceValue);
+        LeaveCriticalSection(&mgr.GetDeviceLock());
         if (presentSequence > m_uLastProcessedPresentSeq)
         {
             m_uLastProcessedPresentSeq = presentSequence;
+        }
+        {
+            std::vector<ComPtr<ID3D12Fence>> expiredFences;
+            AcquireSRWLockExclusive(&m_hatchLock);
+            ReapRetiredProducerFencesHatchLocked(m_uLastProcessedPresentSeq, expiredFences);
+            ReleaseSRWLockExclusive(&m_hatchLock);
         }
         LeaveCriticalSection(&m_cs);
         return S_OK;
@@ -1027,9 +1390,13 @@ HRESULT CD3D12SharedSurfaceSet::ProcessPresent(
             SignalReleaseFenceLocked(spQueue.Get(), releaseFenceValue);
         }
 
-        if (producerFenceValue > 0 && m_spProducerFence)
+        if (producerFenceValue > 0)
         {
-            hr = spQueue->Wait(m_spProducerFence.Get(), producerFenceValue);
+            ComPtr<ID3D12Fence> spWaitFence;
+            if (PrepareProducerWait(presentSequence, producerFenceValue, spWaitFence))
+            {
+                hr = spQueue->Wait(spWaitFence.Get(), producerFenceValue);
+            }
         }
 
         if (SUCCEEDED(hr))
@@ -1068,9 +1435,13 @@ HRESULT CD3D12SharedSurfaceSet::ProcessPresent(
         }
 
         hr = EnsureInternalFrontTextureLocked(currSlot.desc, spD3D11Device.Get());
-        if (SUCCEEDED(hr) && producerFenceValue > 0 && m_spProducerFence)
+        if (SUCCEEDED(hr) && producerFenceValue > 0)
         {
-            hr = spQueue->Wait(m_spProducerFence.Get(), producerFenceValue);
+            ComPtr<ID3D12Fence> spWaitFence;
+            if (PrepareProducerWait(presentSequence, producerFenceValue, spWaitFence))
+            {
+                hr = spQueue->Wait(spWaitFence.Get(), producerFenceValue);
+            }
         }
 
         if (SUCCEEDED(hr))
@@ -1326,6 +1697,13 @@ HRESULT CD3D12SharedSurfaceSet::ProcessPresent(
             m_uLastProcessedPresentSeq = presentSequence;
         }
 
+        {
+            std::vector<ComPtr<ID3D12Fence>> expiredFences;
+            AcquireSRWLockExclusive(&m_hatchLock);
+            ReapRetiredProducerFencesHatchLocked(m_uLastProcessedPresentSeq, expiredFences);
+            ReleaseSRWLockExclusive(&m_hatchLock);
+        }
+
         activeShapeChanged = prevHasActive &&
             (prevDesc.Width != m_activeDesc.Width ||
              prevDesc.Height != m_activeDesc.Height ||
@@ -1414,7 +1792,7 @@ HRESULT CD3D12SharedSurfaceSet::ProcessUnregister(
         bool releaseInternalBuffers = m_slots.empty() &&
             (m_spInternalFrontD2DBitmap || m_spInternalFrontTex || m_spStagingTex);
 
-        if (m_spReleaseFence && m_spReleaseFence->GetCompletedValue() < retireVal)
+        if (AreHatchesOpen() || (m_spReleaseFence && m_spReleaseFence->GetCompletedValue() < retireVal))
         {
             m_retiredSlots.push_back(std::move(removed));
             if (releaseInternalBuffers)
@@ -1787,6 +2165,13 @@ HRESULT CD3D12SharedSurfaceSet::CopyActiveTextureToSystemBitmapLocked(CSystemMem
         {
             spD3D11Ctx->CopyResource(m_spStagingTex.Get(), spSrcTex.Get());
 
+            // Drain GPU work with bounded stall recovery before Map(D3D11_MAP_READ) so
+            // readback cannot hang indefinitely behind an unsignaled producer fence.
+            hr = mgr.FlushAndWaitForGpu();
+        }
+
+        if (SUCCEEDED(hr))
+        {
             D3D11_MAPPED_SUBRESOURCE mapped = {};
             hr = spD3D11Ctx->Map(m_spStagingTex.Get(), 0, D3D11_MAP_READ, 0, &mapped);
             if (SUCCEEDED(hr))
@@ -2140,6 +2525,14 @@ extern "C"
         }
     }
 
+    void WINAPI GraphicsSurfaceImage_OpenHatches(__in_opt CD3D12SharedSurfaceSet *pSurfaceSet)
+    {
+        if (pSurfaceSet)
+        {
+            pSurfaceSet->OpenHatches();
+        }
+    }
+
     HRESULT WINAPI GraphicsSurfaceImage_GetAdapterInfo(
         __in CD3D12SharedSurfaceSet *pSurfaceSet,
         __out INT64 *pAdapterLuid,
@@ -2155,13 +2548,16 @@ extern "C"
 
     HRESULT WINAPI GraphicsSurfaceImage_SetProducerFenceHandle(
         __in CD3D12SharedSurfaceSet *pSurfaceSet,
-        HANDLE hFenceNtHandle)
+        HANDLE hFenceNtHandle,
+        UINT64 lastPresentSequenceOnPreviousFence)
     {
         if (!pSurfaceSet)
         {
             return E_INVALIDARG;
         }
-        return pSurfaceSet->SetProducerFenceHandle(hFenceNtHandle);
+        return pSurfaceSet->SetProducerFenceHandle(
+            hFenceNtHandle,
+            lastPresentSequenceOnPreviousFence);
     }
 
     HRESULT WINAPI GraphicsSurfaceImage_DuplicateReleaseFenceHandle(

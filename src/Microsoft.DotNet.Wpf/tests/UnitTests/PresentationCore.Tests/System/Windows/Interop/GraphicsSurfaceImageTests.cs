@@ -1053,6 +1053,421 @@ public sealed unsafe class GraphicsSurfaceImageTests
         }
     }
 
+    [Fact]
+    public void LiveHwndClose_WithPendingUnsignaledProducerFence_RecoversAndLeavesQueueHealthy()
+    {
+        RunStaWithTimeout(() =>
+        {
+            const int W = 64;
+            const int H = 64;
+
+            using var img = new GraphicsSurfaceImage(GraphicsSurfacePresentMode.FlipChainZeroCopy);
+            using var producer = D3D12Producer.CreateForAdapter(img.AdapterLuid);
+
+            using SafeHandle prodFence = producer.CreateProducerFenceSharedHandle();
+            img.SetProducerFenceHandle(prodFence);
+            using SafeHandle relFence = img.DuplicateReleaseFenceHandle();
+            producer.OpenReleaseFence(relFence);
+
+            var dv = new DrawingVisual();
+            using (DrawingContext dc = dv.RenderOpen())
+            {
+                dc.DrawImage(img, new Rect(0, 0, W, H));
+            }
+
+            IntPtr tex0 = producer.CreateSharedTexture2D(W, H, (uint)GraphicsSurfaceFormat.B8G8R8A8_UNorm, sampleCount: 1);
+            IntPtr tex1 = producer.CreateSharedTexture2D(W, H, (uint)GraphicsSurfaceFormat.B8G8R8A8_UNorm, sampleCount: 1);
+            LiveHwndHost? host = null;
+            try
+            {
+                host = LiveHwndHost.Create(W, H, dv);
+                PumpDispatcherFor(80);
+
+                using SafeHandle h0 = producer.CreateSharedHandle(tex0);
+                using SafeHandle h1 = producer.CreateSharedHandle(tex1);
+                var desc = new GraphicsSurfaceDescriptor
+                {
+                    PixelWidth = W,
+                    PixelHeight = H,
+                    Format = GraphicsSurfaceFormat.B8G8R8A8_UNorm,
+                    AlphaMode = GraphicsSurfaceAlphaMode.Premultiplied,
+                };
+
+                using GraphicsSurfaceSlot slot0 = img.RegisterSurfaceHandle(h0, in desc);
+                using GraphicsSurfaceSlot slot1 = img.RegisterSurfaceHandle(h1, in desc);
+
+                // Frame 1: healthy present proves live async pipeline works.
+                ulong f1 = producer.ClearAndSignal(tex0, 1.0f, 0.0f, 0.0f, 1.0f);
+                img.Present(slot0, f1);
+                Assert.True(WaitUntil(() => img.CopyBackBuffer() != null, 1500),
+                    "Healthy frame did not arrive on composition thread.");
+
+                // Frame 2 + Frame 3: wait on unsignaled producer fence values.
+                // Frame 2 signals rel2 BEFORE queuing Wait(producerFence, unsignaled1).
+                // Frame 3 signals rel3 AFTER Frame 2's Wait, so rel2 completing while rel3
+                // stays incomplete proves WPF's shared D3D12 queue is actively blocked.
+                ulong unsignaled1 = f1 + 10;
+                ulong unsignaled2 = f1 + 11;
+                ulong rel2 = img.Present(slot1, unsignaled1);
+                ulong rel3 = img.Present(slot0, unsignaled2);
+                Assert.True(rel2 > 0 && rel3 > rel2);
+
+                Assert.True(WaitUntil(() => img.GetCompletedReleaseFenceValue() >= rel2, 1500),
+                    "Frame 2 did not reach composition thread.");
+                PumpDispatcherFor(150);
+
+                Assert.True(producer.ProducerFenceCompletedValue < unsignaled1,
+                    "Producer fence should not be signaled before HWND close.");
+                Assert.True(img.GetCompletedReleaseFenceValue() < rel3,
+                    "WPF command queue should be actively blocked behind the unsignaled producer fence.");
+
+                // Close ONLY the HWND while the Dispatcher stays alive and without disposing img.
+                // HwndTarget.ReleaseUCEResources queues the release on both channel and outOfBandChannel;
+                // creating host2 commits outOfBandChannel while pumping commits channel, so host's
+                // native CD3D12HwndRenderTarget / CD3D12WucHost tears down on the composition thread.
+                host.Dispose();
+                host = null;
+
+                var dv2 = new DrawingVisual();
+                using (DrawingContext dc = dv2.RenderOpen())
+                {
+                    dc.DrawRectangle(new SolidColorBrush(Colors.Lime), null, new Rect(0, 0, W, H));
+                }
+                using LiveHwndHost host2 = LiveHwndHost.Create(W, H, dv2);
+
+                Assert.True(
+                    WaitUntil(
+                        () => producer.ProducerFenceCompletedValue >= unsignaled2 &&
+                              producer.ReleaseFenceCompletedValue >= rel3,
+                        6000),
+                    "Stall recovery during HWND close did not unblock pending producer waits and drain the shared D3D12 queue.");
+
+                // Verify WPF's D3D12 rendering remains healthy for subsequent targets after recovery.
+                PumpDispatcherFor(120);
+                var rtb = new RenderTargetBitmap(W, H, 96, 96, PixelFormats.Pbgra32);
+                rtb.Render(dv2);
+                byte[] pixels = new byte[W * H * 4];
+                rtb.CopyPixels(pixels, W * 4, 0);
+                Assert.Equal(0, pixels[0]);
+                Assert.Equal(255, pixels[1]);
+                Assert.Equal(0, pixels[2]);
+                Assert.Equal(255, pixels[3]);
+
+                IntPtr wpfDevice = NativeInterop.GetWpfD3D12Device();
+                try
+                {
+                    Assert.Empty(NativeInterop.DrainD3D12InfoQueueErrors(wpfDevice));
+                }
+                finally
+                {
+                    NativeInterop.ReleaseCom(wpfDevice);
+                }
+            }
+            finally
+            {
+                host?.Dispose();
+                NativeInterop.ReleaseCom(tex0);
+                NativeInterop.ReleaseCom(tex1);
+            }
+        }, timeoutMs: 15000, nameof(LiveHwndClose_WithPendingUnsignaledProducerFence_RecoversAndLeavesQueueHealthy));
+    }
+
+    [Fact]
+    public void DispatcherShutdown_WithPendingUnsignaledProducerFence_OpensHatchesBeforeTimeout()
+    {
+        RunStaWithTimeout(() =>
+        {
+            const int W = 64;
+            const int H = 64;
+
+            using var img = new GraphicsSurfaceImage(GraphicsSurfacePresentMode.FlipChainZeroCopy);
+            using var producer = D3D12Producer.CreateForAdapter(img.AdapterLuid);
+
+            using SafeHandle prodFence = producer.CreateProducerFenceSharedHandle();
+            img.SetProducerFenceHandle(prodFence);
+            using SafeHandle relFence = img.DuplicateReleaseFenceHandle();
+            producer.OpenReleaseFence(relFence);
+
+            var dv = new DrawingVisual();
+            using (DrawingContext dc = dv.RenderOpen())
+            {
+                dc.DrawImage(img, new Rect(0, 0, W, H));
+            }
+
+            IntPtr tex0 = producer.CreateSharedTexture2D(W, H, (uint)GraphicsSurfaceFormat.B8G8R8A8_UNorm, sampleCount: 1);
+            IntPtr tex1 = producer.CreateSharedTexture2D(W, H, (uint)GraphicsSurfaceFormat.B8G8R8A8_UNorm, sampleCount: 1);
+            LiveHwndHost? host = null;
+            try
+            {
+                host = LiveHwndHost.Create(W, H, dv);
+                PumpDispatcherFor(80);
+
+                using SafeHandle h0 = producer.CreateSharedHandle(tex0);
+                using SafeHandle h1 = producer.CreateSharedHandle(tex1);
+                var desc = new GraphicsSurfaceDescriptor
+                {
+                    PixelWidth = W,
+                    PixelHeight = H,
+                    Format = GraphicsSurfaceFormat.B8G8R8A8_UNorm,
+                    AlphaMode = GraphicsSurfaceAlphaMode.Premultiplied,
+                };
+
+                using GraphicsSurfaceSlot slot0 = img.RegisterSurfaceHandle(h0, in desc);
+                using GraphicsSurfaceSlot slot1 = img.RegisterSurfaceHandle(h1, in desc);
+
+                ulong f1 = producer.ClearAndSignal(tex0, 0.0f, 0.0f, 1.0f, 1.0f);
+                img.Present(slot0, f1);
+                Assert.True(WaitUntil(() => img.CopyBackBuffer() != null, 1500),
+                    "Healthy frame did not arrive on composition thread.");
+
+                ulong unsignaled1 = f1 + 10;
+                ulong unsignaled2 = f1 + 11;
+                ulong rel2 = img.Present(slot1, unsignaled1);
+                ulong rel3 = img.Present(slot0, unsignaled2);
+
+                Assert.True(WaitUntil(() => img.GetCompletedReleaseFenceValue() >= rel2, 1500),
+                    "Frame 2 did not reach composition thread.");
+                PumpDispatcherFor(150);
+
+                Assert.True(producer.ProducerFenceCompletedValue < unsignaled1);
+                Assert.True(img.GetCompletedReleaseFenceValue() < rel3);
+                Assert.True(img.IsFrontBufferAvailable);
+
+                // Shut down the Dispatcher without manually disposing img or closing host first.
+                // ShutdownStarted must open hatches proactively so teardown does NOT wait for the 2s GPU stall timeout.
+                var sw = global::System.Diagnostics.Stopwatch.StartNew();
+                Dispatcher.CurrentDispatcher.InvokeShutdown();
+                sw.Stop();
+
+                Assert.True(sw.ElapsedMilliseconds < 1500,
+                    $"Dispatcher shutdown took {sw.ElapsedMilliseconds} ms; hatches should have opened before the 2s stall timeout.");
+                Assert.True(producer.ProducerFenceCompletedValue >= unsignaled2,
+                    "Dispatcher shutdown did not unblock pending producer fence waits.");
+                Assert.True(producer.ReleaseFenceCompletedValue >= (1UL << 62),
+                    "Dispatcher shutdown did not open release fence hatch.");
+                Assert.False(img.IsFrontBufferAvailable);
+                Assert.Equal(0UL, img.Present(slot0, unsignaled2 + 1));
+            }
+            finally
+            {
+                host?.Dispose();
+                NativeInterop.ReleaseCom(tex0);
+                NativeInterop.ReleaseCom(tex1);
+            }
+        }, timeoutMs: 12000, nameof(DispatcherShutdown_WithPendingUnsignaledProducerFence_OpensHatchesBeforeTimeout), shutdownDispatcherAtEnd: false);
+    }
+
+    [Fact]
+    public void SetProducerFenceHandle_WhileEarlierPresentQueued_UsesPreviousFenceAndDoesNotStall()
+    {
+        RunStaWithTimeout(() =>
+        {
+            const int W = 64;
+            const int H = 64;
+
+            using var img = new GraphicsSurfaceImage(GraphicsSurfacePresentMode.FlipChainZeroCopy);
+            using var producer = D3D12Producer.CreateForAdapter(img.AdapterLuid);
+            using SafeHandle relFence = img.DuplicateReleaseFenceHandle();
+            producer.OpenReleaseFence(relFence);
+
+            IntPtr fenceA = producer.CreateSharedFence(initialValue: 0);
+            IntPtr fenceB = producer.CreateSharedFence(initialValue: 0);
+            IntPtr tex0 = producer.CreateSharedTexture2D(W, H, (uint)GraphicsSurfaceFormat.B8G8R8A8_UNorm, sampleCount: 1);
+            IntPtr tex1 = producer.CreateSharedTexture2D(W, H, (uint)GraphicsSurfaceFormat.B8G8R8A8_UNorm, sampleCount: 1);
+            try
+            {
+                using SafeHandle hFenceA = producer.CreateSharedHandle(fenceA);
+                using SafeHandle hFenceB = producer.CreateSharedHandle(fenceB);
+                using SafeHandle h0 = producer.CreateSharedHandle(tex0);
+                using SafeHandle h1 = producer.CreateSharedHandle(tex1);
+
+                var dv = new DrawingVisual();
+                using (DrawingContext dc = dv.RenderOpen())
+                {
+                    dc.DrawImage(img, new Rect(0, 0, W, H));
+                }
+
+                using LiveHwndHost host = LiveHwndHost.Create(W, H, dv);
+                PumpDispatcherFor(80);
+
+                var desc = new GraphicsSurfaceDescriptor
+                {
+                    PixelWidth = W,
+                    PixelHeight = H,
+                    Format = GraphicsSurfaceFormat.B8G8R8A8_UNorm,
+                    AlphaMode = GraphicsSurfaceAlphaMode.Premultiplied,
+                };
+
+                using GraphicsSurfaceSlot slot0 = img.RegisterSurfaceHandle(h0, in desc);
+                using GraphicsSurfaceSlot slot1 = img.RegisterSurfaceHandle(h1, in desc);
+
+                // Bind fenceA, signal it to 100, queue Present(slot0, 100), and IMMEDIATELY swap
+                // to fenceB (which is at 0) BEFORE pumping the Dispatcher.
+                img.SetProducerFenceHandle(hFenceA);
+                D3D12Producer.SignalFenceCpu(fenceA, 100);
+                img.Present(slot0, producerFenceValue: 100);
+
+                img.SetProducerFenceHandle(hFenceB);
+                ulong rel2 = img.Present(slot1, producerFenceValue: 0);
+                Assert.True(rel2 > 0);
+
+                // Must complete well under the 2s stall recovery timeout, proving WPF waited on
+                // retired fenceA (already at 100) rather than fenceB (still at 0).
+                var sw = global::System.Diagnostics.Stopwatch.StartNew();
+                Assert.True(WaitUntil(() => img.GetCompletedReleaseFenceValue() >= rel2, 1200),
+                    "Present queued before SetProducerFenceHandle swap stalled instead of waiting on previous fence.");
+                sw.Stop();
+
+                Assert.Equal(0UL, D3D12Producer.GetFenceCompletedValue(fenceB));
+
+                sw.Restart();
+                host.Dispose();
+                sw.Stop();
+                Assert.True(sw.ElapsedMilliseconds < 1200,
+                    $"HWND close took {sw.ElapsedMilliseconds} ms after fence swap; expected no stall.");
+                Assert.Equal(0UL, D3D12Producer.GetFenceCompletedValue(fenceB));
+            }
+            finally
+            {
+                NativeInterop.ReleaseCom(tex0);
+                NativeInterop.ReleaseCom(tex1);
+                NativeInterop.ReleaseCom(fenceA);
+                NativeInterop.ReleaseCom(fenceB);
+            }
+        }, timeoutMs: 12000, nameof(SetProducerFenceHandle_WhileEarlierPresentQueued_UsesPreviousFenceAndDoesNotStall));
+    }
+
+    [Fact]
+    public void Dispose_WithPendingUnsignaledProducerFence_UnblocksPromptlyAndLeavesQueueHealthy()
+    {
+        RunStaWithTimeout(() =>
+        {
+            const int W = 64;
+            const int H = 64;
+
+            using var img = new GraphicsSurfaceImage(GraphicsSurfacePresentMode.FlipChainZeroCopy);
+            using var producer = D3D12Producer.CreateForAdapter(img.AdapterLuid);
+
+            using SafeHandle prodFence = producer.CreateProducerFenceSharedHandle();
+            img.SetProducerFenceHandle(prodFence);
+            using SafeHandle relFence = img.DuplicateReleaseFenceHandle();
+            producer.OpenReleaseFence(relFence);
+
+            var dv = new DrawingVisual();
+            using (DrawingContext dc = dv.RenderOpen())
+            {
+                dc.DrawImage(img, new Rect(0, 0, W, H));
+            }
+
+            IntPtr tex0 = producer.CreateSharedTexture2D(W, H, (uint)GraphicsSurfaceFormat.B8G8R8A8_UNorm, sampleCount: 1);
+            IntPtr tex1 = producer.CreateSharedTexture2D(W, H, (uint)GraphicsSurfaceFormat.B8G8R8A8_UNorm, sampleCount: 1);
+            try
+            {
+                using LiveHwndHost host = LiveHwndHost.Create(W, H, dv);
+                PumpDispatcherFor(80);
+
+                using SafeHandle h0 = producer.CreateSharedHandle(tex0);
+                using SafeHandle h1 = producer.CreateSharedHandle(tex1);
+                var desc = new GraphicsSurfaceDescriptor
+                {
+                    PixelWidth = W,
+                    PixelHeight = H,
+                    Format = GraphicsSurfaceFormat.B8G8R8A8_UNorm,
+                    AlphaMode = GraphicsSurfaceAlphaMode.Premultiplied,
+                };
+
+                using GraphicsSurfaceSlot slot0 = img.RegisterSurfaceHandle(h0, in desc);
+                using GraphicsSurfaceSlot slot1 = img.RegisterSurfaceHandle(h1, in desc);
+
+                ulong f1 = producer.ClearAndSignal(tex0, 0.0f, 1.0f, 0.0f, 1.0f);
+                img.Present(slot0, f1);
+                Assert.True(WaitUntil(() => img.CopyBackBuffer() != null, 1500));
+
+                ulong unsignaled1 = f1 + 10;
+                ulong unsignaled2 = f1 + 11;
+                ulong rel2 = img.Present(slot1, unsignaled1);
+                ulong rel3 = img.Present(slot0, unsignaled2);
+
+                Assert.True(WaitUntil(() => img.GetCompletedReleaseFenceValue() >= rel2, 1500));
+                PumpDispatcherFor(150);
+                Assert.True(producer.ProducerFenceCompletedValue < unsignaled1);
+                Assert.True(img.GetCompletedReleaseFenceValue() < rel3);
+
+                // Disposing the image with a stalled producer must unblock its waits cleanly
+                // so neither Dispose() nor subsequent HWND close hangs.
+                img.Dispose();
+
+                Assert.True(producer.ProducerFenceCompletedValue >= unsignaled2,
+                    "Dispose() did not unblock stalled producer fence waits.");
+                Assert.True(producer.ReleaseFenceCompletedValue >= rel3,
+                    "WPF command queue did not drain after stalled GraphicsSurfaceImage.Dispose().");
+
+                var sw = global::System.Diagnostics.Stopwatch.StartNew();
+                host.Dispose();
+                sw.Stop();
+                Assert.True(sw.ElapsedMilliseconds < 1500,
+                    $"HWND close took {sw.ElapsedMilliseconds} ms after stalled image Dispose().");
+
+                IntPtr wpfDevice = NativeInterop.GetWpfD3D12Device();
+                try
+                {
+                    Assert.Empty(NativeInterop.DrainD3D12InfoQueueErrors(wpfDevice));
+                }
+                finally
+                {
+                    NativeInterop.ReleaseCom(wpfDevice);
+                }
+            }
+            finally
+            {
+                NativeInterop.ReleaseCom(tex0);
+                NativeInterop.ReleaseCom(tex1);
+            }
+        }, timeoutMs: 12000, nameof(Dispose_WithPendingUnsignaledProducerFence_UnblocksPromptlyAndLeavesQueueHealthy));
+    }
+
+    private static void RunStaWithTimeout(
+        Action body,
+        int timeoutMs,
+        string scenarioName,
+        bool shutdownDispatcherAtEnd = true)
+    {
+        global::System.Runtime.ExceptionServices.ExceptionDispatchInfo? captured = null;
+        var thread = new global::System.Threading.Thread(() =>
+        {
+            Dispatcher? dispatcher = null;
+            try
+            {
+                dispatcher = Dispatcher.CurrentDispatcher;
+                body();
+            }
+            catch (Exception ex)
+            {
+                captured = global::System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex);
+            }
+            finally
+            {
+                if (shutdownDispatcherAtEnd && dispatcher != null && !dispatcher.HasShutdownStarted)
+                {
+                    dispatcher.InvokeShutdown();
+                }
+            }
+        })
+        {
+            IsBackground = true,
+            Name = scenarioName,
+        };
+        thread.SetApartmentState(global::System.Threading.ApartmentState.STA);
+        thread.Start();
+
+        if (!thread.Join(timeoutMs))
+        {
+            Assert.Fail($"{scenarioName} hung for more than {timeoutMs} ms.");
+        }
+
+        captured?.Throw();
+    }
+
     private sealed class LiveHwndHost : IDisposable
     {
         private readonly HwndTarget _target;
@@ -1640,6 +2055,38 @@ public sealed unsafe class GraphicsSurfaceImageTests
         }
 
         public SafeHandle CreateProducerFenceSharedHandle() => CreateSharedHandle(_producerFence);
+
+        public ulong ProducerFenceCompletedValue => GetFenceCompletedValue(_producerFence);
+
+        public ulong ReleaseFenceCompletedValue => GetFenceCompletedValue(_releaseFence);
+
+        public IntPtr CreateSharedFence(ulong initialValue = 0)
+        {
+            var devVtbl = *(void***)_device;
+            Guid fenceIid = NativeInterop.s_iidID3D12Fence;
+            IntPtr fence = IntPtr.Zero;
+            NativeInterop.CheckHr(
+                ((delegate* unmanaged[Stdcall]<IntPtr, ulong, int, Guid*, IntPtr*, int>)devVtbl[36])(
+                    _device, initialValue, 1 /* D3D12_FENCE_FLAG_SHARED */, &fenceIid, &fence),
+                "ID3D12Device::CreateFence");
+            return fence;
+        }
+
+        public static ulong GetFenceCompletedValue(IntPtr fence)
+        {
+            if (fence == IntPtr.Zero) return 0;
+            var fVtbl = *(void***)fence;
+            return ((delegate* unmanaged[Stdcall]<IntPtr, ulong>)fVtbl[8])(fence);
+        }
+
+        public static void SignalFenceCpu(IntPtr fence, ulong value)
+        {
+            Assert.NotEqual(IntPtr.Zero, fence);
+            var fVtbl = *(void***)fence;
+            NativeInterop.CheckHr(
+                ((delegate* unmanaged[Stdcall]<IntPtr, ulong, int>)fVtbl[10])(fence, value),
+                "ID3D12Fence::Signal");
+        }
 
         public SafeHandle CreateSharedHandle(IntPtr d3d12Object)
         {

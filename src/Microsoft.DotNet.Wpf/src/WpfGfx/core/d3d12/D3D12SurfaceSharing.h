@@ -65,11 +65,15 @@ public:
 
     // Lifecycle & adapter queries (UI thread safe)
     void Detach();
+    void OpenHatches();
+    void UnblockPendingProducerWaits();
+    static void OpenAllHatches();
+    static void UnblockAllPendingProducerWaits();
     HRESULT GetAdapterInfo(INT64 *pAdapterLuid, BOOL *pfIsSoftwareAdapter, BOOL *pfIsAvailable);
     HRESULT GetNativeDevice(ID3D12Device **ppDevice);
 
     // Fence management (UI thread safe)
-    HRESULT SetProducerFenceHandle(HANDLE hFenceNtHandle);
+    HRESULT SetProducerFenceHandle(HANDLE hFenceNtHandle, UINT64 lastPresentSequenceOnPreviousFence = 0);
     HRESULT DuplicateReleaseFenceHandle(HANDLE *phOutNtHandle);
     UINT64 GetCompletedReleaseFenceValue();
 
@@ -178,10 +182,39 @@ private:
         Microsoft::WRL::ComPtr<ID2D1Bitmap1> spD2DBitmap;
     };
 
+    struct RetiredProducerFence
+    {
+        Microsoft::WRL::ComPtr<ID3D12Fence> spFence;
+        UINT64 lastPresentSequence = 0;
+        UINT64 maxQueuedWaitValue = 0;
+    };
+
+    struct FenceSignalTarget
+    {
+        Microsoft::WRL::ComPtr<ID3D12Fence> spFence;
+        UINT64 targetValue = 0;
+        bool isReleaseFence = false;
+    };
+
     static bool IsSupportedDxgiFormat(UINT32 dxgiFormat);
     static bool IsSupportedSampleCount(UINT32 sampleCount);
     static D2D1_ALPHA_MODE ToD2DAlphaMode(UINT32 alphaMode);
     static DXGI_FORMAT ResolveInternalFormat(UINT32 dxgiFormat);
+    static void RegisterInstance(CD3D12SharedSurfaceSet *pInstance);
+    static void UnregisterInstance(CD3D12SharedSurfaceSet *pInstance);
+    static void SignalFenceTargets(const std::vector<FenceSignalTarget> &targets);
+
+    bool AreHatchesOpen() const;
+    void CollectPendingProducerSignalsHatchLocked(std::vector<FenceSignalTarget> &outTargets);
+    void CollectOpenHatchSignalsHatchLocked(std::vector<FenceSignalTarget> &outTargets);
+    void ReapRetiredProducerFencesHatchLocked(
+        UINT64 lastProcessedPresentSeq,
+        std::vector<Microsoft::WRL::ComPtr<ID3D12Fence>> &outExpiredFences);
+    bool PrepareProducerWait(
+        UINT64 presentSequence,
+        UINT64 producerFenceValue,
+        Microsoft::WRL::ComPtr<ID3D12Fence> &spOutFence
+        );
 
     HRESULT EnsureDeviceStateLocked();
     HRESULT RegisterD3D12ResourceLocked(
@@ -195,7 +228,16 @@ private:
     HRESULT CopyActiveTextureToSystemBitmapLocked(CSystemMemoryBitmap **ppInOutBitmap);
 
 private:
+    static SRWLOCK s_registryLock;
+    static std::vector<CD3D12SharedSurfaceSet *> s_instances;
+
+    // Lock hierarchy (strictly increasing, never invert):
+    //   1. m_cs
+    //   2. CD3D12DeviceManager::GetDeviceLock()
+    //   3. s_registryLock
+    //   4. m_hatchLock (leaf lock; never perform D3D/COM Signal calls while holding)
     mutable CRITICAL_SECTION m_cs;
+    mutable SRWLOCK m_hatchLock;
 
     double m_dpiX;
     double m_dpiY;
@@ -204,6 +246,7 @@ private:
     PFN_AdapterChangedCallback m_pfnAdapterChanged;
     bool m_fEnableSoftwareFallback;
     bool m_fDetached;
+    bool m_fHatchesOpen;
     bool m_fFrontBufferAvailable;
 
     ULONG m_ulDeviceGeneration;
@@ -212,6 +255,8 @@ private:
 
     Microsoft::WRL::ComPtr<ID3D12Fence> m_spReleaseFence;
     Microsoft::WRL::ComPtr<ID3D12Fence> m_spProducerFence;
+    std::vector<RetiredProducerFence> m_retiredProducerFences;
+    UINT64 m_uMaxProducerWaitValue;
     UINT64 m_uLastSignaledReleaseFence;
     UINT64 m_uLastProcessedPresentSeq;
 
@@ -256,6 +301,10 @@ extern "C"
         __in_opt CD3D12SharedSurfaceSet *pSurfaceSet
         );
 
+    void WINAPI GraphicsSurfaceImage_OpenHatches(
+        __in_opt CD3D12SharedSurfaceSet *pSurfaceSet
+        );
+
     HRESULT WINAPI GraphicsSurfaceImage_GetAdapterInfo(
         __in CD3D12SharedSurfaceSet *pSurfaceSet,
         __out INT64 *pAdapterLuid,
@@ -265,7 +314,8 @@ extern "C"
 
     HRESULT WINAPI GraphicsSurfaceImage_SetProducerFenceHandle(
         __in CD3D12SharedSurfaceSet *pSurfaceSet,
-        HANDLE hFenceNtHandle
+        HANDLE hFenceNtHandle,
+        UINT64 lastPresentSequenceOnPreviousFence
         );
 
     HRESULT WINAPI GraphicsSurfaceImage_DuplicateReleaseFenceHandle(
