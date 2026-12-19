@@ -139,6 +139,7 @@ private:
 
     HRESULT InitializeLocked(WpfRenderBackend backend);
     void ReleaseDeviceObjectsLocked();
+    HRESULT WaitForFenceLocked(UINT64 targetFenceValue, DWORD initialTimeoutMs, DWORD recoveryTimeoutMs);
     HRESULT EnsureWucDispatcherLocked();
     HRESULT EnsureWucCompositorOnWucThread();
 

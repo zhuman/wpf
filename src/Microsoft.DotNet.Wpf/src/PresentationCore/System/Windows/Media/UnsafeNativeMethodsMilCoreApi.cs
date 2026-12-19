@@ -1188,8 +1188,14 @@ namespace MS.Win32.PresentationCore
             [DllImport(DllImport.MilCore, EntryPoint = "GraphicsSurfaceImage_Detach")]
             internal static extern void Detach(SafeMILHandle pSharedSurfaceSet);
 
+            [DllImport(DllImport.MilCore, EntryPoint = "GraphicsSurfaceImage_OpenHatches")]
+            internal static extern void OpenHatches(SafeMILHandle pSharedSurfaceSet);
+
             [DllImport(DllImport.MilCore, EntryPoint = "GraphicsSurfaceImage_SetProducerFenceHandle")]
-            internal static extern int SetProducerFenceHandle(SafeMILHandle pSharedSurfaceSet, IntPtr hFenceNtHandle);
+            internal static extern int SetProducerFenceHandle(
+                SafeMILHandle pSharedSurfaceSet,
+                IntPtr hFenceNtHandle,
+                ulong lastPresentSequenceOnPreviousFence);
 
             [DllImport(DllImport.MilCore, EntryPoint = "GraphicsSurfaceImage_DuplicateReleaseFenceHandle")]
             internal static extern int DuplicateReleaseFenceHandle(SafeMILHandle pSharedSurfaceSet, out IntPtr phFenceNtHandle);

@@ -4,6 +4,7 @@
 
 #include "precomp.hpp"
 #include "D3D12DeviceManager.h"
+#include "D3D12SurfaceSharing.h"
 #include "D3D12ShaderEffectPipeline.h"
 #include "D3D12Mesh3DPipeline.h"
 
@@ -406,13 +407,7 @@ void CD3D12DeviceManager::ReleaseDeviceObjectsLocked()
         ++m_fenceValue;
         if (SUCCEEDED(m_spCommandQueue->Signal(m_spFence.Get(), m_fenceValue)))
         {
-            if (m_spFence->GetCompletedValue() < m_fenceValue)
-            {
-                if (SUCCEEDED(m_spFence->SetEventOnCompletion(m_fenceValue, m_hFenceEvent)))
-                {
-                    WaitForSingleObject(m_hFenceEvent, 2000);
-                }
-            }
+            WaitForFenceLocked(m_fenceValue, 1000, 1000);
         }
     }
 
@@ -440,6 +435,10 @@ void CD3D12DeviceManager::ReleaseDeviceObjectsLocked()
 
 void CD3D12DeviceManager::Shutdown()
 {
+    // Unblock any GraphicsSurfaceImage producer waits before acquiring m_cs and draining
+    // the shared command queue during teardown.
+    CD3D12SharedSurfaceSet::OpenAllHatches();
+
     EnterCriticalSection(&m_cs);
     ReleaseDeviceObjectsLocked();
     m_spD2DFactory.Reset();
@@ -479,6 +478,92 @@ HRESULT CD3D12DeviceManager::RecoverFromDeviceLost()
     return hr;
 }
 
+HRESULT CD3D12DeviceManager::WaitForFenceLocked(
+    UINT64 targetFenceValue,
+    DWORD initialTimeoutMs,
+    DWORD recoveryTimeoutMs)
+{
+    if (!m_spFence || !m_hFenceEvent)
+    {
+        return S_OK;
+    }
+
+    auto waitUntilComplete = [&](DWORD timeoutMs) -> DWORD
+    {
+        if (m_spFence->GetCompletedValue() >= targetFenceValue)
+        {
+            return WAIT_OBJECT_0;
+        }
+
+        // Clear any stale signal left by a previously timed-out wait on m_hFenceEvent
+        // before re-arming SetEventOnCompletion.
+        ResetEvent(m_hFenceEvent);
+        HRESULT hrEvent = m_spFence->SetEventOnCompletion(targetFenceValue, m_hFenceEvent);
+        if (FAILED(hrEvent))
+        {
+            return WAIT_FAILED;
+        }
+
+        const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+        for (;;)
+        {
+            if (m_spFence->GetCompletedValue() >= targetFenceValue)
+            {
+                return WAIT_OBJECT_0;
+            }
+
+            const ULONGLONG now = GetTickCount64();
+            const DWORD remaining = (now < deadline) ? static_cast<DWORD>(deadline - now) : 0;
+            DWORD waitResult = WaitForSingleObject(m_hFenceEvent, remaining);
+            if (m_spFence->GetCompletedValue() >= targetFenceValue)
+            {
+                return WAIT_OBJECT_0;
+            }
+            if (waitResult != WAIT_OBJECT_0)
+            {
+                return waitResult;
+            }
+            if (remaining == 0)
+            {
+                return WAIT_TIMEOUT;
+            }
+        }
+    };
+
+    DWORD result = waitUntilComplete(initialTimeoutMs);
+    if (result == WAIT_OBJECT_0)
+    {
+        return S_OK;
+    }
+
+    if (result == WAIT_TIMEOUT)
+    {
+        // A GraphicsSurfaceImage producer may have stalled or shut down without signaling a
+        // producer fence that WPF's shared command queue is waiting on. Unblock all pending
+        // producer waits and perform one bounded drain; never block indefinitely.
+        CD3D12SharedSurfaceSet::UnblockAllPendingProducerWaits();
+
+        if (m_spD3D12Device)
+        {
+            HRESULT hrRemoved = m_spD3D12Device->GetDeviceRemovedReason();
+            if (FAILED(hrRemoved))
+            {
+                return hrRemoved;
+            }
+        }
+
+        result = waitUntilComplete(recoveryTimeoutMs);
+        if (result == WAIT_OBJECT_0)
+        {
+            return S_OK;
+        }
+
+        return HRESULT_FROM_WIN32(WAIT_TIMEOUT);
+    }
+
+    return E_FAIL;
+}
+
 HRESULT CD3D12DeviceManager::FlushAndWaitForGpu()
 {
     EnterCriticalSection(&m_cs);
@@ -493,13 +578,14 @@ HRESULT CD3D12DeviceManager::FlushAndWaitForGpu()
     {
         ++m_fenceValue;
         hr = m_spCommandQueue->Signal(m_spFence.Get(), m_fenceValue);
-        if (SUCCEEDED(hr) && m_spFence->GetCompletedValue() < m_fenceValue)
+        if (SUCCEEDED(hr))
         {
-            hr = m_spFence->SetEventOnCompletion(m_fenceValue, m_hFenceEvent);
-            if (SUCCEEDED(hr))
-            {
-                WaitForSingleObject(m_hFenceEvent, INFINITE);
-            }
+            constexpr DWORD c_flushGpuInitialTimeoutMs = 2000;
+            constexpr DWORD c_flushGpuRecoveryTimeoutMs = 2000;
+            hr = WaitForFenceLocked(
+                m_fenceValue,
+                c_flushGpuInitialTimeoutMs,
+                c_flushGpuRecoveryTimeoutMs);
         }
     }
 
@@ -534,7 +620,10 @@ HRESULT CD3D12DeviceManager::ThrottleInFlightGpuWork(UINT maxInFlight)
             hr = spFence->SetEventOnCompletion(targetValue, hWait);
             if (SUCCEEDED(hr))
             {
-                WaitForSingleObject(hWait, 5000);
+                if (WaitForSingleObject(hWait, 5000) == WAIT_TIMEOUT)
+                {
+                    CD3D12SharedSurfaceSet::UnblockAllPendingProducerWaits();
+                }
             }
             CloseHandle(hWait);
         }
