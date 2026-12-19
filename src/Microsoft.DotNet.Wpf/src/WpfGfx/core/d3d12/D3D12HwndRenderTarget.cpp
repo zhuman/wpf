@@ -456,17 +456,19 @@ STDMETHODIMP CD3D12HwndRenderTarget::Clear(
 
     // Keep the opaque WUC background visual synced with the window's clear color (alpha forced opaque)
     // so non-layered WS_EX_NOREDIRECTIONBITMAP windows never flash a mismatched gutter on resize.
+    // Convert linear scRGB MilColorF to sRGB to match D2D's B8G8R8A8_UNORM backbuffer clear exactly.
     if (m_eWindowLayerType == MilWindowLayerType::NotLayered && pColor != nullptr)
     {
+        D2D1_COLOR_F srgb = MilColorFToD2D(*pColor);
         auto toByte = [](FLOAT v) -> UINT32
         {
             FLOAT c = std::max<FLOAT>(0.0f, std::min<FLOAT>(1.0f, v));
             return static_cast<UINT32>(c * 255.0f + 0.5f);
         };
         UINT32 argb = 0xFF000000u |
-            (toByte(pColor->r) << 16) |
-            (toByte(pColor->g) << 8) |
-            toByte(pColor->b);
+            (toByte(srgb.r) << 16) |
+            (toByte(srgb.g) << 8) |
+            toByte(srgb.b);
         m_wucHost.SetOpaqueBackgroundColor(argb);
     }
 

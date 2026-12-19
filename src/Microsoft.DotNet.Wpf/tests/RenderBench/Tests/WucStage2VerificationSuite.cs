@@ -41,6 +41,22 @@ namespace WpfRenderBench.Tests
         [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW", SetLastError = true)]
         private static extern IntPtr GetWindowLongPtr(IntPtr hWnd, int nIndex);
 
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+        [DllImport("user32.dll")]
+        private static extern bool GetClientRect(IntPtr hWnd, out RECT lpRect);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RECT
+        {
+            public int Left, Top, Right, Bottom;
+        }
+
+        private const uint SWP_NOMOVE = 0x0002;
+        private const uint SWP_NOZORDER = 0x0004;
+        private const uint SWP_NOACTIVATE = 0x0010;
+
         [DllImport("user32.dll")]
         private static extern int GetWindowRgn(IntPtr hWnd, IntPtr hRgn);
 
@@ -85,6 +101,10 @@ namespace WpfRenderBench.Tests
             }
 
             RunNonLayeredNoRedirectionTest(expectD3D12, screenshotsDir, Check);
+            if (expectD3D12)
+            {
+                RunNonScaledSwapChainResizeTest(screenshotsDir, Check);
+            }
             RunGpuLayeredRegionTest(expectD3D12, screenshotsDir, Check);
             RunStage2SandwichTest(expectD3D12, screenshotsDir, Check);
             if (expectD3D12)
@@ -212,6 +232,145 @@ namespace WpfRenderBench.Tests
                     "ChildHwnd_NoRedirectionSkipped",
                     !childHasNoRedir,
                     $"ChildHwnd ExStyle=0x{childEx:X8}, HasNoRedir={childHasNoRedir} (expected false)");
+            }
+
+            win.Close();
+            PumpFrames(2);
+        }
+
+        private static void RunNonScaledSwapChainResizeTest(
+            string screenshotsDir,
+            Action<string, bool, string> check)
+        {
+            // Render a crisp two-half (Red | Blue) borderless non-layered window with a distinctive
+            // Green opaque WUC background visual, then resize the HWND via SetWindowPos WITHOUT
+            // pumping the WPF Dispatcher (so DWM composites the resized HWND before WPF re-presents).
+            // The swap chain must stay 1:1 unscaled anchored top-left while the stretched opaque
+            // background visual fills newly exposed right/bottom gutters.
+            var grid = new Grid();
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            var leftRect = new Border { Background = new SolidColorBrush(Color.FromRgb(230, 30, 30)) };
+            var rightRect = new Border { Background = new SolidColorBrush(Color.FromRgb(30, 60, 230)) };
+            Grid.SetColumn(leftRect, 0);
+            Grid.SetColumn(rightRect, 1);
+            grid.Children.Add(leftRect);
+            grid.Children.Add(rightRect);
+
+            var win = new Window
+            {
+                Title = "WPF M6 Non-Scaled SwapChain Resize Test",
+                Width = 240,
+                Height = 180,
+                Left = 120,
+                Top = 120,
+                WindowStyle = WindowStyle.None,
+                ResizeMode = ResizeMode.NoResize,
+                AllowsTransparency = false,
+                ShowInTaskbar = false,
+                Topmost = true,
+                Content = grid,
+            };
+
+            win.Show();
+            PumpFrames(4);
+
+            IntPtr hwnd = new WindowInteropHelper(win).Handle;
+            var hwndSrc = (HwndSource?)PresentationSource.FromVisual(win);
+            if (hwndSrc?.CompositionTarget != null)
+            {
+                hwndSrc.CompositionTarget.BackgroundColor = Color.FromRgb(20, 220, 50);
+            }
+            win.InvalidateVisual();
+            PumpFrames(6);
+            Thread.Sleep(50);
+
+            GetClientRect(hwnd, out RECT initRc);
+            int initW = initRc.Right - initRc.Left;
+            int initH = initRc.Bottom - initRc.Top;
+
+            static (byte r, byte g, byte b) SamplePixel(System.Windows.Media.Imaging.BitmapSource bmp, int x, int y)
+            {
+                byte[] bgra = new byte[4];
+                int cx = Math.Clamp(x, 0, bmp.PixelWidth - 1);
+                int cy = Math.Clamp(y, 0, bmp.PixelHeight - 1);
+                bmp.CopyPixels(new Int32Rect(cx, cy, 1, 1), bgra, 4, 0);
+                return (bgra[2], bgra[1], bgra[0]);
+            }
+
+            static bool IsRed((byte r, byte g, byte b) p) => p.r > 180 && p.g < 80 && p.b < 80;
+            static bool IsBlue((byte r, byte g, byte b) p) => p.b > 180 && p.r < 80 && p.g < 100;
+            static bool IsExpectedGreen((byte r, byte g, byte b) p) =>
+                Math.Abs(p.r - 20) <= 6 && Math.Abs(p.g - 220) <= 6 && Math.Abs(p.b - 50) <= 6;
+
+            // 1. Grow HWND without pumping WPF render/present: old swap chain must remain 1:1 top-left,
+            // and right/bottom gutters must show the stretched Green opaque background visual in exact sRGB.
+            int grownW = initW + 180;
+            int grownH = initH + 120;
+            SetWindowPos(hwnd, IntPtr.Zero, 0, 0, grownW, grownH, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            Thread.Sleep(80);
+
+            var bmpGrown = ImageCaptureAndCompare.CaptureWindowScreen(win);
+            if (bmpGrown != null)
+            {
+                ImageCaptureAndCompare.SavePng(bmpGrown, Path.Combine(screenshotsDir, "m6_resize_grow_unscaled.png"));
+                var pOldLeft = SamplePixel(bmpGrown, initW / 4, initH / 2);
+                var pOldRight = SamplePixel(bmpGrown, (initW * 3) / 4, initH / 2);
+                var pRightGutter = SamplePixel(bmpGrown, initW + 90, initH / 2);
+                var pBottomGutter = SamplePixel(bmpGrown, initW / 4, initH + 60);
+
+                bool growUnscaled = IsRed(pOldLeft) && IsBlue(pOldRight) && IsExpectedGreen(pRightGutter) && IsExpectedGreen(pBottomGutter);
+                check(
+                    "NonLayered_ResizeGrow_UnscaledWithStretchedBg",
+                    growUnscaled,
+                    $"init={initW}x{initH}, grown={bmpGrown.PixelWidth}x{bmpGrown.PixelHeight}, oldLeft=RGB{pOldLeft}, oldRight=RGB{pOldRight}, rightGutter=RGB{pRightGutter}, bottomGutter=RGB{pBottomGutter}");
+            }
+            else
+            {
+                check("NonLayered_ResizeGrow_UnscaledWithStretchedBg", false, "CaptureWindowScreen returned null");
+            }
+
+            // 2. Let WPF process resize and present the new grown frame cleanly at 1:1.
+            PumpFrames(6);
+            Thread.Sleep(50);
+
+            var bmpSettled = ImageCaptureAndCompare.CaptureWindowScreen(win);
+            if (bmpSettled != null)
+            {
+                ImageCaptureAndCompare.SavePng(bmpSettled, Path.Combine(screenshotsDir, "m6_resize_grown_settled.png"));
+                var pNewLeft = SamplePixel(bmpSettled, grownW / 4, grownH / 2);
+                var pNewRight = SamplePixel(bmpSettled, (grownW * 3) / 4, grownH / 2);
+                bool settledOk = IsRed(pNewLeft) && IsBlue(pNewRight);
+                check(
+                    "NonLayered_ResizeGrow_SettledFrame1to1",
+                    settledOk,
+                    $"settled={bmpSettled.PixelWidth}x{bmpSettled.PixelHeight}, left=RGB{pNewLeft}, right=RGB{pNewRight}");
+            }
+            else
+            {
+                check("NonLayered_ResizeGrow_SettledFrame1to1", false, "CaptureWindowScreen returned null");
+            }
+
+            // 3. Shrink HWND to 45% of settled width without pumping WPF render/present:
+            // unscaled swap chain must clip to the Red left half (not squash Blue into the right edge).
+            int shrunkW = Math.Max(40, (grownW * 45) / 100);
+            int shrunkH = Math.Max(40, (grownH * 60) / 100);
+            SetWindowPos(hwnd, IntPtr.Zero, 0, 0, shrunkW, shrunkH, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            Thread.Sleep(80);
+
+            var bmpShrunk = ImageCaptureAndCompare.CaptureWindowScreen(win);
+            if (bmpShrunk != null)
+            {
+                ImageCaptureAndCompare.SavePng(bmpShrunk, Path.Combine(screenshotsDir, "m6_resize_shrink_unscaled.png"));
+                var pShrunkRightEdge = SamplePixel(bmpShrunk, (shrunkW * 85) / 100, shrunkH / 2);
+                check(
+                    "NonLayered_ResizeShrink_UnscaledClipped",
+                    IsRed(pShrunkRightEdge),
+                    $"shrunk={bmpShrunk.PixelWidth}x{bmpShrunk.PixelHeight} (from {grownW}x{grownH}), probe85Pct=RGB{pShrunkRightEdge} (expected Red, not squashed Blue)");
+            }
+            else
+            {
+                check("NonLayered_ResizeShrink_UnscaledClipped", false, "CaptureWindowScreen returned null");
             }
 
             win.Close();
